@@ -4,6 +4,7 @@
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { Capacitor } from '@capacitor/core'
 import { Network } from '@capacitor/network'
+import StepBar from '@/components/StepBar.vue'
 import { loadDeviceGuide, type DeviceGuideContent } from '@/lib/content'
 import { createNativeNetworkStatusMonitor } from '@/lib/network-status'
 
@@ -60,20 +61,26 @@ onUnmounted(() => {
       โหลดเนื้อหาไม่สำเร็จ กรุณาตรวจสอบ public/editable-content/README.md
     </p>
     <template v-else-if="guide && currentStep">
-      <div class="card step">
+      <div class="step">
+        <StepBar :current="stepIndex + 1" :total="guide.steps.length" />
         <img :src="currentStep.image" :alt="currentStep.title" />
         <h2>{{ currentStep.title }}</h2>
-        <p>{{ currentStep.caption }}</p>
+        <p class="caption">{{ currentStep.caption }}</p>
         <div class="nav">
-          <button :disabled="stepIndex === 0" @click="stepIndex--">← ก่อนหน้า</button>
-          <span>{{ stepIndex + 1 }} / {{ guide!.steps.length }}</span>
-          <button :disabled="stepIndex === guide!.steps.length - 1" @click="stepIndex++">
-            ถัดไป →
+          <button class="secondary" :disabled="stepIndex === 0" @click="stepIndex--">
+            ก่อนหน้า
+          </button>
+          <button
+            class="primary"
+            :disabled="stepIndex === guide.steps.length - 1"
+            @click="stepIndex++"
+          >
+            ถัดไป
           </button>
         </div>
       </div>
 
-      <h2>วิดีโอสาธิต</h2>
+      <h2 class="videos">วิดีโอสาธิต</h2>
       <p v-if="guide.videos.length === 0">ยังไม่มีวิดีโอ</p>
       <template
         v-for="video in guide.videos"
@@ -107,14 +114,35 @@ onUnmounted(() => {
 <style scoped>
 .step img {
   width: 100%;
-  border-radius: 0.75rem;
+  border-radius: 0.875rem;
+  background: var(--c-primary-wash);
+  margin-bottom: 0.75rem;
 }
 
+.step h2 {
+  font-size: 1.35rem;
+}
+
+.caption {
+  font-size: 1.05rem;
+}
+
+/* [TH] ปุ่มก่อนหน้า/ถัดไป ใหญ่เท่ากัน วางคู่กันใต้ภาพ */
+/* Back and Next, equal size, side by side. */
 .nav {
-  display: flex;
-  justify-content: space-between;
-  align-items: center;
-  margin-top: 0.75rem;
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 0.6rem;
+  margin-top: 1.25rem;
+}
+
+.nav button {
+  min-height: 3.5rem;
+  font-size: 1.1rem;
+}
+
+.videos {
+  margin: 2rem 0 0.75rem;
 }
 
 .video {

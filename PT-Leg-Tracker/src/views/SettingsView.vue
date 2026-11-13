@@ -150,88 +150,160 @@ async function saveTimings() {
 
 <template>
   <main class="page">
-    <div class="card">
-      <h2>การแสดงผล</h2>
-      <button class="wide" @click="toggleFont">
-        <AppIcon name="text-size" />
-        {{ settings.settings.fontLarge ? 'ตัวหนังสือปกติ' : 'ตัวหนังสือใหญ่พิเศษ' }}
+    <!-- [TH] ส่วนของผู้ป่วย มีแค่ 3 แถว ที่เหลืออยู่ในส่วนเจ้าหน้าที่ด้านล่าง -->
+    <!-- Patient rows: only three; everything else sits in the staff section below. -->
+    <div class="row">
+      <AppIcon name="text-size" />
+      <span class="row-text">ตัวหนังสือใหญ่พิเศษ</span>
+      <button
+        class="switch"
+        role="switch"
+        :aria-checked="settings.settings.fontLarge"
+        aria-label="ตัวหนังสือใหญ่พิเศษ"
+        @click="toggleFont"
+      >
+        <span></span>
       </button>
     </div>
 
-    <div class="card">
-      <h2>การแจ้งเตือน</h2>
-      <label>เวลาแจ้งเตือนออกกำลังกาย<input v-model="alarmTime" type="time" @change="changeAlarmTime" /></label>
-      <button class="wide" :class="{ primary: !settings.settings.alarmEnabled }" @click="toggleAlarm">
-        <AppIcon name="bell" />
-        {{ settings.settings.alarmEnabled ? 'ปิดการแจ้งเตือน' : 'เปิดการแจ้งเตือน' }}
+    <div class="row">
+      <AppIcon name="bell" />
+      <span class="row-text">
+        แจ้งเตือนรายวัน
+        <input
+          v-model="alarmTime"
+          type="time"
+          class="time"
+          aria-label="เวลาแจ้งเตือนออกกำลังกาย"
+          @change="changeAlarmTime"
+        />
+      </span>
+      <button
+        class="switch"
+        role="switch"
+        :aria-checked="settings.settings.alarmEnabled"
+        aria-label="แจ้งเตือนรายวัน"
+        @click="toggleAlarm"
+      >
+        <span></span>
       </button>
-      <p v-if="alarmMessage">{{ alarmMessage }}</p>
     </div>
+    <p v-if="alarmMessage" class="error">{{ alarmMessage }}</p>
 
-    <div class="card">
-      <h2>แบบทดสอบ (สำหรับเจ้าหน้าที่)</h2>
-      <button class="wide" @click="router.push({ name: 'quiz', params: { quizId: 'post' } })">
-        <AppIcon name="clipboard" /> แบบทดสอบหลังใช้งาน
-      </button>
-      <button class="wide" @click="router.push({ name: 'quiz', params: { quizId: 'satisfaction' } })">
-        <AppIcon name="star" /> แบบประเมินความพึงพอใจ
-      </button>
-    </div>
+    <button class="row profile" @click="router.push({ name: 'setup' })">
+      <AppIcon name="pencil" />
+      <span class="row-text">
+        คุณ{{ profile.profile?.name }}
+        <small>รหัสผู้ป่วย {{ profile.profile?.patientCode }}</small>
+      </span>
+    </button>
 
-    <div class="card">
-      <h2>ส่งออกข้อมูล</h2>
-      <button class="primary wide" @click="doExport"><AppIcon name="share" /> ส่งออกข้อมูล (JSON)</button>
-      <p v-if="exportMessage">{{ exportMessage }}</p>
-    </div>
+    <details class="staff">
+      <summary>สำหรับเจ้าหน้าที่</summary>
 
-    <div class="card">
-      <h2>เซิร์ฟเวอร์ (สำหรับเจ้าหน้าที่)</h2>
-      <label>ที่อยู่เซิร์ฟเวอร์<input v-model="serverUrl" type="url" placeholder="http://..." /></label>
-      <label>รหัสเครื่อง (จากหน้าจอเครื่อง)<input v-model="deviceCode" type="text" placeholder="KNEE-01" /></label>
-      <button class="wide" @click="saveServer"><AppIcon name="save" /> บันทึก</button>
-      <button class="wide" :disabled="syncing" @click="doSync">
-        <AppIcon name="refresh" />
-        {{ syncing ? 'กำลังดึงข้อมูล...' : 'ดึงข้อมูลจากเครื่องบริหาร' }}
-      </button>
-      <p>ดึงข้อมูลล่าสุด: {{ fmtSync(settings.settings.lastSync) }}</p>
-      <p v-if="syncMessage">{{ syncMessage }}</p>
-    </div>
+      <div class="card">
+        <h2>แบบทดสอบ (สำหรับเจ้าหน้าที่)</h2>
+        <button class="wide" @click="router.push({ name: 'quiz', params: { quizId: 'post' } })">
+          <AppIcon name="clipboard" /> แบบทดสอบหลังใช้งาน
+        </button>
+        <button
+          class="wide"
+          @click="router.push({ name: 'quiz', params: { quizId: 'satisfaction' } })"
+        >
+          <AppIcon name="star" /> แบบประเมินความพึงพอใจ
+        </button>
+      </div>
 
-    <div class="card">
-      <h2>ตั้งค่าเครื่อง (สำหรับทดสอบ)</h2>
-      <!--
+      <div class="card">
+        <h2>ส่งออกข้อมูล</h2>
+        <button class="primary wide" @click="doExport">
+          <AppIcon name="share" /> ส่งออกข้อมูล (JSON)
+        </button>
+        <p v-if="exportMessage">{{ exportMessage }}</p>
+      </div>
+
+      <div class="card">
+        <h2>เซิร์ฟเวอร์ (สำหรับเจ้าหน้าที่)</h2>
+        <label
+          >ที่อยู่เซิร์ฟเวอร์<input v-model="serverUrl" type="url" placeholder="http://..."
+        /></label>
+        <label
+          >รหัสเครื่อง (จากหน้าจอเครื่อง)<input
+            v-model="deviceCode"
+            type="text"
+            placeholder="KNEE-01"
+        /></label>
+        <button class="wide" @click="saveServer"><AppIcon name="save" /> บันทึก</button>
+        <button class="wide" :disabled="syncing" @click="doSync">
+          <AppIcon name="refresh" />
+          {{ syncing ? 'กำลังดึงข้อมูล...' : 'ดึงข้อมูลจากเครื่องบริหาร' }}
+        </button>
+        <p>ดึงข้อมูลล่าสุด: {{ fmtSync(settings.settings.lastSync) }}</p>
+        <p v-if="syncMessage">{{ syncMessage }}</p>
+      </div>
+
+      <div class="card">
+        <h2>ตั้งค่าเครื่อง (สำหรับทดสอบ)</h2>
+        <!--
         A change takes effect once the current session ends, and only if the
         machine comes online within 30 seconds. Sent to an offline machine, it
         expires and has to be saved again.
         [TH] การเปลี่ยนค่าจะมีผลเมื่อรอบปัจจุบันจบแล้ว และต้องให้เครื่องออนไลน์ภายใน 30 วินาที
              ถ้าเครื่องออฟไลน์อยู่ ค่าที่ส่งจะหมดอายุและต้องกดบันทึกใหม่
       -->
-      <p class="hint-text">
-        การเปลี่ยนค่าจะมีผลเมื่อรอบปัจจุบันจบแล้ว และต้องให้เครื่องออนไลน์ภายใน 30 วินาที
-        ถ้าเครื่องออฟไลน์อยู่ ค่าที่ส่งจะหมดอายุและต้องกดบันทึกใหม่
-      </p>
-      <label>ยกขึ้น (วินาที)<input v-model="timingLift" type="number" min="1" max="20" placeholder="ไม่เปลี่ยน" /></label>
-      <label>ลดลง (วินาที)<input v-model="timingLower" type="number" min="1" max="20" placeholder="ไม่เปลี่ยน" /></label>
-      <label>ค้าง (วินาที)<input v-model="timingHold" type="number" min="1" max="60" placeholder="ไม่เปลี่ยน" /></label>
-      <label>พัก (วินาที)<input v-model="timingRest" type="number" min="1" max="60" placeholder="ไม่เปลี่ยน" /></label>
-      <label>
-        เวลาเดินทางสูงสุด (วินาที)
-        <input v-model="timingMaxTravel" type="number" min="1" max="20" placeholder="ไม่เปลี่ยน" />
-      </label>
-      <button class="wide" :disabled="savingTimings" @click="saveTimings">
-        <AppIcon name="save" />
-        {{ savingTimings ? 'กำลังบันทึก...' : 'บันทึกค่าเครื่อง' }}
-      </button>
-      <p v-if="timingsMessage">{{ timingsMessage }}</p>
-    </div>
-
-    <div class="card">
-      <h2>ข้อมูลผู้ใช้</h2>
-      <p>{{ profile.profile?.name }} (รหัส {{ profile.profile?.patientCode }})</p>
-      <button class="wide" @click="router.push({ name: 'setup' })">
-        <AppIcon name="pencil" /> แก้ไขข้อมูล
-      </button>
-    </div>
+        <p class="hint-text">
+          การเปลี่ยนค่าจะมีผลเมื่อรอบปัจจุบันจบแล้ว และต้องให้เครื่องออนไลน์ภายใน 30 วินาที
+          ถ้าเครื่องออฟไลน์อยู่ ค่าที่ส่งจะหมดอายุและต้องกดบันทึกใหม่
+        </p>
+        <label
+          >ยกขึ้น (วินาที)<input
+            v-model="timingLift"
+            type="number"
+            min="1"
+            max="20"
+            placeholder="ไม่เปลี่ยน"
+        /></label>
+        <label
+          >ลดลง (วินาที)<input
+            v-model="timingLower"
+            type="number"
+            min="1"
+            max="20"
+            placeholder="ไม่เปลี่ยน"
+        /></label>
+        <label
+          >ค้าง (วินาที)<input
+            v-model="timingHold"
+            type="number"
+            min="1"
+            max="60"
+            placeholder="ไม่เปลี่ยน"
+        /></label>
+        <label
+          >พัก (วินาที)<input
+            v-model="timingRest"
+            type="number"
+            min="1"
+            max="60"
+            placeholder="ไม่เปลี่ยน"
+        /></label>
+        <label>
+          เวลาเดินทางสูงสุด (วินาที)
+          <input
+            v-model="timingMaxTravel"
+            type="number"
+            min="1"
+            max="20"
+            placeholder="ไม่เปลี่ยน"
+          />
+        </label>
+        <button class="wide" :disabled="savingTimings" @click="saveTimings">
+          <AppIcon name="save" />
+          {{ savingTimings ? 'กำลังบันทึก...' : 'บันทึกค่าเครื่อง' }}
+        </button>
+        <p v-if="timingsMessage">{{ timingsMessage }}</p>
+      </div>
+    </details>
 
     <p class="credit">By Leo ;3</p>
   </main>
@@ -258,5 +330,108 @@ label {
 .credit {
   text-align: center;
   color: var(--c-muted);
+  margin-top: 1.5rem;
+}
+
+.row {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  width: 100%;
+  min-height: 4rem;
+  padding: 0.5rem 0;
+  border: 0;
+  border-bottom: 1px solid var(--c-border);
+  border-radius: 0;
+  background: transparent;
+  color: var(--c-text);
+  font-weight: 500;
+  text-align: left;
+}
+
+.row > :deep(.app-icon) {
+  color: var(--c-primary-dark);
+  font-size: 1.2rem;
+}
+
+.row-text {
+  flex: 1;
+  display: flex;
+  flex-direction: column;
+}
+
+.row-text small {
+  color: var(--c-muted);
+  font-weight: 400;
+  font-size: 0.85rem;
+}
+
+.time {
+  width: auto;
+  min-height: 2.5rem;
+  margin-top: 0.25rem;
+  padding: 0.25rem 0.5rem;
+}
+
+/* [TH] สวิตช์เปิด/ปิด ขนาดใหญ่ให้กดง่าย */
+/* A large on/off switch. */
+.switch {
+  flex-shrink: 0;
+  width: 3.4rem;
+  min-height: 2rem;
+  height: 2rem;
+  padding: 0.2rem;
+  border: 0;
+  border-radius: 1rem;
+  background: var(--c-border);
+  justify-content: flex-start;
+}
+
+.switch span {
+  width: 1.6rem;
+  height: 1.6rem;
+  border-radius: 50%;
+  background: #fff;
+}
+
+.switch[aria-checked='true'] {
+  background: var(--c-primary);
+  justify-content: flex-end;
+}
+
+/* [TH] ส่วนเจ้าหน้าที่ซ่อนไว้ กดเพื่อเปิด ผู้ป่วยจะได้ไม่เผลอเปลี่ยนค่า */
+/* Staff settings stay folded so a patient does not change them by accident. */
+.staff {
+  margin-top: 1.5rem;
+  border-radius: 0.875rem;
+  background: var(--c-primary-wash);
+  padding: 0 1rem;
+}
+
+.staff summary {
+  min-height: 3.5rem;
+  display: flex;
+  align-items: center;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.staff summary::after {
+  content: '+';
+  margin-left: auto;
+  font-size: 1.4rem;
+  color: var(--c-primary-dark);
+}
+
+.staff[open] summary::after {
+  content: '−';
+}
+
+.staff[open] {
+  padding-bottom: 1rem;
+}
+
+.staff .card {
+  border-top-color: var(--c-border);
 }
 </style>

@@ -3,6 +3,8 @@
 // Quiz screen (pre/post/satisfaction): answer per question, score, and save the result.
 import { computed, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
+import AppIcon from '@/components/AppIcon.vue'
+import StepBar from '@/components/StepBar.vue'
 import { loadQuizContent, type QuizContent } from '@/lib/content'
 import { scoreQuiz } from '@/lib/quiz'
 import { useQuizStore } from '@/stores/quiz'
@@ -15,6 +17,7 @@ const data = ref<QuizContent | null>(null)
 const loading = ref(true)
 const contentError = ref(false)
 const quiz = computed(() => data.value?.quizzes.find((q) => q.id === route.params.quizId))
+const LETTERS = ['ก', 'ข', 'ค', 'ง', 'จ', 'ฉ', 'ช', 'ซ']
 const qIndex = ref(0)
 const answers = ref<number[]>([])
 const done = ref(false)
@@ -74,25 +77,28 @@ async function answer(choiceIndex: number) {
     <p v-else-if="!quiz">ไม่พบแบบทดสอบ</p>
 
     <template v-else-if="!done">
-      <p class="progress">ข้อ {{ qIndex + 1 }} / {{ quiz.questions.length }}</p>
-      <div class="bar" aria-hidden="true">
-        <span :style="{ width: `${((qIndex + 1) / quiz.questions.length) * 100}%` }"></span>
-      </div>
-      <h2 class="card question">{{ quiz!.questions[qIndex]!.text }}</h2>
+      <StepBar
+        :current="qIndex + 1"
+        :total="quiz.questions.length"
+        :label="`ข้อ ${qIndex + 1} จาก ${quiz.questions.length}`"
+      />
+      <h2 class="question">{{ quiz!.questions[qIndex]!.text }}</h2>
       <button
         v-for="(choice, i) in quiz!.questions[qIndex]!.choices"
         :key="i"
         class="choice"
         @click="answer(i)"
       >
-        {{ choice }}
+        <span class="letter" aria-hidden="true">{{ LETTERS[i] }}</span>
+        <span>{{ choice }}</span>
       </button>
     </template>
 
     <template v-else>
-      <div class="card center">
+      <div class="done">
+        <span class="tick"><AppIcon name="check" /></span>
         <h2>เสร็จเรียบร้อย ขอบคุณ</h2>
-        <p v-if="quiz.id !== 'satisfaction'">
+        <p v-if="quiz.id !== 'satisfaction'" class="score">
           ได้ {{ finalScore }} จาก {{ quiz.questions.length }} คะแนน
         </p>
       </div>
@@ -102,54 +108,73 @@ async function answer(choiceIndex: number) {
 </template>
 
 <style scoped>
-.progress {
-  color: var(--c-muted);
-  font-variant-numeric: tabular-nums;
-  margin-bottom: 0.375rem;
-}
-
-.bar {
-  height: 0.5rem;
-  background: var(--c-primary-wash);
-  overflow: hidden;
-  margin-bottom: 1rem;
-}
-
-.bar span {
-  display: block;
-  height: 100%;
-  background: var(--c-primary);
-}
-
-@media (prefers-reduced-motion: no-preference) {
-  .bar span {
-    transition: width 0.3s ease-out;
-  }
-}
-
 .question {
-  font-size: 1.25rem;
+  font-size: 1.4rem;
+  margin-bottom: 1rem;
 }
 
 .choice {
   display: flex;
   justify-content: flex-start;
+  gap: 0.75rem;
   width: 100%;
   text-align: left;
   font-size: 1.1rem;
   font-weight: 400;
   margin-bottom: 0.625rem;
-  min-height: 3.5rem;
-  padding: 0.75rem 1rem;
-  border-width: 1px;
+  min-height: 3.75rem;
+  padding: 0.6rem 1rem 0.6rem 0.6rem;
   overflow-wrap: anywhere;
 }
 
-.center {
+/* [TH] ตัวอักษร ก ข ค ง หน้าคำตอบ ช่วยให้บอกกันได้ว่าเลือกข้อไหน */
+/* Thai letters ก ข ค ง label each answer. */
+.letter {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2.25rem;
+  height: 2.25rem;
+  border-radius: 50%;
+  background: var(--c-primary-wash);
+  color: var(--c-primary-dark);
+  font-weight: 600;
+}
+
+.done {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.5rem;
   text-align: center;
+  padding: 3rem 0 2.5rem;
+}
+
+.tick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 4.5rem;
+  height: 4.5rem;
+  border-radius: 50%;
+  background: var(--c-primary);
+  color: #fff;
+  font-size: 2rem;
+}
+
+.done h2 {
+  font-size: 1.5rem;
+}
+
+.score {
+  font-size: 1.4rem;
+  font-weight: 600;
+  color: var(--c-primary);
 }
 
 .wide {
   width: 100%;
+  min-height: 4rem;
 }
 </style>

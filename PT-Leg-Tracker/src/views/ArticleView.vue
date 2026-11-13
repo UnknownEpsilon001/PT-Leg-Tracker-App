@@ -10,11 +10,12 @@ const route = useRoute()
 const content = ref<KnowledgeContent | null>(null)
 const loading = ref(true)
 const contentError = ref(false)
-const article = computed(() =>
-  content.value?.sections
-    .flatMap((section) => section.articles)
-    .find((item) => item.id === route.params.id),
-)
+const all = computed(() => content.value?.sections.flatMap((section) => section.articles) ?? [])
+const index = computed(() => all.value.findIndex((item) => item.id === route.params.id))
+const article = computed(() => all.value[index.value])
+// The next topic in reading order, so the patient never has to go back to the list.
+// [TH] เรื่องถัดไปตามลำดับ ผู้ป่วยจะได้ไม่ต้องย้อนกลับไปหน้ารายการ
+const next = computed(() => all.value[index.value + 1])
 
 onMounted(async () => {
   try {
@@ -47,6 +48,14 @@ watchEffect(async () => {
       <h1>{{ article.title }}</h1>
       <img v-if="article.image" :src="article.image" :alt="article.imageAlt" class="illus" />
       <p class="body">{{ article.body }}</p>
+      <button
+        v-if="next"
+        class="next"
+        @click="$router.replace({ name: 'article', params: { id: next.id } })"
+      >
+        <span class="next-label">เรื่องถัดไป</span>
+        <span class="next-title">{{ next.title }}</span>
+      </button>
     </template>
     <p v-else>ไม่พบเนื้อหา</p>
   </main>
@@ -67,7 +76,30 @@ h1 {
 }
 
 .body {
-  font-size: 1.1rem;
+  font-size: 1.15rem;
+  line-height: 1.7;
   white-space: pre-line;
+}
+
+.next {
+  width: 100%;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 0;
+  margin-top: 1.5rem;
+  padding: 0.75rem 1rem;
+  border-color: var(--c-primary);
+  text-align: left;
+}
+
+.next-label {
+  font-weight: 400;
+  font-size: 0.85rem;
+  color: var(--c-muted);
+}
+
+.next-title {
+  font-size: 1.1rem;
+  color: var(--c-primary-dark);
 }
 </style>

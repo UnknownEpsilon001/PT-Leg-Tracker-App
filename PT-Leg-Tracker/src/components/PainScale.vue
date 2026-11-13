@@ -39,10 +39,12 @@ defineEmits<{ 'update:modelValue': [value: number] }>()
 }
 
 .scale button {
-  min-height: 3.25rem;
-  font-size: 1.25rem;
+  min-height: 3.5rem;
+  font-size: 1.4rem;
   font-weight: 700;
-  border-width: 2px;
+  font-variant-numeric: tabular-nums;
+  border-width: 2.5px;
+  border-radius: 0.75rem;
   background: var(--c-card);
 }
 
