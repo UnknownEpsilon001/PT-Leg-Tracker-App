@@ -411,10 +411,10 @@ async function save() {
 }
 
 onMounted(async () => {
-  // Step 3 shows the guide's "wear the device" picture; no picture is fine.
-  // [TH] ขั้นที่ 3 ใช้รูป "สวมอุปกรณ์" จากหน้าวิธีใช้เครื่อง ถ้าโหลดไม่ได้ก็ไม่แสดงรูป
+  // Step 3 shows the guide's strap picture (step id "strap-leg"); no picture is fine.
+  // [TH] ขั้นที่ 3 ใช้รูปรัดสายที่ขา (ขั้นตอน id "strap-leg") จากหน้าวิธีใช้เครื่อง ถ้าไม่มีก็ไม่แสดงรูป
   void loadDeviceGuide()
-    .then((g) => (wearImage.value = g.steps[1]?.image ?? null))
+    .then((g) => (wearImage.value = g.steps.find((s) => s.id === 'strap-leg')?.image ?? null))
     .catch(() => {})
   if (!serverUrl.value || !deviceCode.value) return
   try {

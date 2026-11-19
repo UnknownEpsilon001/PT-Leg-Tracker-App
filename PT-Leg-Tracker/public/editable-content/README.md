@@ -67,12 +67,16 @@ For example:
 
 ```json
 {
-  "id": "step-1",
+  "id": "plug-in",
   "title": "ขั้นตอนที่ 1",
   "caption": "คำอธิบายขั้นตอน",
-  "image": "/editable-content/images/guide/step-1.svg"
+  "image": "/editable-content/images/guide/plug-in.jpg"
 }
 ```
+
+The exercise screen shows the picture of the step whose `id` is `strap-leg`
+before the machine starts. Keep that id on the strapping step, or the picture
+there is left out.
 
 `videos` can mix YouTube and offline file videos. An empty list is valid and
 shows the app's existing “no videos” message:
