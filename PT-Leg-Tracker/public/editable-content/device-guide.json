@@ -1,5 +1,7 @@
 {
-  "videos": [],
+  "videos": [
+    { "type": "youtube", "id": "8epqsyAOZgE", "title": "วิดีโอสาธิตการใช้เครื่อง" }
+  ],
   "steps": [
     {
       "id": "plug-in",
