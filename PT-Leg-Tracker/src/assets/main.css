@@ -119,7 +119,8 @@ select:focus-visible {
 .page {
   max-width: 40rem;
   margin: 0 auto;
-  padding: 1.25rem 1rem 3rem;
+  /* bottom room so the floating AI mic never covers the last button */
+  padding: 1.25rem 1rem 6rem;
 }
 
 /* [TH] .card เป็นช่วงเนื้อหาบนหน้า คั่นด้วยเส้นด้านบน ไม่ใช่กล่องลอย */

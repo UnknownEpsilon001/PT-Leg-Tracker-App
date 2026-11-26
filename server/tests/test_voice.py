@@ -142,6 +142,23 @@ def test_gemini_unavailable_tells_client(clock):
         assert ws.receive_json() == {"type": "error", "code": "ai_unavailable"}
 
 
+def test_second_conversation_for_a_device_is_busy(clock):
+    session = FakeSession([])  # stays quiet, so the first conversation stays open
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=d1") as first:
+        first.receive_json()
+        with client.websocket_connect("/api/voice?deviceId=d1") as second:
+            assert second.receive_json() == {"type": "error", "code": "busy"}
+        with client.websocket_connect("/api/voice?deviceId=d2") as other:
+            assert other.receive_json() == {"type": "ready"}
+            other.send_text('{"type": "end"}')
+        first.send_text('{"type": "end"}')
+    # closed conversations free their slot
+    with client.websocket_connect("/api/voice?deviceId=d1") as again:
+        assert again.receive_json() == {"type": "ready"}
+        again.send_text('{"type": "end"}')
+
+
 # --- tools ---
 
 def test_start_tool_queues_voice_start_and_reports_conflict(clock):

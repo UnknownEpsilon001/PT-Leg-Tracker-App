@@ -5,6 +5,7 @@ import { watchEffect } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import AppIcon from '@/components/AppIcon.vue'
+import VoiceAssistant from '@/components/VoiceAssistant.vue'
 
 const route = useRoute()
 const router = useRouter()
@@ -29,6 +30,7 @@ watchEffect(() => {
         <component :is="Component" />
       </Transition>
     </RouterView>
+    <VoiceAssistant />
   </div>
 </template>
 

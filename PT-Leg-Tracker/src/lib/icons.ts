@@ -35,6 +35,8 @@ export const ICONS: Record<string, string[]> = {
   play: ['M6 3l14 9-14 9V3z'],
   stop: ['M7 6h10a1 1 0 0 1 1 1v10a1 1 0 0 1-1 1H7a1 1 0 0 1-1-1V7a1 1 0 0 1 1-1z'],
   check: ['M20 6 9 17l-5-5'],
+  mic: ['M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3z', 'M19 10v2a7 7 0 0 1-14 0v-2', 'M12 19v3'],
+  x: ['M18 6 6 18', 'm6 6 12 12'],
   'chevron-left': ['m15 18-6-6 6-6'],
   clipboard: [
     'M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2',

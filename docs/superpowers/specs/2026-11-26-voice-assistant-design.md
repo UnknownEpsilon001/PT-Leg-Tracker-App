@@ -70,7 +70,13 @@ Tool calling was checked against `gemini-3.8-live` before Step 1: the model call
 | Server to client | `{"type":"turn_complete"}` | Gemini finished a turn. A turn with a tool call sends one with no audio before the spoken answer, so a client must not treat `turn_complete` as the end of the reply. |
 | Server to client | `{"type":"error","code":"ai_unavailable"}` | No key, no network or Gemini failed. Play the offline cue. |
 
+| Server to client | `{"type":"error","code":"busy"}` | This device already has a conversation open, or four are open in total. The server has no login, so the cap limits how much Gemini credit a stranger on the network can spend. |
+
 The server closes any conversation after 300 s.
+
+## App client (built in Step 2)
+
+A floating mic button on every screen except setup (`PT-Leg-Tracker/src/components/VoiceAssistant.vue`, `src/lib/voice.ts`). One tap opens a hands-free conversation, and a second tap ends it. A bottom panel shows the conversation as chat bubbles, with a listening or speaking dot. The app runs half-duplex: it stops sending mic audio while the reply plays and for 0.3 s after, and it closes the conversation after 5 s with neither speech nor playback. Android needs `RECORD_AUDIO`, and the WebView asks for it at the first tap.
 
 ### The `voice_start` command
 

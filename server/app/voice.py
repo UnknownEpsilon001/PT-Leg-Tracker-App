@@ -14,6 +14,7 @@ Server -> client
           {"type": "interrupted"}     drop any reply audio still buffered
           {"type": "turn_complete"}   also sent, without audio, after a tool call
           {"type": "error", "code": "ai_unavailable"}   play the offline cue
+          {"type": "error", "code": "busy"}   this device already has a conversation open
 
 [TH] ตัวกลางผู้ช่วยเสียง: อุปกรณ์หรือแอป <-> เซิร์ฟเวอร์นี้ <-> Gemini Live
      หนึ่ง WebSocket ต่อหนึ่งบทสนทนา คีย์ Gemini อยู่ที่เซิร์ฟเวอร์เท่านั้น
@@ -281,9 +282,29 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 await ws.send_json({"type": "turn_complete"})
 
 
+# The server has no login, so anyone who reaches it can open a conversation and
+# spend the Gemini key's credit. Cap it: one conversation per device, few in total.
+# [TH] เซิร์ฟเวอร์ไม่มีการล็อกอิน ใครเข้าถึงได้ก็เปิดบทสนทนาและใช้เครดิตคีย์ Gemini ได้
+#      จึงจำกัดไว้ที่หนึ่งบทสนทนาต่ออุปกรณ์ และรวมไม่เกิน MAX_CONVERSATIONS
+MAX_CONVERSATIONS = 4
+_open: set[str] = set()
+
+
 @router.websocket("/api/voice")
 async def voice(ws: WebSocket, deviceId: str = "default"):
     await ws.accept()
+    if deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
+        await ws.send_json({"type": "error", "code": "busy"})
+        await ws.close()
+        return
+    _open.add(deviceId)
+    try:
+        await _converse(ws, deviceId)
+    finally:
+        _open.discard(deviceId)
+
+
+async def _converse(ws: WebSocket, deviceId: str) -> None:
     service = ws.app.state.service
     try:
         async with ws.app.state.voice_connect() as session:
