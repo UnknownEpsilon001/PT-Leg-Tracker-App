@@ -602,6 +602,10 @@ static void voiceStart(uint32_t now, bool linkUp) {
     // No screen to confirm or cancel on, so no AI start at all.
     // [TH] ไม่มีจอให้ยืนยันหรือยกเลิก จึงไม่ยอมให้ AI เริ่มเลย
     Serial.println("voice: start refused, display link is down");
+  } else if (gSession.faulted()) {
+    // Getting out of a fault takes a person at the panel, never a voice.
+    // [TH] การออกจากสถานะผิดพลาดต้องมีคนอยู่ที่หน้าปัด ไม่ใช่สั่งด้วยเสียง
+    Serial.println("voice: start refused, machine is in FAULT - use the panel");
   } else if (gSession.running() || gSession.confirming()) {
     Serial.println("voice: start ignored, a session or confirm is already up");
   } else {
@@ -1032,9 +1036,17 @@ void loop() {
     // The AI countdown: confirm when it runs out, forget it once Confirm has
     // been left any other way (cancelled, confirmed, expired, stopped).
     // [TH] การนับถอยหลังของ AI: ยืนยันเมื่อหมดเวลา และลืมไปเมื่อออกจากหน้ายืนยันด้วยทางอื่นแล้ว
+    // A lost display link drops the mode back to confirm-with-button, and a
+    // countdown nobody can see or cancel any more is cancelled, never finished.
+    // [TH] ลิงก์จอหลุดให้กลับเป็นโหมดยืนยันด้วยปุ่ม และการนับถอยหลังที่ไม่มีใครเห็นหรือยกเลิกได้แล้วจะถูกยกเลิก ไม่ปล่อยให้นับจบ
+    if (!linkUp) gAiDirect = false;
     if (gAutoConfirmAt) {
       if (!gSession.confirming()) {
         gAutoConfirmAt = 0;
+      } else if (!linkUp) {
+        gAutoConfirmAt = 0;
+        Serial.println("voice: display link lost, countdown cancelled");
+        gSession.cancelConfirm(now);
       } else if ((int32_t)(now - gAutoConfirmAt) >= 0) {
         gAutoConfirmAt = 0;
         Serial.println("voice: countdown done, starting");
