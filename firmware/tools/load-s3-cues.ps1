@@ -1,7 +1,7 @@
 # [TH] เขียนไฟล์เสียงแจ้ง (.wav) ลงแฟลชของบอร์ด ESP32-S3 เป็นภาพ LittleFS
-#      ใช้กับ firmware/s3-audio-bringup ซึ่งมีตารางพาร์ทิชันของตัวเอง
+#      ใช้กับ firmware/s3-audio-bringup ที่แฟลชด้วยตารางพาร์ทิชัน esp_sr_16
 # Writes the cue .wav files into the ESP32-S3's flash as a LittleFS image, at the
-# data partition in firmware/s3-audio-bringup/partitions.csv. Flash the sketch
+# data partition in the esp_sr_16 partition scheme. Flash the sketch
 # first; this only touches the data partition, so the sketch stays.
 #
 #   .\firmware\tools\load-s3-cues.ps1                   # cues from firmware/sd/sounds
@@ -14,10 +14,10 @@ param(
 )
 $ErrorActionPreference = "Stop"
 
-# Must match the "spiffs" row of firmware/s3-audio-bringup/partitions.csv.
-# [TH] ต้องตรงกับแถว spiffs ใน partitions.csv ของสเก็ตช์
+# Must match the "spiffs" row of the core's esp_sr_16.csv partition table.
+# [TH] ต้องตรงกับแถว spiffs ในตารางพาร์ทิชัน esp_sr_16.csv ของคอร์
 $Offset = 0x610000
-$Size = 0x9F0000
+$Size = 0x600000
 
 $tools = Join-Path $env:LOCALAPPDATA "Arduino15\packages\esp32\tools"
 function Find-Tool([string]$name, [string]$exe) {

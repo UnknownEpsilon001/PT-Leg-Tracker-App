@@ -91,7 +91,11 @@ A floating mic button on every screen except setup (`PT-Leg-Tracker/src/componen
 | INMP441 | SCK / WS / SD | 4 / 5 / 6 (L/R to GND) |
 | MAX98357 | BCLK / LRC / DIN | 15 / 16 / 17 |
 
-These pins avoid the strapping pins (0, 3, 45, 46), USB (19, 20), flash and octal PSRAM (26-37), UART0 (43, 44) and the RGB LED (48). When the controller moves to the S3, the motor, buttons, lamp relay, RTC and CYD UART pick from what is left. The cues live in a LittleFS partition (`firmware/s3-audio-bringup/partitions.csv`), and `firmware/tools/load-s3-cues.ps1` writes them. Bench test: `firmware/s3-audio-bringup/`.
+These pins avoid the strapping pins (0, 3, 45, 46), USB (19, 20), flash and octal PSRAM (26-37), UART0 (43, 44) and the RGB LED (48). When the controller moves to the S3, the motor, buttons, lamp relay, RTC and CYD UART pick from what is left. The board uses the core's `esp_sr_16` partition scheme: a 3 MB app, 6 MB of LittleFS for the cues at 0x610000, and the wake word model. `firmware/tools/load-s3-cues.ps1` writes the cues. Bench test: `firmware/s3-audio-bringup/`.
+
+## Wake word (Step 5, compiled, not yet on hardware)
+
+The board uses ESP-SR's built-in WakeNet 9 "Hi ESP" model, which ships with the esp32 Arduino core. "MedFlex" needs a model trained with microWakeWord, plus a port of its TensorFlow Lite inference to Arduino, because no Arduino library runs microWakeWord models today. That stays a later step. A wake plays a short rising beep and then opens a conversation, the same as the talk button. WakeNet reads the I2S mic itself, so the sketch pauses it whenever something else reads the mic. The mic driver keeps the top 16 bits of the INMP441's 32-bit slots, the format WakeNet takes. The sketch and the AI get that signal ×4 (`micGain`), while WakeNet gets it unamplified. Whether "Hi ESP" triggers reliably at bedside distance is the first thing to check on the bench.
 
 ## S3 voice client (Step 4, compiled, not yet on hardware)
 

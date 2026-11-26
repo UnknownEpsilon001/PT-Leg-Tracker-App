@@ -374,12 +374,13 @@ A standalone sketch for the new ESP32-S3 N16R8 controller board. It proves the
 INMP441 mic and the MAX98357 amp before any audio code moves into the
 controller. Wiring and the serial commands are at the top of the `.ino`.
 
-1. Compile and upload with Flash Size 16MB, PSRAM "OPI PSRAM" and USB CDC On
-   Boot "Enabled". The sketch folder's `partitions.csv` replaces the partition
-   menu:
+1. Compile and upload with Flash Size 16MB, PSRAM "OPI PSRAM", USB CDC On
+   Boot "Enabled" and Partition Scheme "ESP SR 16M". That scheme gives a 3 MB
+   app, a 6 MB data partition for the cues, and a model partition that the
+   upload fills with the wake word model:
 
    ```powershell
-   arduino-cli compile --upload -p COMx --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc" firmware/s3-audio-bringup
+   arduino-cli compile --upload -p COMx --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc,PartitionScheme=esp_sr_16" firmware/s3-audio-bringup
    ```
 
 2. Put the cues in flash: `.\firmware\tools\load-s3-cues.ps1`. It builds a
@@ -396,10 +397,17 @@ controller. Wiring and the serial commands are at the top of the `.ino`.
    When the server or Gemini cannot be reached, it plays `/ai_offline.wav`, or
    `/stop.wav` until that cue exists. The serial log shows `[VOICE]` states and
    both sides' transcripts.
+5. Wake word (Step 5): say "Hi ESP". The board beeps (low then high) and opens
+   a conversation, the same as the button. This uses ESP-SR's built-in WakeNet
+   model until a custom "MedFlex" model is trained. WakeNet reads the mic
+   itself, so the sketch pauses it during a conversation, `r` and `m`, and
+   resumes it afterwards.
 
 The cues play unchanged. The S3 widens the 8-bit samples to 16-bit as it plays.
-`micShift` and `volume` near the top of the sketch are the bench calibration
-knobs.
+`micGain` and `volume` near the top of the sketch are the bench calibration
+knobs. `micGain` amplifies only what the sketch and the AI hear. WakeNet gets
+the raw signal, so if "Hi ESP" is missed at a normal distance, check the mic
+level with `m` first.
 
 [TH] สเก็ตช์ทดสอบแยกสำหรับบอร์ด ESP32-S3 ตัวใหม่ พิสูจน์ไมค์ INMP441 และแอมป์ MAX98357
      ก่อนย้ายโค้ดเสียงเข้าคอนโทรลเลอร์ ลำดับทดสอบ: t เสียงทดสอบ, a เสียงแจ้งทั้งหมด,

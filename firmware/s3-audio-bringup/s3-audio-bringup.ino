@@ -5,8 +5,9 @@
 //      เล่นเสียงแจ้งภาษาไทยจากแฟลชผ่าน MAX98357 อัดเสียงจาก INMP441 เล่นกลับ และวัดระดับไมค์
 //
 // Board: any ESP32-S3 N16R8 (16 MB flash, 8 MB octal PSRAM).
-//   Tools: Flash Size 16MB, PSRAM "OPI PSRAM", USB CDC On Boot "Enabled".
-//   partitions.csv in this folder replaces the partition menu.
+//   Tools: Flash Size 16MB, PSRAM "OPI PSRAM", USB CDC On Boot "Enabled",
+//   Partition Scheme "ESP SR 16M" (esp_sr_16): it flashes the wake word model
+//   and holds the cues in its 6 MB data partition.
 //
 // Wiring. These pins avoid the strapping pins (0, 3, 45, 46), USB (19, 20),
 // flash and octal PSRAM (26-37), UART0 (43, 44) and the RGB LED (48) that S3
@@ -22,7 +23,7 @@
 //   L/R                GND         SD, GAIN           leave open
 //                                  speaker + / -      4-8 ohm speaker
 //
-//   Talk button (Step 4, until the wake word): GPIO 7 to GND, momentary.
+//   Talk button: GPIO 7 to GND, momentary. Saying "Hi ESP" does the same.
 //
 // Serial monitor at 115200, then type a letter:
 //   h  help          c  list cues        1-9  play cue n     a  play all cues
@@ -33,6 +34,7 @@
 // copy voice_config.example.h to voice_config.h and fill in Wi-Fi and server.
 
 #include <ESP_I2S.h>
+#include <ESP_SR.h>
 #include <LittleFS.h>
 #include <vector>
 
@@ -52,10 +54,14 @@ static constexpr uint32_t RECORD_SEC = 3;
 
 // Calibration knobs: real parts differ, tune these on the bench.
 // [TH] ค่าปรับเทียบ ชิ้นส่วนจริงต่างกัน ให้ปรับที่หน้าโต๊ะทดลอง
-// INMP441 sends 24-bit samples in 32-bit slots. Shifting right by 14 instead of
-// 16 adds 12 dB, which a voice at arm's length needs. Lower it if it clips.
-// [TH] INMP441 ส่งตัวอย่าง 24 บิตในช่อง 32 บิต เลื่อนขวา 14 แทน 16 เพิ่มความดัง 12 dB ถ้าเสียงแตกให้ลดลง
-static int micShift = 14;
+// INMP441 sends 24-bit samples in 32-bit slots; the I2S driver keeps the top 16
+// bits, the format ESP-SR wants. That is quiet for a voice at arm's length, so
+// the copy the sketch and the AI get is multiplied by micGain (4 = +12 dB).
+// Lower it if recordings clip. The wake word sees the unamplified signal.
+// [TH] INMP441 ส่งตัวอย่าง 24 บิตในช่อง 32 บิต ไดรเวอร์ I2S เก็บไว้ 16 บิตบนตามที่ ESP-SR ต้องการ
+//      เสียงจึงเบา สำเนาที่สเก็ตช์และ AI ได้จะคูณด้วย micGain (4 = +12 dB) ถ้าเสียงแตกให้ลดลง
+//      ตัวตรวจคำปลุกได้สัญญาณที่ยังไม่ขยาย
+static int micGain = 4;
 // Output volume, 0-256. The MAX98357 is loud at full scale on a small speaker.
 // [TH] ความดังขาออก 0-256 MAX98357 ดังมากที่ค่าเต็มกับลำโพงเล็ก
 static int volume = 128;
@@ -178,11 +184,48 @@ static void tone() {
 // Reads up to n mic samples, scaled to 16-bit. Returns how many it got.
 // [TH] อ่านตัวอย่างเสียงไมค์ได้สูงสุด n ค่า ปรับเป็น 16 บิตแล้ว คืนจำนวนที่อ่านได้
 size_t micRead(int16_t *out, size_t n) {
-  static int32_t raw[256];
-  n = min(n, (size_t)256);
-  size_t got = micI2s.readBytes((char *)raw, n * 4) / 4;
-  for (size_t i = 0; i < got; i++) out[i] = (int16_t)constrain(raw[i] >> micShift, -32768, 32767);
+  size_t got = micI2s.readBytes((char *)out, n * 2) / 2;
+  for (size_t i = 0; i < got; i++) out[i] = (int16_t)constrain((int32_t)out[i] * micGain, -32768, 32767);
   return got;
+}
+
+// --- wake word ---------------------------------------------------------------
+// ESP-SR's WakeNet listens for "Hi ESP" until the custom MedFlex model exists.
+// It reads the mic itself, so anything else that reads the mic pauses it first.
+// [TH] WakeNet ของ ESP-SR ฟังคำว่า "Hi ESP" ไปก่อนจนกว่าจะมีโมเดล MedFlex ของเราเอง
+//      มันอ่านไมค์เอง งานอื่นที่จะอ่านไมค์ต้องหยุดมันก่อน
+static volatile bool wakeHeard = false;
+static bool srPaused = false;
+static bool srReady = false;
+
+static void onSrEvent(sr_event_t event, int, int) {
+  if (event == SR_EVENT_WAKEWORD) wakeHeard = true;
+}
+
+static void srPause() {
+  if (srReady && !srPaused) ESP_SR.pause();
+  srPaused = true;
+}
+
+static void srResume() {
+  if (srReady && srPaused) {
+    ESP_SR.setMode(SR_MODE_WAKEWORD);
+    ESP_SR.resume();
+  }
+  srPaused = false;
+  wakeHeard = false;
+}
+
+// Short rising beep: "I heard you, talk now".
+// [TH] เสียงบี๊ปสั้นขาขึ้น บอกว่า "ได้ยินแล้ว พูดได้เลย"
+static void wakeBeep() {
+  ampRate(16000);
+  static int16_t buf[160];
+  for (int block = 0; block < 25; block++) {
+    float f = block < 12 ? 880 : 1320;
+    for (int i = 0; i < 160; i++) buf[i] = (int16_t)(8000 * sinf(2 * PI * f * (block * 160 + i) / 16000));
+    ampWrite(buf, 160);
+  }
 }
 
 static void record() {
@@ -201,7 +244,7 @@ static void record() {
     recordedSamples += got;
   }
   say("done, peak %d (%.1f dBFS)%s\n", peak, 20 * log10f(max(peak, (int16_t)1) / 32768.0f),
-      peak < 300 ? " - very quiet: check SD/WS/SCK and L/R to GND" : peak > 32000 ? " - clipping: lower micShift" : "");
+      peak < 300 ? " - very quiet: check SD/WS/SCK and L/R to GND" : peak > 32000 ? " - clipping: lower micGain" : "");
 }
 
 static void playRecording() {
@@ -262,6 +305,10 @@ void setup() {
   if (!micI2s.begin(I2S_MODE_STD, MIC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO,
                     I2S_STD_SLOT_LEFT))
     say("mic I2S failed to start\n");
+  // Keep the top 16 bits of each 32-bit slot: the format ESP-SR reads.
+  // [TH] เก็บ 16 บิตบนของแต่ละช่อง 32 บิต ซึ่งเป็นรูปแบบที่ ESP-SR อ่าน
+  micI2s.configureRX(MIC_RATE, I2S_DATA_BIT_WIDTH_32BIT, I2S_SLOT_MODE_MONO,
+                     I2S_RX_TRANSFORM_32_TO_16);
   ampI2s.setPins(PIN_AMP_BCLK, PIN_AMP_LRC, PIN_AMP_DIN);
   if (!ampI2s.begin(I2S_MODE_STD, 22050, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO))
     say("amp I2S failed to start\n");
@@ -270,6 +317,14 @@ void setup() {
   loadCueList();
   pinMode(PIN_TALK_BTN, INPUT_PULLUP);
   voiceBegin();
+  // ESP-SR wants at least one command phrase. It never leaves wake-word mode
+  // here, so the phrase is never listened for.
+  // [TH] ESP-SR ต้องมีวลีคำสั่งอย่างน้อยหนึ่งวลี แต่ที่นี่ไม่ออกจากโหมดคำปลุกเลย จึงไม่เคยถูกฟัง
+  static const sr_cmd_t unused[] = {{0, "hello"}};
+  ESP_SR.onEvent(onSrEvent);
+  srReady = ESP_SR.begin(micI2s, unused, 1, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M");
+  say(srReady ? "wake word: say \"Hi ESP\"\n"
+              : "wake word failed to start: flash with PartitionScheme=esp_sr_16\n");
   info();
   help();
   listCues();
@@ -292,8 +347,13 @@ static bool talkPressed() {
 
 void loop() {
   int c = Serial.available() ? Serial.read() : Serial0.available() ? Serial0.read() : -1;
-  if (c == 'v' || talkPressed()) {
+  bool woke = wakeHeard && !voiceActive();
+  if (woke || c == 'v' || talkPressed()) {
     meterOn = false;  // the conversation owns the mic
+    bool starting = !voiceActive();
+    srPause();
+    if (woke) say("[WAKE] heard \"Hi ESP\"\n");
+    if (starting) wakeBeep();
     voiceToggle();
   } else if (voiceActive()) {
     // other commands wait until the conversation ends
@@ -304,12 +364,19 @@ void loop() {
   } else if (c == 'a') {
     for (auto &cue : cues) playWav(cue);
   } else if (c == 't') tone();
-  else if (c == 'r') record();
-  else if (c == 'p') playRecording();
-  else if (c == 'm') meterOn = !meterOn;
-  else if (c == 'i') info();
+  else if (c == 'r') {
+    srPause();
+    record();
+  } else if (c == 'p') playRecording();
+  else if (c == 'm') {
+    meterOn = !meterOn;
+    if (meterOn) srPause();
+  } else if (c == 'i') info();
   else if (c == 'c') listCues();
   else if (c == 'h') help();
   voiceTick();
   if (meterOn && !voiceActive()) meterTick();
+  // Back to listening for the wake word once nothing else needs the mic.
+  // [TH] กลับไปฟังคำปลุกเมื่อไม่มีงานอื่นใช้ไมค์แล้ว
+  if (srPaused && !voiceActive() && !meterOn) srResume();
 }
