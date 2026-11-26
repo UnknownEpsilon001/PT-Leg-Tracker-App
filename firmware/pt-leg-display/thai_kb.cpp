@@ -12,7 +12,7 @@
 //      เพราะ บ กับ ล จะหลุดไปแถวอื่น แล้วปุ่มถัดจากนั้นเลื่อนตามกันหมด ผังจึงไม่ตรงกับที่คนพิมพ์จำได้
 //      ใช้สิบสองคอลัมน์ ปุ่มกว้าง 26 พิกเซล ถือเป็นราคาที่ต้องจ่ายเพื่อความถูกต้องของผัง
 static const char* MAP_TH1[] = {
-  "ๅ", "/", "_", "ภ", "ถ", "  ุ", "  ึ", "ค", "ต", "จ", "ข", "ช", "\n",
+  "ๅ", "/", "-", "ภ", "ถ", "  ุ", "  ึ", "ค", "ต", "จ", "ข", "ช", "\n",
   "ๆ", "ไ", "ำ", "พ", "ะ", "  ั", "  ี", "ร", "น", "ย", "บ", "ล", "\n",
   "ฟ", "ห", "ก", "ด", "เ", "  ้", "  ่", "า", "ส", "ว", "ง", "ฃ", "\n",
   LV_SYMBOL_UP, "ผ", "ป", "แ", "อ", "  ิ", "  ื", "ท", "ม", "ใ", "ฝ", LV_SYMBOL_BACKSPACE, "\n",
@@ -99,6 +99,41 @@ static const lv_btnmatrix_ctrl_t CTRL_EN[] = {
   KB_SW | 2, KB_SW | 2, 4, KB_SW | 2
 };
 
+// The ?123 page, ours as well. LVGL's stock one has no : . , - _ ^ ~ ` | so a
+// server address (http://...) or a Wi-Fi password with any of them could not be
+// typed at all. This one carries the ten digits and all 32 printable ASCII
+// symbols, so every character a Latin field can hold is one page away. ABC goes
+// back to whichever script the page was opened from.
+// [TH] หน้า ?123 ก็ทำเองเช่นกัน หน้าที่มากับ LVGL ไม่มี : . , - _ ^ ~ ` | จึงพิมพ์ที่อยู่เซิร์ฟเวอร์ (http://...)
+//      หรือรหัสผ่าน WiFi ที่มีอักขระเหล่านี้ไม่ได้เลย หน้านี้มีตัวเลขสิบตัวและสัญลักษณ์ ASCII ที่พิมพ์ได้ครบทั้ง 32 ตัว
+//      ทุกอักขระที่ช่องภาษาอังกฤษรับได้จึงอยู่ห่างแค่หน้าเดียว ปุ่ม ABC พากลับไปภาษาที่ใช้อยู่ก่อนเปิดหน้านี้
+static const char* MAP_SYM[] = {
+  "1", "2", "3", "4", "5", "6", "7", "8", "9", "0", "-", "=", "\n",
+  "!", "@", "#", "$", "%", "^", "&", "*", "(", ")", "_", "+", "\n",
+  ":", ";", "\"", "'", ",", ".", "/", "?", "<", ">", "[", "]", "\n",
+  "~", "`", "|", "\\", "{", "}", LV_SYMBOL_BACKSPACE, "\n",
+  "ABC", LV_SYMBOL_KEYBOARD, " ", LV_SYMBOL_OK, ""
+};
+
+static const lv_btnmatrix_ctrl_t CTRL_SYM[] = {
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1,
+  1, 1, 1, 1, 1, 1, 2,
+  KB_SW | 2, KB_SW | 2, 6, KB_SW | 2
+};
+
+// Which letter page ?123 was opened from, kept on the keyboard object itself so
+// the two keyboards (settings and add-patient) remember their own. 0 = never set.
+// [TH] หน้าตัวอักษรที่กด ?123 มา เก็บไว้ในตัวแป้นพิมพ์เอง แป้นทั้งสองตัว (ตั้งค่าและลงทะเบียน) จึงจำของตัวเองแยกกัน 0 = ยังไม่เคยตั้ง
+static void rememberLetters(lv_obj_t* kb) {
+  lv_obj_set_user_data(kb, (void*)(intptr_t)(lv_keyboard_get_mode(kb) + 1));
+}
+static lv_keyboard_mode_t rememberedLetters(lv_obj_t* kb) {
+  intptr_t v = (intptr_t)lv_obj_get_user_data(kb);
+  return v ? (lv_keyboard_mode_t)(v - 1) : LV_KEYBOARD_MODE_TEXT_LOWER;
+}
+
 // LVGL's own keyboard handler knows only the keys in its own maps. A "?123" or
 // globe key defined in a user map is not one of them, so the stock handler types
 // the label into the textarea instead of switching pages — a patient called
@@ -133,12 +168,12 @@ static void thaiKbEvent(lv_event_t* e) {
     lv_keyboard_set_mode(kb, onThai ? LV_KEYBOARD_MODE_TEXT_LOWER : LV_KEYBOARD_MODE_USER_1);
     return;
   }
-  if (strcmp(txt, "?123") == 0 || strcmp(txt, "1#") == 0) {
+  if (strcmp(txt, "?123") == 0) {
+    rememberLetters(kb);
     lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_SPECIAL);
     return;
   }
-  if (strcmp(txt, "ABC") == 0) { lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_UPPER); return; }
-  if (strcmp(txt, "abc") == 0) { lv_keyboard_set_mode(kb, LV_KEYBOARD_MODE_TEXT_LOWER); return; }
+  if (strcmp(txt, "ABC") == 0) { lv_keyboard_set_mode(kb, rememberedLetters(kb)); return; }
 
   // Editing and closing, kept identical to what the stock handler did, so the
   // OK and X keys behave the way every other screen already expects.
@@ -182,6 +217,7 @@ void thaiKbApply(lv_obj_t* kb, bool startThai) {
   lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_USER_2, MAP_TH2, CTRL_TH2);
   lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_LOWER, MAP_EN1, CTRL_EN);
   lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_TEXT_UPPER, MAP_EN2, CTRL_EN);
+  lv_keyboard_set_map(kb, LV_KEYBOARD_MODE_SPECIAL, MAP_SYM, CTRL_SYM);
   // Everything here rests on the stock handler being gone. If it is not, both
   // run, and the one that does not recognise a user map's control keys appends
   // their labels to the textarea — a patient saved as "สมชาย?123", silently, onto
