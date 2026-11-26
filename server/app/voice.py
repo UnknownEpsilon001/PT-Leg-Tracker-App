@@ -1,0 +1,320 @@
+"""Voice assistant relay: device or app <-> this server <-> Gemini Live.
+
+One WebSocket per conversation at /api/voice?deviceId=...  The client streams
+mic audio up and plays the reply that comes down. The Gemini key stays here.
+
+Client -> server
+  binary  16-bit mono PCM at 16 kHz, any frame size
+  text    {"type": "end"}   the client is done (it owns the silence timer)
+
+Server -> client
+  binary  16-bit mono PCM at 24 kHz, in OUT_FRAME_BYTES frames, paced
+  text    {"type": "ready"}
+          {"type": "transcript", "role": "user" | "ai", "text": "..."}
+          {"type": "interrupted"}     drop any reply audio still buffered
+          {"type": "turn_complete"}   also sent, without audio, after a tool call
+          {"type": "error", "code": "ai_unavailable"}   play the offline cue
+
+[TH] ตัวกลางผู้ช่วยเสียง: อุปกรณ์หรือแอป <-> เซิร์ฟเวอร์นี้ <-> Gemini Live
+     หนึ่ง WebSocket ต่อหนึ่งบทสนทนา คีย์ Gemini อยู่ที่เซิร์ฟเวอร์เท่านั้น
+     ลูกข่ายส่งเสียงไมค์ขึ้นมาและเล่นเสียงตอบที่ส่งลงไป รูปแบบข้อความดูด้านบน
+"""
+
+import asyncio
+import json
+import logging
+import os
+import time
+from contextlib import asynccontextmanager
+from pathlib import Path
+
+from fastapi import APIRouter, WebSocket, WebSocketDisconnect
+
+from .service import ConflictError
+
+log = logging.getLogger("uvicorn.error")
+router = APIRouter()
+
+IN_RATE = 16000
+OUT_RATE = 24000
+# Mic audio is forwarded in 100 ms chunks: the device may send tiny frames, and
+# one Gemini message per 10 ms frame wastes the link.
+# [TH] รวมเสียงไมค์เป็นก้อนละ 100 ms ก่อนส่งต่อ อุปกรณ์อาจส่งเฟรมเล็กมาก
+IN_CHUNK_BYTES = IN_RATE * 2 // 10
+# Reply audio goes down in 40 ms frames, paced so the client never holds more
+# than OUT_LEAD_SEC ahead of what it has played. Gemini sends faster than real
+# time, and the ESP32 has a small buffer.
+# [TH] เสียงตอบส่งลงเป็นเฟรมละ 40 ms และคุมจังหวะไม่ให้ลูกข่ายมีเสียงค้างเกิน OUT_LEAD_SEC
+#      Gemini ส่งเร็วกว่าเวลาจริง แต่ ESP32 มีบัฟเฟอร์เล็ก
+OUT_FRAME_BYTES = OUT_RATE * 2 * 40 // 1000
+OUT_LEAD_SEC = 0.5
+# A conversation that outlives this is closed whatever the client does.
+# [TH] บทสนทนาที่นานเกินนี้จะถูกปิดเสมอ
+MAX_SESSION_SEC = 300
+
+MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
+
+SYSTEM = """คุณคือผู้ช่วยเสียงของเครื่อง Med-Flex Auto Smart เครื่องช่วยกายภาพบำบัดข้อเข่าสำหรับผู้สูงอายุที่มีภาวะข้อเข่าเสื่อม
+
+ข้อมูลเครื่อง (ใช้เฉพาะข้อมูลนี้เท่านั้น):
+- เครื่องยกขาขึ้นช้าๆ 7 วินาที ค้างไว้ 10 วินาที ลดขาลง 7 วินาที แล้วพัก 10 วินาที นับเป็น 1 รอบ
+- เครื่องนี้ไม่ใช่เครื่องนวด
+- แผงควบคุมมีปุ่ม RUN สำหรับเริ่มและหยุด ปุ่ม RESET และปุ่มหยุดฉุกเฉิน
+- จำนวนรอบเป้าหมายกำหนดโดยนักกายภาพบำบัด
+
+กฎ:
+- ตอบเป็นภาษาไทยเท่านั้น สั้น สุภาพ ไม่เกินสองประโยค เรียกผู้ใช้ว่า "คุณ"
+- ห้ามแต่งข้อมูลที่ไม่มีในรายการข้างบน ถ้าไม่ทราบให้บอกว่าไม่ทราบ และแนะนำให้ถามนักกายภาพบำบัด
+- ห้ามแนะนำจำนวนรอบ ท่าออกกำลังกาย หรือยา
+- จำนวนรอบที่ทำแล้ว รอบเป้าหมาย และสถานะเครื่อง ต้องมาจาก get_session_status เท่านั้น
+- ก่อนเรียก request_session_start ต้องถามผู้ใช้ก่อนว่า "ให้เริ่มเลยไหมคะ" และเรียกเมื่อผู้ใช้ตอบตกลงเท่านั้น
+- ถ้าผู้ใช้บอกว่าเจ็บ ให้เรียก stop_session และ log_pain_report แล้วแนะนำให้แจ้งนักกายภาพบำบัด
+- ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
+- ถ้าไม่แน่ใจว่าได้ยินถูกต้อง ให้ถามทวนก่อนตอบ"""
+
+TOOLS = [
+    {
+        "name": "get_session_status",
+        "description": "Live state of the machine: running or idle, reps done, rep target.",
+    },
+    {
+        "name": "request_session_start",
+        "description": "Ask the machine to start a session. The machine asks the patient"
+        " to confirm on its panel or counts down first. Only after the patient agreed.",
+    },
+    {
+        "name": "stop_session",
+        "description": "Stop the running session, or cancel a start that has not begun.",
+    },
+    {
+        "name": "log_pain_report",
+        "description": "Record that the patient reported knee pain, for the therapist.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {
+                "level": {"type": "INTEGER", "description": "Pain 0-10 if the patient said one"},
+                "note": {"type": "STRING", "description": "What the patient said, in Thai"},
+            },
+        },
+    },
+]
+
+
+def load_env(path: Path = Path(__file__).resolve().parent.parent / ".env") -> None:
+    """Read KEY=value lines from server/.env without overriding real env vars.
+
+    [TH] อ่านค่า KEY=value จาก server/.env โดยไม่ทับตัวแปรสภาพแวดล้อมที่ตั้งไว้จริง
+    """
+    if not path.exists():
+        return
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
+        key, sep, value = line.partition("=")
+        if sep and not key.strip().startswith("#"):
+            os.environ.setdefault(key.strip(), value.strip().strip('"'))
+
+
+def run_tool(service, device_id: str, name: str, args: dict) -> dict:
+    """Carry out one function call from Gemini. Conflicts go back to the model as
+    a reason it can say out loud, never as an exception that ends the call.
+
+    [TH] ทำตามคำขอฟังก์ชันจาก Gemini ถ้าชนสถานะจะส่งเหตุผลกลับให้โมเดลพูด ไม่โยนข้อผิดพลาดจนสายหลุด
+    """
+    try:
+        if name == "get_session_status":
+            cur = service.current(device_id)
+            return {
+                "state": cur["state"],
+                "reps": cur["reps"],
+                "targetReps": cur["targetReps"],
+                "deviceOnline": cur["deviceOnline"],
+            }
+        if name == "request_session_start":
+            service.queue_start(device_id, command="voice_start")
+            return {"ok": True, "note": "machine is asking the patient to confirm"}
+        if name == "stop_session":
+            service.queue_stop(device_id)
+            return {"ok": True}
+        if name == "log_pain_report":
+            level = args.get("level")
+            service.report_pain(
+                None if level is None else int(level), args.get("note"), device_id
+            )
+            return {"ok": True}
+    except ConflictError as exc:
+        return {"ok": False, "reason": str(exc)}
+    return {"ok": False, "reason": f"unknown tool {name}"}
+
+
+_client = None  # one genai client per process: a temporary one gets closed under us
+
+
+@asynccontextmanager
+async def gemini_connect():
+    """Open a Gemini Live session. Raises when there is no key or no network.
+
+    [TH] เปิดเซสชัน Gemini Live จะโยนข้อผิดพลาดถ้าไม่มีคีย์หรือไม่มีเครือข่าย
+    """
+    global _client
+    from google import genai
+    from google.genai import types
+
+    if not os.environ.get("GEMINI_API_KEY"):
+        raise RuntimeError("GEMINI_API_KEY is not set")
+    if _client is None:
+        # SDK 3.x defaults to API v1, where Live answers 404.
+        # [TH] SDK รุ่น 3.x ใช้ API v1 เป็นค่าเริ่มต้น ซึ่ง Live ตอบ 404
+        _client = genai.Client(http_options=types.HttpOptions(api_version="v1beta"))
+    speech = types.SpeechConfig(language_code="th-TH")
+    if os.environ.get("GEMINI_VOICE"):
+        speech.voice_config = types.VoiceConfig(
+            prebuilt_voice_config=types.PrebuiltVoiceConfig(
+                voice_name=os.environ["GEMINI_VOICE"]
+            )
+        )
+    config = types.LiveConnectConfig(
+        response_modalities=["AUDIO"],
+        system_instruction=SYSTEM,
+        tools=[types.Tool(function_declarations=TOOLS)],
+        # Pinned to Thai: auto-detect read short greetings as Vietnamese.
+        # [TH] ล็อกเป็นภาษาไทย เพราะการตรวจภาษาเองอ่านคำทักสั้นๆ เป็นภาษาเวียดนาม
+        input_audio_transcription=types.AudioTranscriptionConfig(
+            language_codes=["th-TH"], adaptation_phrases=["Med-Flex", "MedFlex"]
+        ),
+        output_audio_transcription=types.AudioTranscriptionConfig(language_codes=["th-TH"]),
+        speech_config=speech,
+    )
+    async with _client.aio.live.connect(model=MODEL, config=config) as session:
+        yield session
+
+
+async def _uplink(ws: WebSocket, session) -> None:
+    from google.genai import types
+
+    buf = bytearray()
+
+    async def flush(n: int) -> None:
+        chunk = bytes(buf[:n])
+        del buf[:n]
+        await session.send_realtime_input(
+            audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
+        )
+
+    while True:
+        msg = await ws.receive()
+        if msg["type"] == "websocket.disconnect":
+            return
+        if msg.get("bytes"):
+            buf += msg["bytes"]
+            while len(buf) >= IN_CHUNK_BYTES:
+                await flush(IN_CHUNK_BYTES)
+        elif msg.get("text"):
+            try:
+                kind = json.loads(msg["text"]).get("type")
+            except (ValueError, AttributeError):
+                continue
+            if kind == "end":
+                if len(buf) >= 2:
+                    await flush(len(buf) - len(buf) % 2)  # whole samples only
+                return
+
+
+async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
+    from google.genai import types
+
+    pending = bytearray()  # reply audio not yet a whole frame
+    played_from = 0.0  # when the current reply's first frame went out
+    sent_sec = 0.0  # reply audio sent since then
+
+    async def send_frame(frame: bytes) -> None:
+        nonlocal played_from, sent_sec
+        now = time.monotonic()
+        if sent_sec == 0.0:
+            played_from = now
+        # Sleep while the client already holds OUT_LEAD_SEC of unplayed audio.
+        # [TH] รอถ้าลูกข่ายยังมีเสียงที่ยังไม่ได้เล่นค้างเกิน OUT_LEAD_SEC
+        ahead = sent_sec - (now - played_from)
+        if ahead > OUT_LEAD_SEC:
+            await asyncio.sleep(ahead - OUT_LEAD_SEC)
+        await ws.send_bytes(frame)
+        sent_sec += len(frame) / (OUT_RATE * 2)
+
+    def reset_reply() -> None:
+        nonlocal sent_sec
+        pending.clear()
+        sent_sec = 0.0
+
+    while True:  # receive() ends after each turn, so loop it
+        async for msg in session.receive():
+            if msg.tool_call:
+                replies = []
+                for call in msg.tool_call.function_calls:
+                    result = run_tool(service, device_id, call.name, call.args or {})
+                    log.info("[VOICE] %s tool %s -> %s", device_id, call.name, result)
+                    replies.append(
+                        types.FunctionResponse(id=call.id, name=call.name, response=result)
+                    )
+                await session.send_tool_response(function_responses=replies)
+            if msg.data:
+                pending += msg.data
+                while len(pending) >= OUT_FRAME_BYTES:
+                    frame = bytes(pending[:OUT_FRAME_BYTES])
+                    del pending[:OUT_FRAME_BYTES]
+                    await send_frame(frame)
+            sc = msg.server_content
+            if sc is None:
+                continue
+            if sc.input_transcription and sc.input_transcription.text:
+                await ws.send_json(
+                    {"type": "transcript", "role": "user", "text": sc.input_transcription.text}
+                )
+            if sc.output_transcription and sc.output_transcription.text:
+                await ws.send_json(
+                    {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
+                )
+            if sc.interrupted:
+                reset_reply()
+                await ws.send_json({"type": "interrupted"})
+            if sc.turn_complete:
+                if len(pending) >= 2:
+                    await send_frame(bytes(pending[: len(pending) - len(pending) % 2]))
+                reset_reply()
+                await ws.send_json({"type": "turn_complete"})
+
+
+@router.websocket("/api/voice")
+async def voice(ws: WebSocket, deviceId: str = "default"):
+    await ws.accept()
+    service = ws.app.state.service
+    try:
+        async with ws.app.state.voice_connect() as session:
+            await ws.send_json({"type": "ready"})
+            log.info("[VOICE] %s conversation open", deviceId)
+            tasks = [
+                asyncio.create_task(_uplink(ws, session)),
+                asyncio.create_task(_downlink(ws, session, service, deviceId)),
+            ]
+            done, pending = await asyncio.wait(
+                tasks, timeout=MAX_SESSION_SEC, return_when=asyncio.FIRST_COMPLETED
+            )
+            for task in pending:
+                task.cancel()
+            await asyncio.gather(*pending, return_exceptions=True)
+            for task in done:
+                exc = task.exception()
+                if exc is not None and not isinstance(exc, WebSocketDisconnect):
+                    raise exc
+    except WebSocketDisconnect:
+        pass
+    except Exception as exc:
+        # No key, no network, or Gemini dropped us: the client plays its offline cue.
+        # [TH] ไม่มีคีย์ ไม่มีเครือข่าย หรือ Gemini ตัดการเชื่อมต่อ ลูกข่ายจะเล่นเสียงแจ้งออฟไลน์
+        log.warning("[VOICE] %s unavailable: %s", deviceId, exc)
+        try:
+            await ws.send_json({"type": "error", "code": "ai_unavailable"})
+        except Exception:
+            pass
+    log.info("[VOICE] %s conversation closed", deviceId)
+    try:
+        await ws.close()
+    except Exception:
+        pass

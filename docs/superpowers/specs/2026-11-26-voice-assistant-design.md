@@ -51,7 +51,32 @@ The Gemini API key lives on the server only. The server loads the patient's cont
 - `get_session_status`: live state, reps done, reps left, phase.
 - `log_pain_report(level, note)`: stores a pain event that the app flags for the therapist.
 - `request_session_start`: behaves according to the AI start mode below.
-- `stop_session`: stops the running session, the same as a RUN-toggle stop.
+- `stop_session`: stops the running session, the same as a RUN-toggle stop, or cancels a start that has not begun.
+
+Tool calling was checked against `gemini-3.8-live` before Step 1: the model called `get_session_status` and spoke the numbers it got back.
+
+## Server relay (built in Step 1)
+
+`server/app/voice.py`. One WebSocket per conversation at `/api/voice?deviceId=X`.
+
+| Direction | Frame | Meaning |
+|---|---|---|
+| Client to server | binary | 16-bit mono PCM, 16 kHz, any frame size. The server regroups it into 100 ms chunks. |
+| Client to server | `{"type":"end"}` | The client is done. The client owns the 5 s silence timer, because only it knows when playback finished and the mic reopened. |
+| Server to client | binary | 16-bit mono PCM, 24 kHz, in 40 ms frames (1920 bytes). The server paces them so the client never holds more than 0.5 s of unplayed audio. |
+| Server to client | `{"type":"ready"}` | Gemini is connected. Start streaming. |
+| Server to client | `{"type":"transcript","role":"user"\|"ai","text":...}` | Subtitles for the app. |
+| Server to client | `{"type":"interrupted"}` | Gemini dropped its reply. Empty the playback buffer. |
+| Server to client | `{"type":"turn_complete"}` | Gemini finished a turn. A turn with a tool call sends one with no audio before the spoken answer, so a client must not treat `turn_complete` as the end of the reply. |
+| Server to client | `{"type":"error","code":"ai_unavailable"}` | No key, no network or Gemini failed. Play the offline cue. |
+
+The server closes any conversation after 300 s.
+
+### The `voice_start` command
+
+`request_session_start` queues a new device command, `voice_start`, through the same one-slot queue as `start`. The server counts it as a start in every guard: a second start gets a conflict, `/current` shows `starting`, a stop before the device fetches it cancels it, and a stop after the fetch queues `stop`, because the device may be counting down. Current firmware logs unknown commands and ignores them, so the AI can't move today's machine until the firmware learns `voice_start`. The firmware then runs it through the AI start mode below. It never treats it like an app `start`, which skips the confirmation screen.
+
+`log_pain_report` writes to a new `pain_reports` table with the running session's id when there is one. The app doesn't show these yet.
 
 ## AI start mode
 

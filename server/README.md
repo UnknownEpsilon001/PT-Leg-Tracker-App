@@ -25,6 +25,14 @@ later runs only start the server. It prints two kinds of address:
 Do not port-forward 8000 on the router. The server has no login, so anyone who
 reaches it can start the motor.
 
+### Voice assistant key
+
+The voice assistant needs a Gemini API key on the server PC. Copy `.env.example`
+to `.env` and put the key after `GEMINI_API_KEY=`. Git ignores `.env`, so each PC
+needs its own copy. Without a key the server still runs, and voice clients get
+`ai_unavailable`. Optional: `GEMINI_LIVE_MODEL` (default `gemini-3.8-live`) and
+`GEMINI_VOICE`.
+
 ## Update the server PC
 
 Close the running server, then double-click `update-server.cmd`. It:
@@ -103,3 +111,4 @@ server or device from PowerShell:
 - ESP32: `GET /api/device/command`, `POST /api/device/event`, `POST /api/device/heartbeat`, `POST /api/device/session` (a finished session from the device's SD card, sent after the fact; merged by `uid`, safe to repeat)
 - App: `POST /api/sessions/start|stop`, `GET /api/sessions/current`,
   `POST /api/sessions/{id}/claim`, `GET /api/sessions?patientCode=X`
+- Voice (device or app): WebSocket `/api/voice?deviceId=X`. Message format at the top of `app/voice.py`.

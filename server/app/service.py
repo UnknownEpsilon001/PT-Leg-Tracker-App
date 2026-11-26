@@ -282,14 +282,18 @@ class SessionService:
 
     @_locked
     def queue_start(
-        self, device_id: str = DEFAULT_DEVICE_ID, target_reps: int | None = None
+        self,
+        device_id: str = DEFAULT_DEVICE_ID,
+        target_reps: int | None = None,
+        command: str = "start",
     ) -> None:
         # [TH] แอปสั่งเริ่ม: กันซ้ำหลายทาง (มีเซสชันเปิดอยู่ / คำสั่งค้าง / start กำลังไปถึงอุปกรณ์)
+        #      ผู้ช่วยเสียงใช้ฟังก์ชันเดียวกันด้วย command="voice_start"
         self._auto_close_if_silent(device_id)
         dev = self._device(device_id)
         if db.get_open_session(device_id) is not None:
             raise ConflictError("session already running")
-        if dev.pending_command() == "start":
+        if dev.start_pending():
             raise ConflictError("start already queued")
         if dev.start_in_flight():
             raise ConflictError("start in progress")
@@ -298,7 +302,7 @@ class SessionService:
         # [TH] ตั้งค่าก่อนคิวคำสั่ง เพื่อให้อุปกรณ์ที่ถามทันทีในรอบถัดไปเห็นเป้าหมายในคำตอบเดียวกัน
         if target_reps is not None:
             dev.set_desired_target(target_reps)
-        dev.queue_command("start")
+        dev.queue_command(command)
 
     @_locked
     def queue_stop(self, device_id: str = DEFAULT_DEVICE_ID) -> None:
@@ -309,7 +313,7 @@ class SessionService:
             # this the start kept repeating to the device for up to 30 s after the
             # user pressed stop, and the leg could still lift.
             # [TH] stop ก่อนที่ start จะกลายเป็นรอบ คือการยกเลิก start ไม่อย่างนั้น start ยังถูกส่งซ้ำอีกถึง 30 วินาที
-            if dev.pending_command() == "start" or dev.start_in_flight():
+            if dev.start_pending() or dev.start_in_flight():
                 if dev.cancel_start():
                     dev.queue_command("stop")  # the device may already be moving
                 return
@@ -344,7 +348,7 @@ class SessionService:
             }
         state = (
             "starting"
-            if dev.pending_command() == "start" or dev.start_in_flight()
+            if dev.start_pending() or dev.start_in_flight()
             else "idle"
         )
         return {
@@ -355,6 +359,20 @@ class SessionService:
             "deviceOnline": online,
             "targetReps": target_reps,
         }
+
+    @_locked
+    def report_pain(
+        self, level: int | None, note: str | None, device_id: str = DEFAULT_DEVICE_ID
+    ) -> str:
+        # [TH] บันทึกอาการเจ็บที่ผู้ป่วยบอกผู้ช่วยเสียง ผูกกับรอบที่กำลังทำงานถ้ามี
+        open_session = db.get_open_session(device_id)
+        return db.insert_pain_report(
+            device_id,
+            None if open_session is None else open_session["id"],
+            self._iso_now(),
+            level,
+            note,
+        )
 
     @_locked
     def claim(self, session_id: str, patient_code: str) -> bool:

@@ -13,6 +13,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
+from .voice import gemini_connect, load_env
+from .voice import router as voice_router
 
 VERSION = "0.1.0"
 log = logging.getLogger("uvicorn.error")
@@ -44,7 +46,8 @@ def build_info() -> dict[str, str]:
     }
 
 
-def create_app(service: SessionService | None = None) -> FastAPI:
+def create_app(service: SessionService | None = None, voice_connect=None) -> FastAPI:
+    load_env()
     app = FastAPI(title="Med-Flex Auto Smart Server")
     app.add_middleware(
         CORSMiddleware,
@@ -53,8 +56,12 @@ def create_app(service: SessionService | None = None) -> FastAPI:
         allow_headers=["*"],
     )
     app.state.service = service or SessionService()
+    # Tests pass a fake here so they never reach Gemini.
+    # [TH] ชุดทดสอบส่งตัวปลอมมาแทน จะได้ไม่ต่อไปที่ Gemini จริง
+    app.state.voice_connect = voice_connect or gemini_connect
     app.include_router(device_router)
     app.include_router(app_router)
+    app.include_router(voice_router)
 
     build = build_info()
     log.info(

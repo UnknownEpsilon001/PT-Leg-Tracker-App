@@ -53,8 +53,25 @@ _UID_INDEX = (
 _ready: set[str] = set()
 
 
+# Pain a patient reported to the voice assistant, for the therapist to see.
+# session_id is the session running at the time, or NULL between sessions.
+# [TH] อาการเจ็บที่ผู้ป่วยบอกผู้ช่วยเสียง ให้นักกายภาพบำบัดดู
+#      session_id คือรอบที่กำลังทำงานตอนนั้น หรือ NULL ถ้าไม่มีรอบทำงานอยู่
+_PAIN_SCHEMA = """
+CREATE TABLE IF NOT EXISTS pain_reports (
+  id TEXT PRIMARY KEY,
+  device_id TEXT NOT NULL,
+  session_id TEXT,
+  reported_at TEXT NOT NULL,
+  level INTEGER,
+  note TEXT
+)
+"""
+
+
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_SCHEMA)
+    conn.execute(_PAIN_SCHEMA)
     have = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
     for name, decl in _ADDED_COLUMNS.items():
         if name not in have:
@@ -183,6 +200,31 @@ def claim_session(session_id: str, patient_code: str) -> bool:
             (patient_code, session_id),
         )
         return cur.rowcount == 1
+
+
+def insert_pain_report(
+    device_id: str,
+    session_id: str | None,
+    reported_at: str,
+    level: int | None,
+    note: str | None,
+) -> str:
+    report_id = str(uuid.uuid4())
+    with _db() as conn:
+        conn.execute(
+            "INSERT INTO pain_reports (id, device_id, session_id, reported_at, level, note)"
+            " VALUES (?, ?, ?, ?, ?, ?)",
+            (report_id, device_id, session_id, reported_at, level, note),
+        )
+    return report_id
+
+
+def list_pain_reports(device_id: str) -> list[sqlite3.Row]:
+    with _db() as conn:
+        return conn.execute(
+            "SELECT * FROM pain_reports WHERE device_id = ? ORDER BY reported_at",
+            (device_id,),
+        ).fetchall()
 
 
 def list_sessions(patient_code: str) -> list[sqlite3.Row]:

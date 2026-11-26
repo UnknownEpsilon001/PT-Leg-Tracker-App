@@ -12,6 +12,13 @@ LIVE_EXTRAPOLATE_MAX_SEC = 5  # นับเวลาต่อเองได้
 log = logging.getLogger("uvicorn.error")
 DEVICE_OFFLINE_AFTER_SEC = 10  # ไม่ได้ยินสัญญาณชีพเกินนี้ถือว่าอุปกรณ์ออฟไลน์ (วินาที)
 
+# "voice_start" is a start the voice assistant asked for. The device runs it
+# through its own gate (the confirmation screen or a countdown), never at once
+# like an app "start". Both count as a start for every guard here.
+# [TH] "voice_start" คือคำสั่งเริ่มที่ผู้ช่วยเสียงขอ อุปกรณ์จะผ่านด่านของตัวเองก่อน
+#      (หน้ายืนยันหรือการนับถอยหลัง) ไม่เริ่มทันทีแบบ "start" ของแอป ทุกการตรวจในไฟล์นี้นับทั้งสองเป็นการเริ่ม
+START_COMMANDS = ("start", "voice_start")
+
 
 class DeviceState:
     def __init__(self, now=time.time):
@@ -49,7 +56,7 @@ class DeviceState:
         [TH] ยกเลิก start ที่ยังไม่กลายเป็นรอบ คืน True ถ้าอุปกรณ์ดึงไปแล้ว ซึ่งอาจเริ่มขยับแล้วและต้องสั่งหยุด
         """
         fetched = self.start_in_flight()
-        self.clear_pending_command("start")
+        self.clear_pending_start()
         self._start_command_fetched = False
         return fetched
 
@@ -84,7 +91,7 @@ class DeviceState:
             if command is not None:
                 log.info("[CMD] %s handed to device", command)
             self._handed_out = command
-        if command == "start":
+        if command in START_COMMANDS:
             if not self._start_command_fetched:
                 self._start_command_fetched = True
                 self._start_fetched_at = self._now()
@@ -100,7 +107,11 @@ class DeviceState:
     def clear_pending_start(self) -> None:
         """Drop a still-queued 'start' if the start intent is already satisfied
         (e.g. the physical button won the race before the device fetched it)."""
-        self.clear_pending_command("start")
+        for command in START_COMMANDS:
+            self.clear_pending_command(command)
+
+    def start_pending(self) -> bool:
+        return self.pending_command() in START_COMMANDS
 
     def clear_start_in_flight(self) -> None:
         """A start cannot be in flight across a completed session."""

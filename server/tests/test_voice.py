@@ -1,0 +1,198 @@
+# [TH] เทสตัวกลางผู้ช่วยเสียง: ใช้ Gemini ปลอม ตรวจการรวมก้อนเสียง การแบ่งเฟรม การคุมจังหวะ
+#      การเรียกฟังก์ชัน และคำสั่ง voice_start โดยไม่ต่ออินเทอร์เน็ต
+# Voice relay tests: a fake Gemini session checks audio chunking, frame splitting,
+# pacing, tool calls and the voice_start command without any network.
+import asyncio
+import time
+from contextlib import asynccontextmanager
+from types import SimpleNamespace as NS
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import db, voice
+from app.main import create_app
+from app.service import ConflictError, SessionService
+
+
+def content(**kw):
+    fields = dict(
+        input_transcription=None,
+        output_transcription=None,
+        interrupted=False,
+        turn_complete=False,
+    )
+    fields.update(kw)
+    return NS(**fields)
+
+
+def msg(data=None, tool_call=None, server_content=None):
+    return NS(data=data, tool_call=tool_call, server_content=server_content)
+
+
+def call(name, args=None, id="c1"):
+    return msg(tool_call=NS(function_calls=[NS(name=name, args=args or {}, id=id)]))
+
+
+class FakeSession:
+    """Replays scripted turns, records what the relay sent to Gemini."""
+
+    def __init__(self, turns):
+        self.turns = list(turns)
+        self.audio = []
+        self.tool_responses = []
+
+    async def send_realtime_input(self, audio):
+        self.audio.append(audio.data)
+
+    async def send_tool_response(self, function_responses):
+        self.tool_responses.append(function_responses)
+
+    async def receive(self):
+        if not self.turns:
+            await asyncio.sleep(3600)  # a quiet Gemini: wait for the client
+        for m in self.turns.pop(0):
+            yield m
+
+
+def make_client(clock, session=None, fail=False):
+    @asynccontextmanager
+    async def connect():
+        if fail:
+            raise RuntimeError("no key")
+        yield session
+
+    return TestClient(create_app(service=SessionService(now=clock), voice_connect=connect))
+
+
+def read_until_turn_complete(ws):
+    out = []
+    while True:
+        m = ws.receive()
+        if m.get("bytes") is not None:
+            out.append(m["bytes"])
+        else:
+            out.append(m["text"])
+            if '"turn_complete"' in m["text"]:
+                return out
+
+
+def test_tool_call_audio_frames_and_mic_chunks(clock):
+    reply = bytes(range(256)) * 12  # 3072 bytes: one full frame plus a remainder
+    session = FakeSession(
+        [
+            [call("get_session_status")],
+            [
+                msg(data=reply),
+                msg(server_content=content(output_transcription=NS(text="ยังไม่เริ่มค่ะ"))),
+                msg(server_content=content(turn_complete=True)),
+            ],
+        ]
+    )
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_bytes(b"\x01\x00" * 1700)  # 3400 bytes: one 100 ms chunk + 200 left
+        out = read_until_turn_complete(ws)
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"
+
+    frames = [o for o in out if isinstance(o, bytes)]
+    assert [len(f) for f in frames] == [voice.OUT_FRAME_BYTES, len(reply) - voice.OUT_FRAME_BYTES]
+    assert b"".join(frames) == reply
+    assert '{"type":"transcript","role":"ai","text":"ยังไม่เริ่มค่ะ"}' in [
+        o.replace(" ", "") for o in out if isinstance(o, str)
+    ]
+    assert [len(a) for a in session.audio] == [voice.IN_CHUNK_BYTES, 3400 - voice.IN_CHUNK_BYTES]
+    status = session.tool_responses[0][0]
+    assert status.id == "c1"
+    assert status.response["state"] == "idle"
+
+
+def test_reply_audio_is_paced(clock, monkeypatch):
+    monkeypatch.setattr(voice, "OUT_LEAD_SEC", 0.1)
+    half_second = b"\x00\x00" * (voice.OUT_RATE // 2)
+    session = FakeSession(
+        [[msg(data=half_second), msg(server_content=content(turn_complete=True))]]
+    )
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice") as ws:
+        ws.receive_json()
+        started = time.monotonic()
+        read_until_turn_complete(ws)
+        took = time.monotonic() - started
+    # 0.5 s of audio with a 0.1 s lead cannot go out in much under 0.4 s
+    assert took >= 0.3
+
+
+def test_interrupted_is_forwarded(clock):
+    session = FakeSession(
+        [[msg(server_content=content(interrupted=True)), msg(server_content=content(turn_complete=True))]]
+    )
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice") as ws:
+        ws.receive_json()
+        assert ws.receive_json() == {"type": "interrupted"}
+        assert ws.receive_json() == {"type": "turn_complete"}
+
+
+def test_gemini_unavailable_tells_client(clock):
+    client = make_client(clock, fail=True)
+    with client.websocket_connect("/api/voice") as ws:
+        assert ws.receive_json() == {"type": "error", "code": "ai_unavailable"}
+
+
+# --- tools ---
+
+def test_start_tool_queues_voice_start_and_reports_conflict(clock):
+    svc = SessionService(now=clock)
+    assert voice.run_tool(svc, "d1", "request_session_start", {}) ["ok"] is True
+    assert svc.poll_command("d1")["command"] == "voice_start"
+    again = voice.run_tool(svc, "d1", "request_session_start", {})
+    assert again == {"ok": False, "reason": "start already queued"}
+
+
+def test_stop_tool_cancels_unfetched_voice_start(clock):
+    svc = SessionService(now=clock)
+    svc.queue_start("d1", command="voice_start")
+    assert voice.run_tool(svc, "d1", "stop_session", {}) == {"ok": True}
+    assert svc.poll_command("d1")["command"] is None
+
+
+def test_stop_tool_stops_a_fetched_voice_start(clock):
+    # The device may already be counting down, so it needs a stop.
+    svc = SessionService(now=clock)
+    svc.queue_start("d1", command="voice_start")
+    svc.poll_command("d1")
+    voice.run_tool(svc, "d1", "stop_session", {})
+    assert svc.poll_command("d1")["command"] == "stop"
+
+
+def test_pain_tool_records_report_against_running_session(clock):
+    svc = SessionService(now=clock)
+    session_id = svc.handle_event("started", 0, 0, "d1")
+    assert voice.run_tool(svc, "d1", "log_pain_report", {"level": 6, "note": "เจ็บเข่า"}) == {"ok": True}
+    [row] = db.list_pain_reports("d1")
+    assert (row["session_id"], row["level"], row["note"]) == (session_id, 6, "เจ็บเข่า")
+
+
+def test_unknown_tool_is_refused(clock):
+    svc = SessionService(now=clock)
+    assert voice.run_tool(svc, "d1", "launch", {})["ok"] is False
+
+
+# --- voice_start in the session service ---
+
+def test_voice_start_shows_starting_and_blocks_app_start(clock):
+    svc = SessionService(now=clock)
+    svc.queue_start("d1", command="voice_start")
+    assert svc.current("d1")["state"] == "starting"
+    with pytest.raises(ConflictError):
+        svc.queue_start("d1")
+
+
+def test_started_event_clears_pending_voice_start(clock):
+    svc = SessionService(now=clock)
+    svc.queue_start("d1", command="voice_start")
+    svc.handle_event("started", 0, 0, "d1")
+    assert svc.poll_command("d1")["command"] is None
