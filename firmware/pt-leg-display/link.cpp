@@ -301,6 +301,12 @@ void Link::dispatch(const String& line) {
     //      เพราะข้อความที่เสียหายต้องไม่ถูกตีความว่าเป็นการยินยอมให้ขาเริ่มเคลื่อนไหว
     if (onConfirm) onConfirm(d["ok"] | false);
     return;
+  } else if (!strcmp(t, "mic")) {
+    // A board without a mic (today's controller) has no handler and ignores it.
+    // [TH] บอร์ดที่ไม่มีไมค์ (คอนโทรลเลอร์ตัวปัจจุบัน) ไม่มีตัวรับ จึงไม่ทำอะไร
+    if (onMic) onMic(d["on"] | false);
+  } else if (!strcmp(t, "miclevel")) {
+    if (onMicLevel) onMicLevel((uint8_t)min(100, (int)(d["peak"] | 0)));
   } else if (strcmp(t, "ping")) {
     // Parsed, but the type is not one this side handles — counted rather than
     // dropped silently, because a frame arriving with an unexpected type looks
@@ -315,6 +321,12 @@ void Link::dispatch(const String& line) {
 
 void Link::sendHello() {
   JsonDocument d; d["t"] = "hello"; emit(_io, d);
+}
+void Link::sendMic(bool on) {
+  JsonDocument d; d["t"] = "mic"; d["on"] = on; emit(_io, d);
+}
+void Link::sendMicLevel(uint8_t peak) {
+  JsonDocument d; d["t"] = "miclevel"; d["peak"] = peak; emit(_io, d);
 }
 void Link::sendPing() {
   JsonDocument d; d["t"] = "ping"; emit(_io, d);

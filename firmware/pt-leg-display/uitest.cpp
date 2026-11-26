@@ -204,6 +204,18 @@ static void handle(String cmd) {
     return;
   }
 
+  // Fake a mic level (0-100) on the settings-screen meter, as a "miclevel" from
+  // the controller would. No board with a mic talks to the CYD yet. The meter
+  // drops back to "no signal" 1.5 s after the last one, like a real feed.
+  // [TH] จำลองระดับเสียงไมค์ (0-100) บนมิเตอร์หน้าตั้งค่า เหมือน "miclevel" จากคอนโทรลเลอร์
+  //      ยังไม่มีบอร์ดที่มีไมค์ต่อกับจอ มิเตอร์จะกลับไปเป็น "ไม่มีสัญญาณ" 1.5 วินาทีหลังค่าล่าสุด
+  if (cmd.startsWith("mic ")) {
+    int peak = constrain(cmd.substring(4).toInt(), 0, 100);
+    uiMicLevel((uint8_t)peak);
+    Serial.printf("test: mic level %d\n", peak);
+    return;
+  }
+
   // The number that matters for the leak checks: open a dialog twenty times and
   // free_size must come back to where it started.
   // [TH] ตัวเลขสำคัญของการตรวจหน่วยความจำรั่ว เปิดหน้าต่างซ้ำยี่สิบครั้งแล้วค่า free_size ต้องกลับมาเท่าเดิม

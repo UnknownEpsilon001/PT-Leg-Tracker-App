@@ -64,6 +64,8 @@ one-shots are single events whose loss is silent and permanent.
 | `hello` | no | already re-sent every 3 s until settings arrive |
 | `state` | no | superseded 4× a second |
 | `ping` | no | superseded every second |
+| `mic` | no | re-sent every second while the settings screen is open |
+| `miclevel` | no | superseded ten times a second |
 
 The receiver replies `{"t":"ack","id":n}*CRC` and remembers the last 8 ids to
 suppress duplicates. The ack is sent **before** the duplicate check on purpose: a
@@ -132,6 +134,11 @@ discarded as repeats.
   no server address set it drops the message.
 - `{"t":"hello"}` — CYD boot; asks the controller for current settings + state.
 - `{"t":"ping"}` — 1 Hz keepalive that feeds the controller's UART watchdog.
+- `{"t":"mic","on":bool}` — the settings screen's mic meter. `on:true` is
+  re-sent every second while the screen is open, and `on:false` goes once when
+  it closes. A board with the mic streams `miclevel` while the last `on:true`
+  is under ~2.5 s old, so a lost `off` costs at most that. Today's controller
+  has no mic and ignores it.
 
 ## Controller → Display
 
@@ -156,6 +163,11 @@ discarded as repeats.
   The cue used to be guessed from `running` rising in the state stream, which
   could not tell a session from a lowering: `running` is already true through a
   recovery lowering, and a jog-exit lowering raises it with no session at all.
+- `{"t":"miclevel","peak":0-100}` — the mic's peak level, about ten times a
+  second while the display wants it (see `mic`). The settings screen draws it as
+  a bar, red from 90 up (clipping), and shows "no signal" 1.5 s after the last
+  one. Only the ESP32-S3 controller will send it. Until then, the
+  `UI_TEST_HOOK` command `mic N` fakes one.
 
 ## Notes
 

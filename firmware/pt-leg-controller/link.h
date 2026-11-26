@@ -120,6 +120,13 @@ class Link {
   void sendTime(uint32_t epochUtc);
   void sendUpload(const LinkUpload& u);
   void sendUploaded(uint32_t seq);
+  // Mic meter on the CYD settings screen. Neither is acknowledged: the display
+  // repeats "mic on" every second while the screen is open, and a level is
+  // stale 100 ms later anyway.
+  // [TH] มิเตอร์ไมค์บนหน้าตั้งค่าของจอ ทั้งสองข้อความไม่ต้องตอบรับ จอส่ง "mic on" ซ้ำทุกวินาทีขณะเปิดหน้านี้
+  //      และระดับเสียงก็เก่าไปแล้วภายใน 100 ms
+  void sendMic(bool on);            // display -> controller
+  void sendMicLevel(uint8_t peak);  // controller -> display, 0-100
   uint32_t lastRxMs() const { return _lastRx; }
 
   // Receive tallies. lastRxMs() is stamped for every complete line, before the
@@ -180,6 +187,8 @@ class Link {
   void (*onTime)(uint32_t) = nullptr;    // controller side — ตั้งวันเวลาจากหน้าจอ
   void (*onUpload)(const LinkUpload&) = nullptr;  // controller side — แถวจากการ์ดที่จะส่งเซิร์ฟเวอร์
   void (*onUploaded)(uint32_t) = nullptr;         // display side — เซิร์ฟเวอร์รับแถวนั้นแล้ว
+  void (*onMic)(bool) = nullptr;                  // controller side — จอขอ/เลิกขอระดับเสียงไมค์
+  void (*onMicLevel)(uint8_t) = nullptr;          // display side — ระดับเสียงไมค์ 0-100
 
   // Retransmission tallies. txRetries counts resends, txDropped the messages
   // that were never acknowledged inside LINK_MAX_TRIES and are gone for good —

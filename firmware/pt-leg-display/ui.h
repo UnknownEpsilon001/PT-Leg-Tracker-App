@@ -160,3 +160,8 @@ void uiReportSettingsSaved(bool toCard, bool cardPresent);
 // [TH] บอกว่าค่าที่แสดงอยู่มาจากไหน เพราะค่าจากการ์ดจะถูกใช้แทนค่าใน NVS เสมอ
 //      ถ้าการ์ดมีค่าเก่าค้างอยู่ ผู้ใช้ต้องเห็นว่ากำลังใช้ค่าจากการ์ด
 void uiSetSdStatus(bool cardPresent, bool fileLoaded);
+// Mic meter on the settings screen. The sketch asks for levels while it is open
+// and hands each "miclevel" here (0-100).
+// [TH] มิเตอร์ไมค์บนหน้าตั้งค่า สเก็ตช์ขอระดับเสียงขณะหน้านี้เปิดอยู่ แล้วส่งค่า "miclevel" แต่ละค่ามาที่นี่
+bool uiSettingsOpen();
+void uiMicLevel(uint8_t peak);

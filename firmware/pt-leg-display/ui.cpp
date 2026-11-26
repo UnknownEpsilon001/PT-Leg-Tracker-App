@@ -659,7 +659,12 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
 #define SCAN_PLACEHOLDER "(เลือกเครือข่าย)"
 
 static lv_obj_t *scrSettings, *taSsid, *taPass, *taServer, *taCode, *kb, *ddScan, *colSettings,
-    *swSound;
+    *swSound, *barMic, *lblMicNote;
+// When the last mic level arrived; the meter reads "no signal" once it is old.
+// [TH] เวลาที่ได้ระดับเสียงไมค์ล่าสุด ถ้าเก่าเกินไปมิเตอร์จะแสดงว่าไม่มีสัญญาณ
+static uint32_t micLevelAt = 0;
+static bool micNoteShown = true;
+#define MIC_STALE_MS 1500
 static lv_obj_t *spinMax, *spinLift, *spinLower, *spinHold, *spinRest, *btnSave, *btnReset;
 static void (*cbSave)(const DeviceSettings&) = nullptr;
 static bool settingsKnown = false;  // has the controller ever sent its settings?
@@ -1215,6 +1220,22 @@ static void buildSettings() {
   //      สร้างไว้ตรงนี้พร้อมกับส่วนอื่นของหน้าจอ ตามหมายเหตุด้านบน ฟังก์ชันนี้ทำงานครั้งเดียวเท่านั้น
   //      การสร้างวิดเจ็ตใหม่ทุกครั้งที่เปิดคือสาเหตุที่หน่วยความจำ LVGL รั่วและเครื่องค้างตอนเปิดครั้งที่ห้า
   swSound = makeSwitchRow(col, "เสียง", true);
+
+  // Mic meter: a live level bar while this screen is open, fed by "miclevel"
+  // from the board that owns the mic. A mic test, not a setting.
+  // [TH] มิเตอร์ไมค์: แถบระดับเสียงสดขณะเปิดหน้านี้ ข้อมูลมาจาก "miclevel" ของบอร์ดที่มีไมค์
+  //      ใช้ทดสอบไมค์ ไม่ใช่ค่าตั้งค่า
+  lv_obj_t* micRow = makeRow(col, LV_SYMBOL_AUDIO " ไมค์");
+  barMic = lv_bar_create(micRow);
+  lv_obj_set_size(barMic, 170, 14);
+  lv_obj_align(barMic, LV_ALIGN_RIGHT_MID, 0, 0);
+  lv_bar_set_range(barMic, 0, 100);
+  lv_obj_set_style_bg_color(barMic, lv_color_hex(COL_SURFACE), LV_PART_MAIN);
+  lv_obj_set_style_bg_color(barMic, lv_color_hex(0x4caf50), LV_PART_INDICATOR);
+  lblMicNote = lv_label_create(col);
+  lv_obj_set_style_text_font(lblMicNote, &thai14, 0);
+  lv_obj_set_style_text_color(lblMicNote, lv_color_hex(COL_MUTED), 0);
+  lv_label_set_text(lblMicNote, "ยังไม่มีสัญญาณจากไมค์");
 
   // The keyboard comes down before the dialog goes up. Both ways out of the
   // dialog return with lv_scr_load(scrSettings) rather than uiOpenSettings, so
@@ -2215,7 +2236,30 @@ void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool link
   }
 }
 
-void uiLoop() { lv_timer_handler(); }
+bool uiSettingsOpen() { return scrSettings && settingsScreenOpen(); }
+
+void uiMicLevel(uint8_t peak) {
+  micLevelAt = millis();
+  if (!barMic) return;
+  lv_bar_set_value(barMic, peak, LV_ANIM_OFF);
+  // Red near the top: the mic is clipping and the gain wants lowering.
+  // [TH] สีแดงเมื่อใกล้เต็ม แปลว่าไมค์เสียงแตก ควรลดอัตราขยาย
+  lv_obj_set_style_bg_color(barMic, lv_color_hex(peak >= 90 ? COL_WARN : 0x4caf50),
+                            LV_PART_INDICATOR);
+  if (micNoteShown) {
+    lv_obj_add_flag(lblMicNote, LV_OBJ_FLAG_HIDDEN);
+    micNoteShown = false;
+  }
+}
+
+void uiLoop() {
+  if (barMic && !micNoteShown && millis() - micLevelAt > MIC_STALE_MS) {
+    lv_bar_set_value(barMic, 0, LV_ANIM_OFF);
+    lv_obj_clear_flag(lblMicNote, LV_OBJ_FLAG_HIDDEN);
+    micNoteShown = true;
+  }
+  lv_timer_handler();
+}
 
 #if UI_TEST_HOOK
 // The bench harness needs two things this file alone knows: which screen is up,

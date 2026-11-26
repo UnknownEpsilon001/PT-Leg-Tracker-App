@@ -586,6 +586,7 @@ void setup() {
   gLink.onDone = onLinkDone;
   gLink.onStarted = onLinkStarted;
   gLink.onUploaded = onLinkUploaded;
+  gLink.onMicLevel = uiMicLevel;
   gLink.sendHello();  // ask controller for current settings + state
   // Last, so hearing it means the whole init path finished — not merely that the
   // DAC came up. It is the cheapest end-to-end self-test this board has.
@@ -634,6 +635,21 @@ void loop() {
   uint32_t dbgTPoll = millis();
 #endif
   gLink.poll();
+  // Ask for mic levels while the settings screen is open: "on" again every
+  // second (it is not acknowledged), "off" once when the screen closes.
+  // [TH] ขอระดับเสียงไมค์ขณะเปิดหน้าตั้งค่า ส่ง "on" ซ้ำทุกวินาที (ไม่มีการตอบรับ) และ "off" ครั้งเดียวตอนปิดหน้า
+  {
+    static bool micWanted = false;
+    static uint32_t micAskedAt = 0;
+    bool want = uiSettingsOpen();
+    if (want && (!micWanted || now - micAskedAt >= 1000)) {
+      gLink.sendMic(true);
+      micAskedAt = now;
+    } else if (!want && micWanted) {
+      gLink.sendMic(false);
+    }
+    micWanted = want;
+  }
 #if LOOP_DEBUG
   dbgPollMs = millis() - dbgTPoll;
   // A frame is only counted once: lastRxMs() holds its arrival time, so a value
