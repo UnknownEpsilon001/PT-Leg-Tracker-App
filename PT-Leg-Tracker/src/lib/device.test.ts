@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 import {
   DeviceError,
   claimSession,
+  getPainReports,
   getCurrent,
   queueStart,
   queueStop,
@@ -260,5 +261,22 @@ describe('deviceId scoping', () => {
     vi.stubGlobal('fetch', fetchSpy)
     await expect(queueStart('http://s', '  ')).rejects.toMatchObject({ kind: 'no-device' })
     expect(fetchSpy).not.toHaveBeenCalled()
+  })
+})
+
+describe('getPainReports', () => {
+  it('reads this device\'s reports and drops malformed rows', async () => {
+    const fn = mockFetchOnce(
+      jsonRes(200, [
+        { id: 'a', reportedAt: '2026-11-26T03:00:00+00:00', level: 6, note: 'เจ็บเข่า', sessionId: 's1' },
+        { id: 'b', reportedAt: '2026-11-25T03:00:00+00:00', level: null, note: null },
+        { reportedAt: 'no id' },
+      ]),
+    )
+    await expect(getPainReports('http://srv', 'D1')).resolves.toEqual([
+      { id: 'a', reportedAt: '2026-11-26T03:00:00+00:00', level: 6, note: 'เจ็บเข่า' },
+      { id: 'b', reportedAt: '2026-11-25T03:00:00+00:00', level: null, note: '' },
+    ])
+    expect(fn.mock.calls[0]![0]).toBe('http://srv/api/pain-reports?deviceId=D1')
   })
 })

@@ -375,6 +375,58 @@ class SessionService:
         )
 
     @_locked
+    def pain_reports(self, device_id: str = DEFAULT_DEVICE_ID, limit: int = 50) -> list[dict]:
+        # [TH] อาการเจ็บที่แจ้งผู้ช่วยเสียงบนเครื่องนี้ ล่าสุดก่อน
+        rows = db.list_pain_reports(device_id)[::-1][:limit]
+        return [
+            {
+                "id": r["id"],
+                "reportedAt": r["reported_at"],
+                "level": r["level"],
+                "note": r["note"],
+                "sessionId": r["session_id"],
+            }
+            for r in rows
+        ]
+
+    @_locked
+    def history(self, device_id: str = DEFAULT_DEVICE_ID, days: int = 30) -> dict:
+        """This machine's finished sessions and pain reports over the last `days`,
+        in Thai local dates, for the voice assistant to analyse.
+
+        [TH] รอบที่จบแล้วและอาการเจ็บของเครื่องนี้ในช่วง `days` วันล่าสุด เป็นวันที่ตามเวลาไทย
+             ให้ผู้ช่วยเสียงนำไปวิเคราะห์
+        """
+        now = datetime.fromtimestamp(self._now(), tz=timezone.utc)
+        since = (now - timedelta(days=days)).isoformat()
+
+        def local_day(iso: str) -> str:
+            return datetime.fromisoformat(iso).astimezone(DEVICE_TZ).date().isoformat()
+
+        sessions = [
+            {
+                "date": local_day(r["started_at"]),
+                "reps": r["reps"],
+                "minutes": round((r["duration_sec"] or 0) / 60, 1),
+                "fault": bool(r["fault"]),
+            }
+            for r in db.list_device_sessions(device_id, since)
+        ]
+        pain = [
+            {"date": local_day(r["reported_at"]), "level": r["level"], "note": r["note"]}
+            for r in db.list_pain_reports(device_id)
+            if r["reported_at"] >= since
+        ]
+        return {
+            "days": days,
+            "today": now.astimezone(DEVICE_TZ).date().isoformat(),
+            "sessionCount": len(sessions),
+            "totalReps": sum(s["reps"] for s in sessions),
+            "sessions": sessions,
+            "painReports": pain,
+        }
+
+    @_locked
     def claim(self, session_id: str, patient_code: str) -> bool:
         return db.claim_session(session_id, patient_code)
 

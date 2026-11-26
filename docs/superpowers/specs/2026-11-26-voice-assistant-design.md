@@ -52,6 +52,10 @@ The Gemini API key lives on the server only. The server loads the patient's cont
 - `log_pain_report(level, note)`: stores a pain event that the app flags for the therapist.
 - `request_session_start`: behaves according to the AI start mode below.
 - `stop_session`: stops the running session, the same as a RUN-toggle stop, or cancels a start that has not begun.
+- `set_rep_target(reps)`: changes the rep target, 1-99 only. The AI repeats the number and calls the tool only after the patient confirms. Movement timings are not exposed: they stay the therapist's prescription.
+- `get_history`: this machine's finished sessions (date, reps, minutes) and pain reports over the last 30 days, in Thai dates. The AI summarises trends from the data only and refers rising pain to the therapist.
+
+The system prompt also carries the device facts and the app's own knee-OA articles (`PT-Leg-Tracker/public/editable-content/knowledge.json`), loaded at server start, so the assistant answers health questions from the same text the app shows.
 
 Tool calling was checked against `gemini-3.8-live` before Step 1: the model called `get_session_status` and spoke the numbers it got back.
 

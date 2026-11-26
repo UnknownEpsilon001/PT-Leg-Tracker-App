@@ -1,6 +1,6 @@
 // ไคลเอนต์สั่งงานอุปกรณ์ผ่านเซิร์ฟเวอร์ (v3): เริ่ม/หยุดเซสชัน และอ่านสถานะปัจจุบัน
 // Server-mediated device-control client (v3): start/stop a session, read current state.
-import type { CurrentSession } from '@/types'
+import type { CurrentSession, PainReport } from '@/types'
 import { withAuth } from './auth'
 
 // [TH] ชนิดของข้อผิดพลาดจากอุปกรณ์: ติดต่อไม่ได้ / ไม่ว่าง / ว่างอยู่ / ออฟไลน์ / ไม่ได้ตั้งรหัสอุปกรณ์ / ไม่พบ (404)
@@ -160,5 +160,25 @@ export async function claimSession(
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ patientCode }),
     },
+  )
+}
+
+// Pain the patient reported to the voice assistant on this machine, newest
+// first (server: GET /api/pain-reports). Malformed rows are dropped.
+// [TH] อาการเจ็บที่ผู้ป่วยแจ้งผู้ช่วยเสียงบนเครื่องนี้ ล่าสุดก่อน แถวที่รูปแบบผิดจะถูกทิ้ง
+export async function getPainReports(serverUrl: string, deviceCode: string): Promise<PainReport[]> {
+  const list = await control(serverUrl, deviceCode, '/api/pain-reports', 'unreachable')
+  if (!Array.isArray(list)) throw new DeviceError('unreachable')
+  return list.flatMap((r: Record<string, unknown>) =>
+    typeof r.id === 'string' && typeof r.reportedAt === 'string'
+      ? [
+          {
+            id: r.id,
+            reportedAt: r.reportedAt,
+            level: typeof r.level === 'number' ? r.level : null,
+            note: typeof r.note === 'string' ? r.note : '',
+          },
+        ]
+      : [],
   )
 }

@@ -12,6 +12,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
 from .auth import authorized
+from .routes_app import pain_router
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
@@ -77,6 +78,7 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     app.state.voice_connect = voice_connect or gemini_connect
     app.include_router(device_router)
     app.include_router(app_router)
+    app.include_router(pain_router)
     app.include_router(voice_router)
 
     build = build_info()

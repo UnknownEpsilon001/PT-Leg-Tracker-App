@@ -49,3 +49,10 @@ export interface CurrentSession {
   deviceOnline: boolean
   targetReps: number
 }
+
+export interface PainReport {  // อาการเจ็บที่ผู้ป่วยแจ้งผู้ช่วยเสียง AI
+  id: string
+  reportedAt: string // ISO date-time
+  level: number | null // 0-10 when the patient said a number
+  note: string // what the patient said
+}

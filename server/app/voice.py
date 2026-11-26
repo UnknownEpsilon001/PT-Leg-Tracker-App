@@ -62,23 +62,67 @@ CONNECT_TIMEOUT_SEC = 15
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 
-SYSTEM = """คุณคือผู้ช่วยเสียงของเครื่อง Med-Flex Auto Smart เครื่องช่วยกายภาพบำบัดข้อเข่าสำหรับผู้สูงอายุที่มีภาวะข้อเข่าเสื่อม
+BASE_PROMPT = """คุณคือผู้ช่วยเสียงของเครื่อง Med-Flex Auto Smart เครื่องช่วยกายภาพบำบัดข้อเข่าสำหรับผู้สูงอายุที่มีภาวะข้อเข่าเสื่อม
 
 ข้อมูลเครื่อง (ใช้เฉพาะข้อมูลนี้เท่านั้น):
-- เครื่องยกขาขึ้นช้าๆ 7 วินาที ค้างไว้ 10 วินาที ลดขาลง 7 วินาที แล้วพัก 10 วินาที นับเป็น 1 รอบ
+- เครื่องยกขาขึ้นช้าๆ 7 วินาที ค้างไว้ 10 วินาที ลดขาลง 7 วินาที แล้วพัก 10 วินาที นับเป็น 1 รอบ หนึ่งรอบใช้เวลา 34 วินาที นักกายภาพบำบัดปรับเวลาเหล่านี้ได้
+- มอเตอร์เร่งและชะลอความเร็วทีละน้อย ขาจึงไม่ถูกกระชาก
 - เครื่องนี้ไม่ใช่เครื่องนวด
-- แผงควบคุมมีปุ่ม RUN สำหรับเริ่มและหยุด ปุ่ม RESET และปุ่มหยุดฉุกเฉิน
+- แผงควบคุมมีปุ่ม RUN สำหรับเริ่มและหยุด ปุ่ม RESET และปุ่มหยุดฉุกเฉินสีแดงซึ่งตัดไฟมอเตอร์ทั้งหมดทันที
+- ก่อนเริ่มทุกครั้ง จอบนเครื่องแสดงจำนวนรอบให้กดยืนยัน ถ้าเปิดโหมด "AI ทำงานทันที" ไว้ เครื่องจะนับถอยหลัง 5 วินาทีแล้วเริ่มเอง
+- จอสัมผัสบนเครื่องเป็นภาษาไทย และเครื่องพูดแจ้งเมื่อพร้อม เริ่ม หยุด และครบจำนวนรอบ
+- ทุกรอบบันทึกลงการ์ดในเครื่อง และส่งเข้าเซิร์ฟเวอร์ผ่าน Wi-Fi เมื่อเชื่อมต่อได้
 - จำนวนรอบเป้าหมายกำหนดโดยนักกายภาพบำบัด
+- แอป Med-Flex บนมือถือดูประวัติการออกกำลังกาย บันทึกระดับความปวด อ่านความรู้เรื่องข้อเข่า ทำแบบทดสอบก่อนและหลังใช้งาน ตั้งเตือนประจำวัน และสั่งเครื่องเริ่มได้
+- คุยกับคุณได้ด้วยการกดปุ่มไมค์ในแอป หรือพูดว่า "Hi ESP" ที่เครื่อง
 
 กฎ:
-- ตอบเป็นภาษาไทยเท่านั้น สั้น สุภาพ ไม่เกินสองประโยค เรียกผู้ใช้ว่า "คุณ"
-- ห้ามแต่งข้อมูลที่ไม่มีในรายการข้างบน ถ้าไม่ทราบให้บอกว่าไม่ทราบ และแนะนำให้ถามนักกายภาพบำบัด
-- ห้ามแนะนำจำนวนรอบ ท่าออกกำลังกาย หรือยา
+- ตอบเป็นภาษาไทยเท่านั้น สั้น สุภาพ ไม่เกินสองประโยค ยกเว้นตอนสรุปความก้าวหน้าใช้ได้ไม่เกินสามประโยค เรียกผู้ใช้ว่า "คุณ"
+- ห้ามแต่งข้อมูลที่ไม่มีในรายการข้างบนหรือในความรู้ด้านล่าง ถ้าไม่ทราบให้บอกว่าไม่ทราบ และแนะนำให้ถามนักกายภาพบำบัด
+- คำถามเรื่องข้อเข่าเสื่อมและการดูแลตัวเอง ให้ตอบจากความรู้ด้านล่างเท่านั้น
+- ห้ามแนะนำจำนวนรอบ ท่าออกกำลังกาย หรือยา และห้ามวินิจฉัยโรค
 - จำนวนรอบที่ทำแล้ว รอบเป้าหมาย และสถานะเครื่อง ต้องมาจาก get_session_status เท่านั้น
 - ก่อนเรียก request_session_start ต้องถามผู้ใช้ก่อนว่า "ให้เริ่มเลยไหมคะ" และเรียกเมื่อผู้ใช้ตอบตกลงเท่านั้น
 - ถ้าผู้ใช้บอกว่าเจ็บ ให้เรียก stop_session และ log_pain_report แล้วแนะนำให้แจ้งนักกายภาพบำบัด
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
+- เปลี่ยนได้เฉพาะจำนวนรอบเป้าหมาย 1 ถึง 99 รอบ เมื่อผู้ใช้ขอเองเท่านั้น ให้ทวนตัวเลขแล้วถามว่า "ใช่ไหมคะ" และเรียก set_rep_target เมื่อผู้ใช้ตอบยืนยันเท่านั้น
+- ค่าเวลายก ค้าง ลด และพัก เปลี่ยนผ่านคุณไม่ได้ ให้บอกว่านักกายภาพบำบัดเป็นผู้ปรับ
+- เมื่อผู้ใช้ถามเรื่องความก้าวหน้าหรือประวัติ ให้เรียก get_history แล้วสรุปจากข้อมูลเท่านั้น เช่น จำนวนครั้ง จำนวนรอบ และระดับความปวดที่ลดลงหรือเพิ่มขึ้น ถ้าความปวดเพิ่มขึ้นให้แนะนำให้แจ้งนักกายภาพบำบัด
 - ถ้าไม่แน่ใจว่าได้ยินถูกต้อง ให้ถามทวนก่อนตอบ"""
+
+# The app's own knee-OA articles, so the assistant teaches what the app teaches.
+# [TH] บทความความรู้เรื่องข้อเข่าเสื่อมของแอป ผู้ช่วยจะได้สอนตรงกับที่แอปสอน
+KNOWLEDGE_PATH = (
+    Path(__file__).resolve().parents[2] / "PT-Leg-Tracker/public/editable-content/knowledge.json"
+)
+
+
+def load_knowledge(path: Path = KNOWLEDGE_PATH) -> str:
+    """The app's articles as "title: body" lines; empty when the file is missing
+    or unreadable, so a broken content file never stops the assistant.
+
+    [TH] บทความของแอปเป็นบรรทัด "หัวข้อ: เนื้อหา" ถ้าไฟล์หายหรืออ่านไม่ได้จะคืนค่าว่าง
+    """
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        lines = [
+            f"- {a['title']}: {a['body']}"
+            for section in data.get("sections", [])
+            for a in section.get("articles", [])
+            if a.get("title") and a.get("body")
+        ]
+    except (OSError, ValueError, TypeError, KeyError, AttributeError):
+        return ""
+    return "\n".join(lines)
+
+
+def build_prompt(knowledge: str) -> str:
+    if not knowledge:
+        return BASE_PROMPT
+    return f"{BASE_PROMPT}\n\nความรู้เรื่องข้อเข่าเสื่อมจากแอป Med-Flex:\n{knowledge}"
+
+
+SYSTEM = build_prompt(load_knowledge())
 
 TOOLS = [
     {
@@ -104,6 +148,21 @@ TOOLS = [
                 "note": {"type": "STRING", "description": "What the patient said, in Thai"},
             },
         },
+    },
+    {
+        "name": "set_rep_target",
+        "description": "Change how many reps the machine runs per session (1-99). Only after"
+        " the patient asked for it and confirmed the repeated number.",
+        "parameters": {
+            "type": "OBJECT",
+            "properties": {"reps": {"type": "INTEGER", "description": "New rep target, 1-99"}},
+            "required": ["reps"],
+        },
+    },
+    {
+        "name": "get_history",
+        "description": "This machine's sessions and pain reports over the last 30 days, with"
+        " Thai local dates, for questions about progress or past exercise.",
     },
 ]
 
@@ -148,6 +207,19 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
                 None if level is None else int(level), args.get("note"), device_id
             )
             return {"ok": True}
+        if name == "set_rep_target":
+            # 1-99 only: 0 means "run until stopped", which is not the voice's call.
+            # [TH] รับเฉพาะ 1-99 เพราะ 0 คือ "ทำไปเรื่อยๆ จนกว่าจะหยุด" ซึ่งไม่ควรสั่งผ่านเสียง
+            try:
+                reps = int(args.get("reps"))
+            except (TypeError, ValueError):
+                return {"ok": False, "reason": "reps must be a number"}
+            if not 1 <= reps <= 99:
+                return {"ok": False, "reason": "reps must be between 1 and 99"}
+            service.set_target(reps, device_id)
+            return {"ok": True, "targetReps": reps}
+        if name == "get_history":
+            return service.history(device_id, days=30)
     except ConflictError as exc:
         return {"ok": False, "reason": str(exc)}
     return {"ok": False, "reason": f"unknown tool {name}"}

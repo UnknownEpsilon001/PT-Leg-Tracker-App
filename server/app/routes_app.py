@@ -90,3 +90,14 @@ def claim(session_id: str, body: ClaimBody, request: Request):
     if not request.app.state.service.claim(session_id, body.patientCode):
         raise HTTPException(status_code=404, detail="unknown session")
     return {"ok": True}
+
+
+# Pain the patient reported to the voice assistant on this machine, newest
+# first. Read by the app's records screen.
+# [TH] อาการเจ็บที่ผู้ป่วยแจ้งผู้ช่วยเสียงบนเครื่องนี้ ล่าสุดก่อน หน้าบันทึกของแอปอ่านจากที่นี่
+pain_router = APIRouter(prefix="/api/pain-reports")
+
+
+@pain_router.get("")
+def pain_reports(request: Request, deviceId: str = "default"):
+    return request.app.state.service.pain_reports(deviceId)

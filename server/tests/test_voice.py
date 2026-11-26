@@ -242,3 +242,46 @@ def test_started_event_clears_pending_voice_start(clock):
     svc.queue_start("d1", command="voice_start")
     svc.handle_event("started", 0, 0, "d1")
     assert svc.poll_command("d1")["command"] is None
+
+
+# --- knowledge, rep target, history ---
+
+def test_prompt_carries_the_app_articles():
+    knowledge = voice.load_knowledge()
+    assert "ข้อเข่าเสื่อมคืออะไร" in knowledge
+    assert knowledge in voice.SYSTEM
+
+
+def test_missing_knowledge_file_still_gives_a_prompt(tmp_path):
+    assert voice.load_knowledge(tmp_path / "nope.json") == ""
+    assert voice.build_prompt("") == voice.BASE_PROMPT
+
+
+def test_rep_target_tool_sets_target_within_limits(clock):
+    svc = SessionService(now=clock)
+    assert voice.run_tool(svc, "d1", "set_rep_target", {"reps": 12}) == {"ok": True, "targetReps": 12}
+    assert svc.current("d1")["targetReps"] == 12
+    for bad in (0, 100, -3, "lots", None):
+        assert voice.run_tool(svc, "d1", "set_rep_target", {"reps": bad})["ok"] is False
+    assert svc.current("d1")["targetReps"] == 12
+
+
+def test_history_tool_covers_30_days_of_this_machine(clock):
+    svc = SessionService(now=clock)
+    day = 86400
+    clock.advance(40 * day)
+    svc.handle_event("started", 0, 0, "d1")
+    svc.handle_event("stopped", 600, 9, "d1")  # 40 days before "now": dropped
+    clock.advance(20 * day)
+    svc.handle_event("started", 0, 0, "d1")
+    svc.handle_event("stopped", 900, 15, "d1")
+    svc.handle_event("started", 0, 0, "d2")
+    svc.handle_event("stopped", 300, 5, "d2")  # another machine: dropped
+    svc.report_pain(4, "ตึงเข่า", "d1")
+    clock.advance(20 * day)
+
+    h = voice.run_tool(svc, "d1", "get_history", {})
+    assert h["sessionCount"] == 1 and h["totalReps"] == 15
+    assert h["sessions"][0]["minutes"] == 15.0
+    assert [p["level"] for p in h["painReports"]] == [4]
+    assert h["days"] == 30
