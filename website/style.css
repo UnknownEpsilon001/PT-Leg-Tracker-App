@@ -1,0 +1,201 @@
+/* A formal equipment datasheet. Navy is the machine's own screen colour, red
+   appears only for the emergency stop, and Sarabun is the face Thai official
+   documents use. */
+:root {
+  --paper: #ffffff;
+  --ink: #1b1f24;
+  --muted: #555d66;
+  --navy: #1a2b47;
+  --navy-soft: #e8ecf3;
+  --stop: #b8231c;
+  --rule: #d5d9df;
+}
+
+* { box-sizing: border-box; margin: 0; }
+
+html { scroll-behavior: smooth; }
+
+body {
+  background: var(--paper);
+  color: var(--ink);
+  font-family: 'Sarabun', 'TH Sarabun New', 'Noto Sans Thai', system-ui, sans-serif;
+  font-size: 18px;
+  line-height: 1.7;
+}
+
+img { display: block; max-width: 100%; height: auto; }
+
+a { color: var(--navy); }
+
+:focus-visible { outline: 3px solid var(--navy); outline-offset: 3px; }
+
+.top {
+  position: sticky;
+  top: 0;
+  z-index: 10;
+  display: flex;
+  align-items: center;
+  gap: 2rem;
+  padding: 0.55rem max(1.25rem, calc((100% - 66rem) / 2));
+  background: var(--paper);
+  border-bottom: 2px solid var(--navy);
+}
+
+.brand {
+  display: flex;
+  align-items: center;
+  gap: 0.55rem;
+  font-weight: 700;
+  color: var(--navy);
+  text-decoration: none;
+  white-space: nowrap;
+}
+
+.top nav { display: flex; gap: 1.4rem; margin-left: auto; }
+.top nav a { color: var(--ink); text-decoration: none; font-size: 0.95rem; }
+.top nav a:hover { color: var(--navy); text-decoration: underline; }
+
+.lang {
+  font: inherit;
+  font-size: 0.9rem;
+  font-weight: 600;
+  padding: 0.15rem 0.7rem;
+  border: 1px solid var(--navy);
+  border-radius: 3px;
+  background: none;
+  color: var(--navy);
+  cursor: pointer;
+}
+.lang:hover { background: var(--navy); color: #fff; }
+
+main section {
+  max-width: 66rem;
+  margin: 0 auto;
+  padding: 4rem 1.25rem;
+  border-top: 1px solid var(--rule);
+}
+main section:first-child { border-top: 0; }
+
+h1 { font-size: clamp(2.2rem, 5vw, 3.1rem); line-height: 1.15; color: var(--navy); }
+h2 { font-size: 1.55rem; color: var(--navy); margin-bottom: 1.1rem; }
+h3 { font-size: 1.15rem; margin-bottom: 0.3rem; }
+
+.measure { max-width: 42rem; }
+
+.hero {
+  display: grid;
+  grid-template-columns: 1.25fr 1fr;
+  gap: 3.5rem;
+  align-items: center;
+}
+.hero p { max-width: 36rem; margin-top: 1rem; }
+.org { color: var(--muted); font-weight: 600; margin-bottom: 0.5rem; }
+.sub { font-size: 1.25rem; font-weight: 600; }
+.award {
+  padding-left: 0.9rem;
+  border-left: 3px solid var(--navy);
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+.hero figure img { max-height: 32rem; width: auto; margin-left: auto; }
+
+/* The cycle drawn to scale, like a timing diagram on a datasheet. */
+.timeline {
+  display: flex;
+  margin: 1.75rem 0 3rem;
+  border: 2px solid var(--navy);
+}
+.phase {
+  display: flex;
+  flex-direction: column;
+  padding: 0.7rem 0.8rem;
+  min-width: 0;
+  border-left: 1px solid var(--navy);
+}
+.phase:first-child { border-left: 0; }
+.phase span { font-weight: 600; }
+.phase b { font-weight: 400; color: var(--muted); font-size: 0.9rem; }
+.lift, .lower { background: var(--navy); color: #fff; }
+.lift b, .lower b { color: #c9d3e3; }
+.hold { background: var(--navy-soft); }
+
+.rows { display: grid; gap: 2.25rem; }
+.rows article {
+  display: grid;
+  grid-template-columns: 18rem 1fr;
+  gap: 2rem;
+  align-items: start;
+}
+.rows img { aspect-ratio: 4 / 3; object-fit: cover; width: 100%; }
+.rows p { color: var(--muted); max-width: 40rem; }
+/* The one red on the page: the emergency stop's own colour. */
+.safety::before {
+  content: '';
+  display: inline-block;
+  width: 0.7em;
+  height: 0.7em;
+  margin-right: 0.5em;
+  border-radius: 50%;
+  background: var(--stop);
+}
+
+.spec { width: 100%; max-width: 46rem; border-collapse: collapse; }
+.spec th, .spec td {
+  text-align: left;
+  vertical-align: top;
+  padding: 0.65rem 0;
+  border-bottom: 1px solid var(--rule);
+}
+.spec th { width: 15rem; padding-right: 1.5rem; font-weight: 600; color: var(--navy); }
+.side { margin-top: 2.5rem; max-width: 46rem; }
+
+.videos {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(20rem, 1fr));
+  gap: 1.5rem;
+}
+.videos iframe { width: 100%; aspect-ratio: 16 / 9; border: 0; }
+.soon { color: var(--muted); }
+
+.download {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: 3rem;
+  align-items: start;
+}
+.download ol { padding-left: 1.25rem; }
+.download li { margin-bottom: 0.4rem; }
+.btn {
+  display: inline-block;
+  padding: 0.6rem 1.3rem;
+  border-radius: 3px;
+  background: var(--navy);
+  color: #fff;
+  font-weight: 600;
+  text-decoration: none;
+}
+.btn:hover { background: #0f1c31; }
+.btn.disabled { background: var(--navy-soft); color: var(--muted); pointer-events: none; }
+.note { color: var(--muted); font-size: 0.9rem; margin-top: 0.6rem; }
+
+footer {
+  padding: 2rem 1.25rem;
+  border-top: 2px solid var(--navy);
+  text-align: center;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+@media (max-width: 760px) {
+  .top nav { display: none; }
+  .lang { margin-left: auto; }
+  .hero, .download, .rows article { grid-template-columns: 1fr; }
+  .hero { gap: 2rem; padding-top: 2.5rem; }
+  .hero figure img { margin: 0 auto; }
+  .phase { padding: 0.5rem; font-size: 0.85rem; }
+  .spec th { width: 40%; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  html { scroll-behavior: auto; }
+}
