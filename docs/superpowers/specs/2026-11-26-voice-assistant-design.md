@@ -1,0 +1,85 @@
+<!-- LEO WAS HERE ;3 -->
+# Voice Assistant (Gemini Live) — Design
+
+Date: 2026-11-26
+Status: draft from brainstorming session 2026-11-26. Step 0 (the Thai test) gates everything after it.
+Boards: new controller (ESP32-S3 N16R8), server, app. The CYD display loses its speaker.
+
+## Motivation
+
+The team placed 3rd at the contest. The next version lets the patient talk to the machine: ask how many reps remain, report knee pain, hear encouragement during rest. The patient's hands and eyes stay on the exercise, so voice suits them better than the screen.
+
+## What Gemini Live is
+
+Gemini Live is a full conversational model. It hears raw audio, reasons over it, calls functions we define, and answers with spoken audio. It does more than transcribe. It can also return text transcripts of both sides, which the server will log.
+
+## Decisions
+
+| Topic | Decision |
+|---|---|
+| Hardware | The controller moves to an ESP32-S3 N16R8 (the old board has defective IRAM). One S3 runs both the motor and the voice. |
+| Mic / speaker | INMP441 on I2S0, MAX98357 on I2S1. |
+| Wake word | "MedFlex" or "Hey MedFlex", trained by the team with microWakeWord. A one-syllable word ("MED", "FLEX") fires on ordinary speech, so the wake word gets at least three syllables. |
+| AI and the motor | A setting decides how the AI starts a session (see "AI start mode"). The AI can stop a session directly, since stopping is the safe direction. The AI never drives the motor any other way. The panel E-stop still cuts the 12 V feed. |
+| Audio output | All sound moves to the S3 speaker: the existing Thai cues and the AI voice. The CYD stops playing audio on GPIO 26. |
+| Cue storage | The cue `.wav` files (boot, start, stop, target reached, AI offline) live in the S3's 16 MB flash on LittleFS. Changing a cue means a USB upload. |
+| CYD screen | Status only: a pulsing mic with "กำลังฟัง..." while listening, a spinner with "กำลังคิด..." while waiting, a speaking icon, "กด RUN เพื่อเริ่ม" with a countdown after a start request, and an offline badge. The CYD shows no AI subtitles, because LVGL cannot stack Thai vowels and tone marks and the AI's wording is unpredictable. |
+| Subtitles | The app shows the AI's words from the Gemini transcript, since the phone renders Thai correctly. |
+| Firmware stack | Arduino, same as the current sketches. |
+| Gemini API | Free tier for development. The team adds credit before demos. |
+| App | Push-to-talk button. The phone mic streams through the same server relay. No wake word in the app. |
+| End of turn | 5 s of silence ends listening and closes the Gemini session. The value stays tunable. |
+| Offline fallback | If the server or Gemini is unreachable, the device plays a stored cue ("ระบบ AI ไม่พร้อมใช้งาน") and the machine keeps working. |
+| Echo | Half-duplex for now: the mic mutes while the speaker plays. Barge-in and echo cancellation come later. |
+| PDPA | Deferred. Patient voice goes to Google, so this needs a consent decision before any real patient use. |
+
+## Data flow
+
+```
+S3: INMP441 -> microWakeWord -> wake
+S3 --WebSocket, 16 kHz 16-bit mono PCM--> server (FastAPI)
+server --Gemini Live WebSocket, system prompt + patient context + tools--> Gemini
+Gemini --24 kHz PCM + optional function calls--> server
+server --PCM--> S3 -> MAX98357
+App push-to-talk --same server endpoint--> same path
+```
+
+The Gemini API key lives on the server only. The server loads the patient's context from SQLite (today's reps, last session, recent pain reports) and puts it in the system prompt at the start of each Gemini session.
+
+## Function calls exposed to Gemini
+
+- `get_session_status`: live state, reps done, reps left, phase.
+- `log_pain_report(level, note)`: stores a pain event that the app flags for the therapist.
+- `request_session_start`: behaves according to the AI start mode below.
+- `stop_session`: stops the running session, the same as a RUN-toggle stop.
+
+## AI start mode
+
+A toggle on the CYD settings screen picks one of two modes. You can change it only by touching the screen: the app has no toggle, and the AI cannot change it by voice. The firmware keeps the mode in RAM only, so every boot starts in "confirm with button" and a machine left in direct mode never greets the next patient that way.
+
+| Mode | What happens on `request_session_start` |
+|---|---|
+| **Confirm with button** (default) | The device opens the existing start-confirmation screen (`2026-08-17-start-confirmation-design.md`) with the sets, exactly as one START press does. The patient presses RUN or ตกลง to begin. Expiry cancels, as today. |
+| **AI starts directly** | The AI first asks out loud ("ให้เริ่มเลยไหมคะ") and calls the tool only after the patient says yes. The CYD then shows a 5 s countdown with a beep each second, and the motor starts when it ends. A RUN press, the E-stop, or saying "หยุด" during the countdown cancels it. The session runs the stored rep target. |
+
+The direct mode removes the physical gate the start-confirmation design argued for, so it stays opt-in and the default stays "confirm with button". A misheard word can at most open a countdown that the patient can cancel.
+
+## Firmware constraints (single S3)
+
+- The motor task stays pinned to one core at the higher priority. Voice, wake word and wifi audio run on the other core.
+- A watchdog stops the motor if the motor task stalls.
+- A voice crash or hang must never block a motor stop.
+
+## Build order
+
+0. **Thai test on the PC.** A Python script talks to Gemini Live in Thai through the laptop mic. Check that it understands Thai speech and answers in natural Thai. If it fails, revisit the model choice before buying parts.
+1. Server relay: a `/voice` WebSocket on FastAPI, Gemini session per turn, the three tools.
+2. App push-to-talk against that endpoint.
+3. S3 bring-up: mic and speaker on I2S, existing cues moved over.
+4. S3 voice with a temporary push button.
+5. Train and add the microWakeWord "MedFlex" model.
+6. Later: echo cancellation and barge-in, PDPA consent.
+
+## Open questions
+
+1. Which Gemini Live model and voice? Step 0 points to `gemini-3.8-live`; the voice is still open.
