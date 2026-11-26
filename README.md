@@ -11,9 +11,10 @@ Learning and self-care companion app for patients with **knee osteoarthritis (OA
 - **สถานศึกษา:** วิทยาลัยการอาชีพฝาง อ.ฝาง จ.เชียงใหม่
 - **กลุ่มเป้าหมาย:** ผู้ป่วยข้อเข่าเสื่อม อายุ 40 ปีขึ้นไป ในพื้นที่ อ.ฝาง แม่อาย ไชยปราการ จ.เชียงใหม่ ผ่านโรงพยาบาลส่งเสริมสุขภาพตำบล / โรงพยาบาลชุมชนที่เข้าร่วมโครงการ
 - **ระยะเวลา:** พฤษภาคม – พฤศจิกายน 2569
-- **ทีมวิจัย:** ครูด้านเทคโนโลยีและนวัตกรรม ร่วมกับนักกายภาพบำบัดปฏิบัติการ และนักศึกษา ปวช. เทคโนโลยีอิเล็กทรอนิกส์
+- **ทีมวิจัย:** ครูด้านเทคโนโลยีและนวัตกรรม ร่วมกับนักกายภาพบำบัดปฏิบัติการ และนักศึกษา ปวส. สาขาวิชาเทคโนโลยีอิเล็กทรอนิกส์
+- **ซอฟต์แวร์:** UnknownAimo เป็นผู้เขียนโค้ดทั้งหมดในที่เก็บนี้
 
-Vocational innovation research project (Thai OVEC / วท.ววน. funding, FY 2026). Developed by teachers and electronics students at Fang Industrial and Community Education College together with a licensed physical therapist.
+Vocational innovation research project (Thai OVEC / วท.ววน. funding, FY 2026) at Fang Industrial and Community Education College, with a licensed physical therapist. All the software in this repository was written by UnknownAimo.
 
 ## ภาพรวมระบบ / How It Works
 
@@ -81,3 +82,9 @@ npx cap run android      # install + launch on device/emulator
 > Note: `android/gradle.properties` points Gradle at Android Studio's bundled
 > JDK (`org.gradle.java.home`). Adjust the path if your Studio is installed
 > elsewhere.
+
+## License
+
+Copyright 2026 UnknownAimo. Licensed under the [Apache License 2.0](LICENSE); see also [NOTICE](NOTICE).
+
+The software comes with no warranty. Anyone who builds a machine from it is responsible for its safety.
