@@ -121,6 +121,8 @@ def test_reply_audio_is_paced(clock, monkeypatch):
         started = time.monotonic()
         read_until_turn_complete(ws)
         took = time.monotonic() - started
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"
     # 0.5 s of audio with a 0.1 s lead cannot go out in much under 0.4 s
     assert took >= 0.3
 
@@ -134,6 +136,8 @@ def test_interrupted_is_forwarded(clock):
         ws.receive_json()
         assert ws.receive_json() == {"type": "interrupted"}
         assert ws.receive_json() == {"type": "turn_complete"}
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"
 
 
 def test_gemini_unavailable_tells_client(clock):
@@ -157,6 +161,31 @@ def test_second_conversation_for_a_device_is_busy(clock):
     with client.websocket_connect("/api/voice?deviceId=d1") as again:
         assert again.receive_json() == {"type": "ready"}
         again.send_text('{"type": "end"}')
+
+
+def test_idle_client_is_dropped_and_frees_its_slot(clock, monkeypatch):
+    monkeypatch.setattr(voice, "IDLE_SEC", 0.2)
+    client = make_client(clock, FakeSession([]))
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        ws.receive_json()
+        assert ws.receive()["type"] == "websocket.close"  # sent nothing, got dropped
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"
+
+
+def test_hung_gemini_connect_times_out(clock, monkeypatch):
+    monkeypatch.setattr(voice, "CONNECT_TIMEOUT_SEC", 0.2)
+
+    @asynccontextmanager
+    async def hang():
+        await asyncio.sleep(3600)
+        yield None
+
+    client = TestClient(create_app(service=SessionService(now=clock), voice_connect=hang))
+    with client.websocket_connect("/api/voice") as ws:
+        assert ws.receive_json() == {"type": "error", "code": "ai_unavailable"}
 
 
 # --- tools ---

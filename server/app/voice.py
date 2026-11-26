@@ -52,6 +52,12 @@ OUT_LEAD_SEC = 0.5
 # A conversation that outlives this is closed whatever the client does.
 # [TH] บทสนทนาที่นานเกินนี้จะถูกปิดเสมอ
 MAX_SESSION_SEC = 300
+# A client that sends nothing for this long is dropped, so idle sockets cannot
+# hold the conversation slots below. Real clients stream mic audio nonstop.
+# [TH] ลูกข่ายที่ไม่ส่งอะไรเลยนานเกินนี้จะถูกตัด ซ็อกเก็ตที่ค้างเฉยๆ จะได้ไม่กินช่องบทสนทนา
+#      ลูกข่ายจริงส่งเสียงไมค์ตลอดเวลา
+IDLE_SEC = 30
+CONNECT_TIMEOUT_SEC = 15
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 
@@ -201,7 +207,11 @@ async def _uplink(ws: WebSocket, session) -> None:
         )
 
     while True:
-        msg = await ws.receive()
+        try:
+            msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)
+        except asyncio.TimeoutError:
+            log.info("[VOICE] client idle for %d s, closing", IDLE_SEC)
+            return
         if msg["type"] == "websocket.disconnect":
             return
         if msg.get("bytes"):
@@ -307,7 +317,11 @@ async def voice(ws: WebSocket, deviceId: str = "default"):
 async def _converse(ws: WebSocket, deviceId: str) -> None:
     service = ws.app.state.service
     try:
-        async with ws.app.state.voice_connect() as session:
+        connection = ws.app.state.voice_connect()
+        # A hung handshake must not hold the slot either.
+        # [TH] การเชื่อมต่อที่ค้างก็ต้องไม่กินช่องบทสนทนาเช่นกัน
+        session = await asyncio.wait_for(connection.__aenter__(), CONNECT_TIMEOUT_SEC)
+        try:
             await ws.send_json({"type": "ready"})
             log.info("[VOICE] %s conversation open", deviceId)
             tasks = [
@@ -324,6 +338,8 @@ async def _converse(ws: WebSocket, deviceId: str) -> None:
                 exc = task.exception()
                 if exc is not None and not isinstance(exc, WebSocketDisconnect):
                     raise exc
+        finally:
+            await connection.__aexit__(None, None, None)
     except WebSocketDisconnect:
         pass
     except Exception as exc:
