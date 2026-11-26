@@ -3,14 +3,12 @@
 A public, static page for judges and the public, in Thai and English. It never
 talks to the therapy server, which stays private behind its token.
 
-## Add the videos and the app
+## Videos and the app download
 
-Edit `CONFIG` at the top of `script.js`:
-
-- `videos`: YouTube video ids, for example `["dQw4w9WgXcQ"]`. They play through
-  youtube-nocookie.com.
-- `apkUrl`: the .apk download link, for example a GitHub Releases asset. Until
-  it is set, the download button reads "เร็วๆ นี้" (Coming soon) and does nothing.
+Both live in `media/`. `media/media.json` lists the YouTube ids and the name of
+the `.apk` file in that folder; `media/README.md` says how to change them.
+`build-apk.ps1` builds the app and drops it in as `media/med-flex.apk`. Videos
+play through youtube-nocookie.com.
 
 ## Preview
 
@@ -22,10 +20,19 @@ cd website; python -m http.server 8080
 
 ## Deploy on Cloudflare Pages
 
-1. Cloudflare dashboard → Workers & Pages → Create → Pages.
-2. Connect the GitHub repo, or use "Upload assets" and pick this folder.
-3. Build command: none. Build output directory: `website`.
-4. Optional: add your domain under Custom domains.
+The `.apk` is gitignored, so deploy by uploading the folder rather than from
+Git:
+
+1. Cloudflare dashboard, then Workers & Pages, then Create, then Pages, then
+   "Upload assets".
+2. Upload this `website` folder, `media/med-flex.apk` included.
+3. Optional: add your domain under Custom domains.
+
+To upload again after a change, from the repo root:
+
+```powershell
+npx wrangler pages deploy website --project-name med-flex
+```
 
 `_headers` sets the security headers Cloudflare Pages serves: a strict
 Content-Security-Policy that allows only this site, Google Fonts and YouTube
