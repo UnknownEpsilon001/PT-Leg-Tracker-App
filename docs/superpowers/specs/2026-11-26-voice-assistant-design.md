@@ -84,6 +84,15 @@ A floating mic button on every screen except setup (`PT-Leg-Tracker/src/componen
 
 `log_pain_report` writes to a new `pain_reports` table with the running session's id when there is one. The app doesn't show these yet.
 
+## S3 audio pins (set in Step 3)
+
+| Part | Signal | S3 GPIO |
+|---|---|---|
+| INMP441 | SCK / WS / SD | 4 / 5 / 6 (L/R to GND) |
+| MAX98357 | BCLK / LRC / DIN | 15 / 16 / 17 |
+
+These pins avoid the strapping pins (0, 3, 45, 46), USB (19, 20), flash and octal PSRAM (26-37), UART0 (43, 44) and the RGB LED (48). When the controller moves to the S3, the motor, buttons, lamp relay, RTC and CYD UART pick from what is left. The cues live in a LittleFS partition (`firmware/s3-audio-bringup/partitions.csv`), and `firmware/tools/load-s3-cues.ps1` writes them. Bench test: `firmware/s3-audio-bringup/`.
+
 ## AI start mode
 
 A toggle on the CYD settings screen picks one of two modes. You can change it only by touching the screen: the app has no toggle, and the AI cannot change it by voice. The firmware keeps the mode in RAM only, so every boot starts in "confirm with button" and a machine left in direct mode never greets the next patient that way.

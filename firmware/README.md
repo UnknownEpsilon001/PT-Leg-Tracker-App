@@ -367,6 +367,36 @@ anyone is watching.
      ความดังถูกกำหนดที่เครื่องมือนั้นที่เดียว เพราะเฟิร์มแวร์ไม่มีการปรับความดังเลย
      คลิปถูกโหลดเข้าหน่วยความจำจนครบก่อนเล่น การ์ดจึงไม่ถูกอ่านระหว่างมีเสียง
 
+## ESP32-S3 audio bring-up (`s3-audio-bringup/`)
+
+Step 3 of the voice assistant (`docs/superpowers/specs/2026-11-26-voice-assistant-design.md`).
+A standalone sketch for the new ESP32-S3 N16R8 controller board. It proves the
+INMP441 mic and the MAX98357 amp before any audio code moves into the
+controller. Wiring and the serial commands are at the top of the `.ino`.
+
+1. Compile and upload with Flash Size 16MB, PSRAM "OPI PSRAM" and USB CDC On
+   Boot "Enabled". The sketch folder's `partitions.csv` replaces the partition
+   menu:
+
+   ```powershell
+   arduino-cli compile --upload -p COMx --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc" firmware/s3-audio-bringup
+   ```
+
+2. Put the cues in flash: `.\firmware\tools\load-s3-cues.ps1`. It builds a
+   LittleFS image from `firmware/sd/sounds` and writes only the data partition,
+   so the sketch stays.
+3. Open the serial monitor at 115200 and test in this order: `t` (tone: proves
+   the amp), `a` (all cues), `m` (mic meter: speak and watch the bars), then `r`
+   followed by `p` (record 3 s, play it back).
+
+The cues play unchanged. The S3 widens the 8-bit samples to 16-bit as it plays.
+`micShift` and `volume` near the top of the sketch are the bench calibration
+knobs.
+
+[TH] สเก็ตช์ทดสอบแยกสำหรับบอร์ด ESP32-S3 ตัวใหม่ พิสูจน์ไมค์ INMP441 และแอมป์ MAX98357
+     ก่อนย้ายโค้ดเสียงเข้าคอนโทรลเลอร์ ลำดับทดสอบ: t เสียงทดสอบ, a เสียงแจ้งทั้งหมด,
+     m มิเตอร์ไมค์, r อัด 3 วินาทีแล้ว p เล่นกลับ
+
 ## Host tests (`tests/run-tests.ps1`)
 
 ```bash
