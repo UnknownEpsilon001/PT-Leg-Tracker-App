@@ -165,3 +165,9 @@ void uiSetSdStatus(bool cardPresent, bool fileLoaded);
 // [TH] มิเตอร์ไมค์บนหน้าตั้งค่า สเก็ตช์ขอระดับเสียงขณะหน้านี้เปิดอยู่ แล้วส่งค่า "miclevel" แต่ละค่ามาที่นี่
 bool uiSettingsOpen();
 void uiMicLevel(uint8_t peak);
+// AI start mode. The toggle is read for every ping; the countdown arrives on
+// each state message and shows on the confirm screen while it is non-zero.
+// [TH] โหมดเริ่มของ AI สวิตช์ถูกอ่านทุกครั้งที่ส่ง ping ตัวเลขนับถอยหลังมากับข้อความสถานะ
+//      และแสดงบนหน้ายืนยันขณะที่ยังไม่เป็นศูนย์
+bool uiAiDirect();
+void uiSetAiCountdown(uint8_t sec);

@@ -134,6 +134,11 @@ discarded as repeats.
   no server address set it drops the message.
 - `{"t":"hello"}` — CYD boot; asks the controller for current settings + state.
 - `{"t":"ping"}` — 1 Hz keepalive that feeds the controller's UART watchdog.
+  It carries `"ai":true` while the settings screen's **AI ทำงานทันที** toggle is
+  on ("AI starts directly"); absent means confirm with the button. The toggle
+  lives in the CYD's RAM, so every CYD boot clears it, and the controller only
+  mirrors the latest ping. Riding the ping instead of an acknowledged message
+  means a controller reboot picks the mode up again within a second.
 - `{"t":"mic","on":bool}` — the settings screen's mic meter. `on:true` is
   re-sent every second while the screen is open, and `on:false` goes once when
   it closes. A board with the mic streams `miclevel` while the last `on:true`
@@ -143,7 +148,9 @@ discarded as repeats.
 ## Controller → Display
 
 - `{"t":"state","running":bool,"phase":int,"elapsed":int,"reps":int,"target":int,"wifi":bool,"server":bool,"jog":bool,"now":unixUTC|0}`
-  — ~4 Hz. `jog` is true while the panel jog mode is on; a display reading an
+  — ~4 Hz. Adds `"cd":n` while an AI-requested start counts down on the confirm
+  screen: n is the seconds left before it confirms itself, and the CYD shows it
+  in place of the expiry timer. `jog` is true while the panel jog mode is on; a display reading an
   older controller that omits it treats it as false. `now` is the controller's
   clock (DS3231, else the system clock once SNTP or the CYD has set it), 0 when
   nobody knows the time; the CYD shows it in its status corner.

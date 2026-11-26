@@ -664,6 +664,13 @@ static lv_obj_t *scrSettings, *taSsid, *taPass, *taServer, *taCode, *kb, *ddScan
 // [TH] เวลาที่ได้ระดับเสียงไมค์ล่าสุด ถ้าเก่าเกินไปมิเตอร์จะแสดงว่าไม่มีสัญญาณ
 static uint32_t micLevelAt = 0;
 static bool micNoteShown = true;
+// "AI starts directly": RAM only, never saved, so every boot is back to
+// confirm-with-button. The countdown is the controller's, from the state message.
+// [TH] "AI ทำงานทันที" เก็บในแรมเท่านั้น ไม่บันทึก เปิดเครื่องใหม่ทุกครั้งจึงกลับเป็นยืนยันด้วยปุ่ม
+//      ตัวเลขนับถอยหลังมาจากคอนโทรลเลอร์ผ่านข้อความสถานะ
+static lv_obj_t* swAiDirect;
+static bool aiDirect = false;
+static uint8_t aiCountdown = 0;
 #define MIC_STALE_MS 1500
 static lv_obj_t *spinMax, *spinLift, *spinLower, *spinHold, *spinRest, *btnSave, *btnReset;
 static void (*cbSave)(const DeviceSettings&) = nullptr;
@@ -1236,6 +1243,14 @@ static void buildSettings() {
   lv_obj_set_style_text_font(lblMicNote, &thai14, 0);
   lv_obj_set_style_text_color(lblMicNote, lv_color_hex(COL_MUTED), 0);
   lv_label_set_text(lblMicNote, "ยังไม่มีสัญญาณจากไมค์");
+
+  // Applies the moment it is flipped and is not part of SAVE: it rides every
+  // ping to the controller, and a reboot clears it on purpose.
+  // [TH] มีผลทันทีที่สลับ ไม่ได้เป็นส่วนของการบันทึก ส่งไปกับ ping ทุกครั้ง และเปิดเครื่องใหม่จะล้างค่าโดยตั้งใจ
+  swAiDirect = makeSwitchRow(col, "AI ทำงานทันที (นับ 5 วิ)", false);
+  lv_obj_add_event_cb(
+      swAiDirect, [](lv_event_t*) { aiDirect = lv_obj_has_state(swAiDirect, LV_STATE_CHECKED); },
+      LV_EVENT_VALUE_CHANGED, nullptr);
 
   // The keyboard comes down before the dialog goes up. Both ways out of the
   // dialog return with lv_scr_load(scrSettings) rather than uiOpenSettings, so
@@ -2230,11 +2245,25 @@ void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool link
   //      กำหนดแบบนั้นเมื่อไม่มีอะไรเปลี่ยน ไม่งั้นจะวาดข้อความเดิมซ้ำทุกรอบ 250 มิลลิวินาทีโดยเปล่าประโยชน์
   uint32_t inWindowSec = (millis() - confirmWindowStartMs) / 1000;
   uint32_t secsLeft = inWindowSec >= CONFIRM_WINDOW_SEC ? 0 : CONFIRM_WINDOW_SEC - inWindowSec;
-  if (secsLeft != confirmLastSecsShown) {
-    confirmLastSecsShown = secsLeft;
-    lv_label_set_text_fmt(lblConfirmTimer, "เหลือ %lu วิ", (unsigned long)secsLeft);
+  // An AI start in direct mode counts down to running instead of to expiry.
+  // Offset by 1000 so the two kinds of number never share a cache value.
+  // [TH] การเริ่มที่ AI ขอในโหมดทำงานทันทีจะนับถอยหลังไปสู่การทำงาน ไม่ใช่การหมดเวลา
+  //      บวก 1000 ไว้เพื่อไม่ให้ตัวเลขสองแบบนี้ใช้ค่าแคชเดียวกัน
+  uint32_t shown = aiCountdown ? 1000 + aiCountdown : secsLeft;
+  if (shown != confirmLastSecsShown) {
+    confirmLastSecsShown = shown;
+    if (aiCountdown) {
+      lv_label_set_text_fmt(lblConfirmTimer, "AI จะทำงานใน %u วิ", (unsigned)aiCountdown);
+      lv_obj_set_style_text_color(lblConfirmTimer, lv_color_hex(COL_WARN), 0);
+    } else {
+      lv_label_set_text_fmt(lblConfirmTimer, "เหลือ %lu วิ", (unsigned long)secsLeft);
+      lv_obj_set_style_text_color(lblConfirmTimer, lv_color_hex(COL_MUTED), 0);
+    }
   }
 }
+
+void uiSetAiCountdown(uint8_t sec) { aiCountdown = sec; }
+bool uiAiDirect() { return aiDirect; }
 
 bool uiSettingsOpen() { return scrSettings && settingsScreenOpen(); }
 

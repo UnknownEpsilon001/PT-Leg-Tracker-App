@@ -339,6 +339,7 @@ static uint32_t uiElapsedRxMs = 0;
 static bool uiElapsedMoving = false;
 
 static void onLinkState(const LinkState& s) {
+  uiSetAiCountdown(s.countdown);  // drawn by the confirm screen — หน้ายืนยันเป็นคนวาด
   // Resync the local clock only when the controller has really diverged.
   //
   // The wire carries whole seconds, truncated: a frame reading 3 can arrive when
@@ -735,7 +736,7 @@ void loop() {
   }
   if (now - lastPing >= 1000) {  // keep the controller's UART watchdog fed — ส่ง ping เลี้ยงตัวเฝ้าระวังของคอนโทรลเลอร์
     lastPing = now;
-    gLink.sendPing();
+    gLink.sendPing(uiAiDirect());  // carries the AI start mode — พ่วงโหมดเริ่มของ AI
   }
   // Re-ask for settings if the controller was not listening at our boot (it may
   // power up later, or the cable may be reconnected).

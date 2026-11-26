@@ -228,7 +228,8 @@ void Link::dispatch(const String& line) {
     if (onState) {
       LinkState s{d["running"] | false, d["phase"] | 0, d["elapsed"] | 0u,
                   (uint16_t)(d["reps"] | 0), (uint16_t)(d["target"] | 0), d["wifi"] | false,
-                  d["server"] | false, d["jog"] | false, d["now"] | 0u};
+                  d["server"] | false, d["jog"] | false, d["now"] | 0u,
+                  (uint8_t)(d["cd"] | 0)};
       onState(s);
     }
   } else if (!strcmp(t, "settings")) {
@@ -307,7 +308,11 @@ void Link::dispatch(const String& line) {
     if (onMic) onMic(d["on"] | false);
   } else if (!strcmp(t, "miclevel")) {
     if (onMicLevel) onMicLevel((uint8_t)min(100, (int)(d["peak"] | 0)));
-  } else if (strcmp(t, "ping")) {
+  } else if (!strcmp(t, "ping")) {
+    // _lastRx is already stamped in poll(); the payload is the AI start mode.
+    // [TH] เวลารับล่าสุดถูกบันทึกแล้วใน poll() ข้อมูลในข้อความคือโหมดเริ่มของ AI
+    if (onPing) onPing(d["ai"] | false);
+  } else {
     // Parsed, but the type is not one this side handles — counted rather than
     // dropped silently, because a frame arriving with an unexpected type looks
     // exactly like a healthy link that updates nothing.
@@ -315,8 +320,6 @@ void Link::dispatch(const String& line) {
     //      เพราะข้อความชนิดที่ไม่คาดคิดจะดูเหมือนลิงก์ปกติที่ไม่อัปเดตอะไรเลย
     rxUnknown++;
   }
-  // "ping": no handler; _lastRx already stamped in poll()
-  // [TH] ชนิด "ping" ไม่มีตัวจัดการ เพราะ _lastRx ถูกจับเวลาไว้แล้วใน poll()
 }
 
 void Link::sendHello() {
@@ -328,8 +331,10 @@ void Link::sendMic(bool on) {
 void Link::sendMicLevel(uint8_t peak) {
   JsonDocument d; d["t"] = "miclevel"; d["peak"] = peak; emit(_io, d);
 }
-void Link::sendPing() {
-  JsonDocument d; d["t"] = "ping"; emit(_io, d);
+void Link::sendPing(bool aiDirect) {
+  JsonDocument d; d["t"] = "ping";
+  if (aiDirect) d["ai"] = true;  // absent = confirm with button — ไม่มีฟิลด์ = ยืนยันด้วยปุ่ม
+  emit(_io, d);
 }
 void Link::sendState(const LinkState& st) {
   JsonDocument d;
@@ -339,6 +344,7 @@ void Link::sendState(const LinkState& st) {
   d["server"] = st.server;
   d["jog"] = st.jog;
   d["now"] = st.now;
+  if (st.countdown) d["cd"] = st.countdown;
   emit(_io, d);
 }
 // The four below go out reliably: each is a single event, and each has a

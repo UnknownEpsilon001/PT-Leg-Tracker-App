@@ -108,9 +108,15 @@ A toggle on the CYD settings screen picks one of two modes. You can change it on
 | Mode | What happens on `request_session_start` |
 |---|---|
 | **Confirm with button** (default) | The device opens the existing start-confirmation screen (`2026-08-17-start-confirmation-design.md`) with the sets, exactly as one START press does. The patient presses RUN or ตกลง to begin. Expiry cancels, as today. |
-| **AI starts directly** | The AI first asks out loud ("ให้เริ่มเลยไหมคะ") and calls the tool only after the patient says yes. The CYD then shows a 5 s countdown with a beep each second, and the motor starts when it ends. A RUN press, the E-stop, or saying "หยุด" during the countdown cancels it. The session runs the stored rep target. |
+| **AI starts directly** | The AI first asks out loud ("ให้เริ่มเลยไหมคะ") and calls the tool only after the patient says yes. The same confirm screen opens, and its timer line becomes "AI จะทำงานใน 5 วิ", counting down. When it reaches zero the controller confirms by itself. ยกเลิก, STOP, saying "หยุด" (a server stop) or the E-stop cancels it. START during the count starts at once, as a second START press always does on that screen. |
 
 The direct mode removes the physical gate the start-confirmation design argued for, so it stays opt-in and the default stays "confirm with button". A misheard word can at most open a countdown that the patient can cancel.
+
+### As built
+
+- `voice_start` reaches the controller through the server's command poll and is de-duplicated by command id, like `start`. The controller refuses it in the first 10 s after boot (a command from before a reset), with the START line reading stuck, or with the display link down (no screen to confirm or cancel on). It ignores it while a session or a confirm screen is already up.
+- The toggle reaches the controller as `"ai":true` on the CYD's 1 Hz ping, and the countdown comes back as `"cd"` on the state message. Both are in `firmware/link-protocol.md`.
+- The CYD has no tone generator, so the per-second beep waits for the S3, which will own all audio. The countdown is visual until then.
 
 ## Firmware constraints (single S3)
 
