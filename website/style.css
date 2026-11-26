@@ -92,8 +92,8 @@ h3 { font-size: 1.15rem; margin-bottom: 0.3rem; }
 .org { color: var(--muted); font-weight: 600; margin-bottom: 0.5rem; }
 .sub { font-size: 1.25rem; font-weight: 600; }
 .award {
-  padding-left: 0.9rem;
-  border-left: 3px solid var(--navy);
+  padding-top: 0.9rem;
+  border-top: 1px solid var(--rule);
   color: var(--muted);
   font-size: 0.95rem;
 }
