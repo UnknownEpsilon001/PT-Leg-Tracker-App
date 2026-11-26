@@ -29,3 +29,6 @@ server/logs/
 
 # Generated per build by firmware/tools/flash.ps1
 firmware/*/build_info.h
+
+# S3 voice client Wi-Fi and server settings (copy voice_config.example.h)
+firmware/s3-audio-bringup/voice_config.h

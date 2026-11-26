@@ -22,16 +22,23 @@
 //   L/R                GND         SD, GAIN           leave open
 //                                  speaker + / -      4-8 ohm speaker
 //
+//   Talk button (Step 4, until the wake word): GPIO 7 to GND, momentary.
+//
 // Serial monitor at 115200, then type a letter:
 //   h  help          c  list cues        1-9  play cue n     a  play all cues
 //   t  1 kHz tone    r  record 3 s       p    play recording m  mic meter on/off
-//   i  board info
+//   i  board info    v  talk to the AI (same as the button)
 //
-// Load the cues first: firmware/tools/load-s3-cues.ps1.
+// Load the cues first: firmware/tools/load-s3-cues.ps1. For v and the button,
+// copy voice_config.example.h to voice_config.h and fill in Wi-Fi and server.
 
 #include <ESP_I2S.h>
 #include <LittleFS.h>
 #include <vector>
+
+#include "voice.h"
+
+static constexpr int PIN_TALK_BTN = 7;
 
 static constexpr int PIN_MIC_SCK = 4;
 static constexpr int PIN_MIC_WS = 5;
@@ -63,7 +70,7 @@ static std::vector<String> cues;
 // Echo to both the native USB port and UART0, so the output shows up on
 // whichever port the board's USB socket is wired to.
 // [TH] พิมพ์ออกทั้งพอร์ต USB ในตัวและ UART0 จะได้เห็นผลไม่ว่าช่อง USB ของบอร์ดต่อกับพอร์ตไหน
-static void say(const char *fmt, ...) {
+void say(const char *fmt, ...) {
   char line[160];
   va_list ap;
   va_start(ap, fmt);
@@ -73,11 +80,11 @@ static void say(const char *fmt, ...) {
   Serial0.print(line);
 }
 
-static void ampRate(uint32_t rate) {
+void ampRate(uint32_t rate) {
   ampI2s.configureTX(rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
 }
 
-static void ampWrite(int16_t *samples, size_t n) {
+void ampWrite(int16_t *samples, size_t n) {
   for (size_t i = 0; i < n; i++) samples[i] = (int32_t)samples[i] * volume / 256;
   ampI2s.write((uint8_t *)samples, n * 2);
 }
@@ -95,7 +102,7 @@ static void loadCueList() {
 // Minimal WAV reader: finds fmt and data, accepts 8-bit unsigned or 16-bit
 // signed mono PCM. The existing cue files are 8-bit at 22050 Hz.
 // [TH] ตัวอ่าน WAV แบบย่อ รับ PCM โมโน 8 บิตไม่มีเครื่องหมาย หรือ 16 บิตมีเครื่องหมาย
-static void playWav(const String &path) {
+void playWav(const String &path) {
   File f = LittleFS.open(path, "r");
   if (!f) {
     say("cannot open %s\n", path.c_str());
@@ -170,7 +177,7 @@ static void tone() {
 
 // Reads up to n mic samples, scaled to 16-bit. Returns how many it got.
 // [TH] อ่านตัวอย่างเสียงไมค์ได้สูงสุด n ค่า ปรับเป็น 16 บิตแล้ว คืนจำนวนที่อ่านได้
-static size_t micRead(int16_t *out, size_t n) {
+size_t micRead(int16_t *out, size_t n) {
   static int32_t raw[256];
   n = min(n, (size_t)256);
   size_t got = micI2s.readBytes((char *)raw, n * 4) / 4;
@@ -237,7 +244,7 @@ static void info() {
 
 static void help() {
   say("\nS3 audio bring-up. h help, c cues, 1-9 play cue, a all cues, t tone,\n"
-      "r record %lus, p play recording, m mic meter, i info\n",
+      "r record %lus, p play recording, m mic meter, i info, v talk to the AI\n",
       (unsigned long)RECORD_SEC);
 }
 
@@ -261,14 +268,36 @@ void setup() {
 
   if (!LittleFS.begin(true)) say("LittleFS mount failed\n");
   loadCueList();
+  pinMode(PIN_TALK_BTN, INPUT_PULLUP);
+  voiceBegin();
   info();
   help();
   listCues();
 }
 
+// True once per press, after 50 ms of steady contact.
+// [TH] คืนค่า true ครั้งเดียวต่อการกด เมื่อหน้าสัมผัสนิ่งครบ 50 ms
+static bool talkPressed() {
+  static bool last = false, stable = false;
+  static uint32_t since = 0;
+  bool down = digitalRead(PIN_TALK_BTN) == LOW;
+  if (down != last) {
+    last = down;
+    since = millis();
+  }
+  if (millis() - since < 50 || down == stable) return false;
+  stable = down;
+  return down;
+}
+
 void loop() {
   int c = Serial.available() ? Serial.read() : Serial0.available() ? Serial0.read() : -1;
-  if (c >= '1' && c <= '9') {
+  if (c == 'v' || talkPressed()) {
+    meterOn = false;  // the conversation owns the mic
+    voiceToggle();
+  } else if (voiceActive()) {
+    // other commands wait until the conversation ends
+  } else if (c >= '1' && c <= '9') {
     size_t i = c - '1';
     if (i < cues.size()) playWav(cues[i]);
     else say("no cue %c\n", c);
@@ -281,5 +310,6 @@ void loop() {
   else if (c == 'i') info();
   else if (c == 'c') listCues();
   else if (c == 'h') help();
-  if (meterOn) meterTick();
+  voiceTick();
+  if (meterOn && !voiceActive()) meterTick();
 }

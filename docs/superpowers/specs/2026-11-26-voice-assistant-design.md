@@ -93,6 +93,10 @@ A floating mic button on every screen except setup (`PT-Leg-Tracker/src/componen
 
 These pins avoid the strapping pins (0, 3, 45, 46), USB (19, 20), flash and octal PSRAM (26-37), UART0 (43, 44) and the RGB LED (48). When the controller moves to the S3, the motor, buttons, lamp relay, RTC and CYD UART pick from what is left. The cues live in a LittleFS partition (`firmware/s3-audio-bringup/partitions.csv`), and `firmware/tools/load-s3-cues.ps1` writes them. Bench test: `firmware/s3-audio-bringup/`.
 
+## S3 voice client (Step 4, compiled, not yet on hardware)
+
+`firmware/s3-audio-bringup/voice.cpp`. A talk button on GPIO 7, or `v` on serial, opens one conversation. Wi-Fi and the server's LAN address come from a gitignored `voice_config.h`. The mic goes up in 50 ms messages. Reply audio lands in a 2 s PSRAM stream buffer that its own task drains into the amp at 24 kHz, so playback never waits on the socket. The client runs half-duplex like the app, with the same 0.3 s echo tail and 5 s silence close. With no Wi-Fi, a 10 s connect timeout, or any server error, it plays the offline cue. Still to come: the controller and CYD handling of `voice_start` and the AI start mode, and the `ai_offline.wav` cue.
+
 ## AI start mode
 
 A toggle on the CYD settings screen picks one of two modes. You can change it only by touching the screen: the app has no toggle, and the AI cannot change it by voice. The firmware keeps the mode in RAM only, so every boot starts in "confirm with button" and a machine left in direct mode never greets the next patient that way.

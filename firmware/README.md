@@ -389,6 +389,14 @@ controller. Wiring and the serial commands are at the top of the `.ino`.
    the amp), `a` (all cues), `m` (mic meter: speak and watch the bars), then `r`
    followed by `p` (record 3 s, play it back).
 
+4. Talk to the AI (Step 4): copy `voice_config.example.h` to `voice_config.h`
+   (gitignored) and fill in the Wi-Fi details and the server PC's LAN address.
+   Then press the talk button (GPIO 7 to GND) or type `v`. The board streams
+   the mic to `/api/voice`, plays the reply, and closes after 5 s of silence.
+   When the server or Gemini cannot be reached, it plays `/ai_offline.wav`, or
+   `/stop.wav` until that cue exists. The serial log shows `[VOICE]` states and
+   both sides' transcripts.
+
 The cues play unchanged. The S3 widens the 8-bit samples to 16-bit as it plays.
 `micShift` and `volume` near the top of the sketch are the bench calibration
 knobs.
