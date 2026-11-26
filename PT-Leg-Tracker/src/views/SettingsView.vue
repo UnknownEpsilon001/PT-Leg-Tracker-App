@@ -23,6 +23,7 @@ const painLog = usePainLogStore()
 
 const serverUrl = ref(settings.settings.serverUrl)
 const deviceCode = ref(settings.settings.deviceCode)
+const apiToken = ref(settings.settings.apiToken)
 const alarmTime = ref(settings.settings.alarmTime)
 const syncing = ref(false)
 const syncMessage = ref('')
@@ -49,6 +50,7 @@ async function saveServer() {
   await settings.update({
     serverUrl: serverUrl.value.trim(),
     deviceCode: deviceCode.value.trim(),
+    apiToken: apiToken.value.trim(),
   })
   syncMessage.value = 'บันทึกแล้ว'
 }
@@ -188,6 +190,7 @@ async function saveTimings() {
       <h2>เซิร์ฟเวอร์ (สำหรับเจ้าหน้าที่)</h2>
       <label>ที่อยู่เซิร์ฟเวอร์<input v-model="serverUrl" type="url" placeholder="http://..." /></label>
       <label>รหัสเครื่อง (จากหน้าจอเครื่อง)<input v-model="deviceCode" type="text" placeholder="KNEE-01" /></label>
+      <label>โทเคนเซิร์ฟเวอร์ (ถ้ามี)<input v-model="apiToken" type="password" autocomplete="off" placeholder="จากผู้ดูแลเซิร์ฟเวอร์" /></label>
       <button class="wide" @click="saveServer"><AppIcon name="save" /> บันทึก</button>
       <button class="wide" :disabled="syncing" @click="doSync">
         <AppIcon name="refresh" />

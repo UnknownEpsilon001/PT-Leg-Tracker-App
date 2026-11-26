@@ -1,6 +1,7 @@
 // ไคลเอนต์สั่งงานอุปกรณ์ผ่านเซิร์ฟเวอร์ (v3): เริ่ม/หยุดเซสชัน และอ่านสถานะปัจจุบัน
 // Server-mediated device-control client (v3): start/stop a session, read current state.
 import type { CurrentSession } from '@/types'
+import { withAuth } from './auth'
 
 // [TH] ชนิดของข้อผิดพลาดจากอุปกรณ์: ติดต่อไม่ได้ / ไม่ว่าง / ว่างอยู่ / ออฟไลน์ / ไม่ได้ตั้งรหัสอุปกรณ์ / ไม่พบ (404)
 export type DeviceErrorKind =
@@ -34,7 +35,7 @@ async function request(
   const ctrl = new AbortController()
   const timer = setTimeout(() => ctrl.abort(), TIMEOUT_MS)
   try {
-    const res = await fetch(url, { ...init, signal: ctrl.signal })
+    const res = await fetch(url, withAuth({ ...init, signal: ctrl.signal }))
     if (res.status === 409) throw new DeviceError(conflictKind)
     if (res.status === 404) throw new DeviceError('not-found')
     if (!res.ok) throw new DeviceError('unreachable')

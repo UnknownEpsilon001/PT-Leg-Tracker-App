@@ -114,7 +114,7 @@ The direct mode removes the physical gate the start-confirmation design argued f
 
 ### As built
 
-- `voice_start` reaches the controller through the server's command poll and is de-duplicated by command id, like `start`. The controller refuses it in the first 10 s after boot (a command from before a reset), with the START line reading stuck, or with the display link down (no screen to confirm or cancel on). It ignores it while a session or a confirm screen is already up.
+- `voice_start` reaches the controller through the server's command poll and is de-duplicated by command id, like `start`. The controller refuses it in the first 10 s after boot (a command from before a reset), with the START line reading stuck, or with the display link down (no screen to confirm or cancel on). It also refuses it in FAULT, because leaving a fault takes a person at the panel. It ignores it while a session or a confirm screen is already up. If the display link drops, the mode falls back to confirm-with-button, and a running countdown is cancelled rather than finished.
 - The toggle reaches the controller as `"ai":true` on the CYD's 1 Hz ping, and the countdown comes back as `"cd"` on the state message. Both are in `firmware/link-protocol.md`.
 - The CYD has no tone generator, so the per-second beep waits for the S3, which will own all audio. The countdown is visual until then.
 

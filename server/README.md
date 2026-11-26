@@ -25,6 +25,22 @@ later runs only start the server. It prints two kinds of address:
 Do not port-forward 8000 on the router. The server has no login, so anyone who
 reaches it can start the motor.
 
+### Cloudflare tunnel token
+
+Before you expose the server through a Cloudflare tunnel, set `API_TOKEN` in
+`.env` to a long random string:
+
+```powershell
+.venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(32))"
+```
+
+Every request that arrives through the tunnel (cloudflared marks them with
+`CF-Connecting-IP`) must carry that token, as `Authorization: Bearer <token>`
+or as `?token=<token>` for the voice WebSocket. Otherwise it gets 401. With no
+`API_TOKEN` set, the server refuses all tunnel traffic. LAN requests need no
+token, so the ESP32 on the same Wi-Fi works unchanged. In the phone app, paste
+the token into **ตั้งค่า → โทเคนเซิร์ฟเวอร์**.
+
 ### Voice assistant key
 
 The voice assistant needs a Gemini API key on the server PC. Copy `.env.example`

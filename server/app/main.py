@@ -9,7 +9,9 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 
+from .auth import authorized
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
@@ -49,6 +51,20 @@ def build_info() -> dict[str, str]:
 def create_app(service: SessionService | None = None, voice_connect=None) -> FastAPI:
     load_env()
     app = FastAPI(title="Med-Flex Auto Smart Server")
+
+    # Registered before CORS, so CORS wraps it: a 401 still carries the CORS
+    # headers, and the browser reports it as a 401 rather than a network error.
+    # Preflight requests carry no token by design and are let through.
+    # [TH] ลงทะเบียนก่อน CORS เพื่อให้ CORS ห่ออยู่ข้างนอก คำตอบ 401 จึงยังมีส่วนหัว CORS
+    #      และเบราว์เซอร์รายงานเป็น 401 ไม่ใช่เครือข่ายผิดพลาด คำขอ preflight ไม่มีโทเคนโดยธรรมชาติจึงปล่อยผ่าน
+    @app.middleware("http")
+    async def tunnel_token(request: Request, call_next):
+        if request.method != "OPTIONS" and not authorized(
+            request.headers, request.query_params
+        ):
+            return JSONResponse({"detail": "token required"}, status_code=401)
+        return await call_next(request)
+
     app.add_middleware(
         CORSMiddleware,
         allow_origins=["*"],

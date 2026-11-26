@@ -23,10 +23,12 @@ const VOICE_LEVEL = 0.04
 // [TH] ปิดไมค์ต่ออีกเท่านี้หลังเสียงตอบจบ เพื่อไม่ให้หางเสียงจากลำโพงถูกส่งกลับไปเป็นคำพูดของผู้ป่วย
 const ECHO_TAIL_SEC = 0.3
 
-/** http(s)://host/ -> ws(s)://host/api/voice?deviceId=... */
-export function voiceUrl(serverUrl: string, deviceCode: string): string {
+/** http(s)://host/ -> ws(s)://host/api/voice?deviceId=...[&token=...]
+ *  A browser WebSocket cannot send headers, so the server token goes in the query. */
+export function voiceUrl(serverUrl: string, deviceCode: string, token = ''): string {
   const base = serverUrl.trim().replace(/\/+$/, '').replace(/^http/, 'ws')
-  return `${base}/api/voice?deviceId=${encodeURIComponent(deviceCode.trim() || 'default')}`
+  const auth = token.trim() ? `&token=${encodeURIComponent(token.trim())}` : ''
+  return `${base}/api/voice?deviceId=${encodeURIComponent(deviceCode.trim() || 'default')}${auth}`
 }
 
 export function floatToPcm16(samples: Float32Array): Int16Array<ArrayBuffer> {

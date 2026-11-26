@@ -28,6 +28,7 @@ export interface Settings {  // ค่าตั้งค่าของแอป
   fontLarge: boolean   // โหมดตัวอักษรใหญ่ (ช่วยผู้สูงอายุ)
   serverUrl: string    // ที่อยู่เซิร์ฟเวอร์
   deviceCode: string   // รหัสอุปกรณ์สำหรับสั่งงานเครื่อง
+  apiToken: string     // โทเคนเซิร์ฟเวอร์ ใช้เมื่อเข้าผ่าน Cloudflare tunnel
   lastSync: string | null  // เวลาซิงก์ล่าสุด
   alarmEnabled: boolean    // เปิดการเตือนประจำวันหรือไม่
   alarmTime: string // "HH:mm" — เวลาเตือน

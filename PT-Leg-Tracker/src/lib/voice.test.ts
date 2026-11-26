@@ -14,6 +14,12 @@ describe('voiceUrl', () => {
   it('falls back to the default device', () => {
     expect(voiceUrl('http://srv', '')).toBe('ws://srv/api/voice?deviceId=default')
   })
+
+  it('carries the server token in the query, since WebSockets cannot send headers', () => {
+    expect(voiceUrl('https://srv', 'D1', ' a+b ')).toBe(
+      'wss://srv/api/voice?deviceId=D1&token=a%2Bb',
+    )
+  })
 })
 
 describe('PCM conversion', () => {

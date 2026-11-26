@@ -38,7 +38,7 @@ function startTalk() {
   // closing would otherwise mark the new one as ended.
   // [TH] ให้เฉพาะบทสนทนาล่าสุดอัปเดตแผงได้ บทสนทนาเก่าที่กำลังปิดจะได้ไม่ไปทำให้บทใหม่ดูเหมือนจบแล้ว
   const mine: VoiceSession = new VoiceSession(
-    voiceUrl(settings.settings.serverUrl, settings.settings.deviceCode),
+    voiceUrl(settings.settings.serverUrl, settings.settings.deviceCode, settings.settings.apiToken),
     {
       status: (s) => mine === session && (status.value = s),
       bubbles: (b) => mine === session && (bubbles.value = b),

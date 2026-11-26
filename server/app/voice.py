@@ -31,6 +31,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from .auth import authorized
 from .service import ConflictError
 
 log = logging.getLogger("uvicorn.error")
@@ -302,6 +303,12 @@ _open: set[str] = set()
 
 @router.websocket("/api/voice")
 async def voice(ws: WebSocket, deviceId: str = "default"):
+    # HTTP middleware never sees a WebSocket, so the tunnel check runs here,
+    # before accept(): a refused socket costs no Gemini session.
+    # [TH] มิดเดิลแวร์ HTTP ไม่เห็น WebSocket จึงตรวจโทเคนตรงนี้ก่อน accept()
+    if not authorized(ws.headers, ws.query_params):
+        await ws.close(code=1008)
+        return
     await ws.accept()
     if deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
         await ws.send_json({"type": "error", "code": "busy"})

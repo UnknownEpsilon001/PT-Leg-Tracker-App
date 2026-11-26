@@ -4,6 +4,7 @@ import { ref } from 'vue'
 import { defineStore } from 'pinia'
 import type { Settings } from '@/types'
 import { loadJson, saveJson } from '@/lib/storage'
+import { setApiToken } from '@/lib/auth'
 
 const KEY = 'settings'
 // [TH] ค่าตั้งต้น ใช้เมื่อยังไม่เคยบันทึก หรือเติมฟิลด์ที่ขาดจากข้อมูลเดิม
@@ -13,6 +14,7 @@ export const DEFAULTS: Settings = {
   // [TH] เซิร์ฟเวอร์ปัจจุบันของโครงการ ถ้าค่าที่บันทึกไว้ว่างก็ใช้ค่านี้
   serverUrl: 'https://med-flex-server-audio-room.tail325fc2.ts.net',
   deviceCode: 'default',
+  apiToken: '',
   lastSync: null,
   alarmEnabled: false,
   alarmTime: '09:00',
@@ -25,10 +27,12 @@ export const useSettingsStore = defineStore('settings', () => {
     const saved = await loadJson<Partial<Settings>>(KEY, {})
     if (!saved.serverUrl) delete saved.serverUrl
     settings.value = { ...DEFAULTS, ...saved }
+    setApiToken(settings.value.apiToken)
   }
 
   async function update(patch: Partial<Settings>) {
     settings.value = { ...settings.value, ...patch }
+    setApiToken(settings.value.apiToken)
     await saveJson(KEY, settings.value)
   }
 

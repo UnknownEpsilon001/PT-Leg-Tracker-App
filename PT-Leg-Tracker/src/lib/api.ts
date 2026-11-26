@@ -2,6 +2,7 @@
 // Fetch a patient's session history from the server and merge into the local log.
 import type { Session } from '@/types'
 import { flushClaims } from './claims'
+import { withAuth } from './auth'
 import { mergeSessions } from './sessions'
 import { useSessionsStore } from '@/stores/sessions'
 import { useSettingsStore } from '@/stores/settings'
@@ -21,7 +22,10 @@ export async function fetchDeviceSessions(
   patientCode: string,
 ): Promise<Session[]> {
   const base = serverUrl.replace(/\/+$/, '')
-  const res = await fetch(`${base}/api/sessions?patientCode=${encodeURIComponent(patientCode)}`)
+  const res = await fetch(
+    `${base}/api/sessions?patientCode=${encodeURIComponent(patientCode)}`,
+    withAuth(),
+  )
   if (!res.ok) throw new Error(`HTTP ${res.status}`)
   const list = (await res.json()) as RemoteSession[]
   return list.map((r) => ({
