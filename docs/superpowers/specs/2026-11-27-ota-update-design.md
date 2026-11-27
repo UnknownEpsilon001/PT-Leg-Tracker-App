@@ -68,8 +68,8 @@ updating the server runs code.
   `TFT_eSPI_User_Setup.h` and `lv_conf.h` exactly as a local build does. Without
   them the build still compiles but drops `USE_HSPI_PORT`, and the screen or the SD card
   breaks.
-- The workflow then builds both sketches and the APK, and attaches them to the
-  release with `manifest.json`. The manifest lists, for each image, its chip
+- The workflow then builds the display sketch and the APK, compile-checks the
+  controller, and attaches the files to the release with `manifest.json`. The manifest lists, for each image, its chip
   model (`esp32` or `esp32s3`), its role (`display` or `controller`), its size and
   its SHA-256, and carries a signature.
 - **Signing.** An ECDSA P-256 private key lives in GitHub Secrets; the public key is
@@ -122,14 +122,42 @@ updating the server runs code.
   CYD, run after the CYD has updated: sessions are blocked while it installs, and
   the CYD shows progress.
 
-## Open questions for the user
+## Answers (user, 2026-11-27)
 
-1. **APK signing.** The app on phones today is signed with this PC's debug key. A
-   CI-built APK is signed by a different key, so Android refuses it as an update.
-   The fix is a release keystore stored in GitHub Secrets, plus one uninstall and
-   reinstall on each phone, which clears the app's local data.
-2. **Controller image in releases.** While the S3 port is unfinished, should a
-   release carry the classic controller image, the S3 image, or both?
+1. **APK signing: release keystore.** The app on phones today is signed with this
+   PC's debug key, so a CI-built APK cannot install over it. Each phone needs one
+   uninstall and reinstall, which clears the app's local data. After that, every
+   release installs over the last one.
+2. **Controller: ESP32-S3 only, from now on.** The classic ESP32 controller is
+   dropped for good. CI compiles the controller for the S3 (`esp_sr_16`) as a check,
+   but releases carry no controller image yet: `config.h` still has the classic pin
+   map, and GPIO 22 to 25 don't exist on the S3. GPIO 26/27 are flash pins and
+   33 to 37 are octal PSRAM. The S3 pin map is a hardware decision for phase 5.
+
+## How to cut a release (phase 1)
+
+One-time setup, on a PC with `gh` signed in:
+
+```powershell
+.\tools\release\setup-release-keys.ps1
+```
+
+It makes the keystore and the signing key in `%USERPROFILE%\.med-flex-release`,
+uploads four Actions secrets and writes `firmware/ota-signing-public.pem`. Commit
+the public key, and back up the key folder offline.
+
+To test without a release, run the `release` workflow by hand from the Actions
+tab. To release, push a tag:
+
+```powershell
+git tag v1.0.0
+git push origin v1.0.0
+```
+
+The release then has `med-flex-display.bin`, `med-flex.apk`, `manifest.json` and
+`manifest.sig`. The asset names stay the same in every release, so
+`https://github.com/UnknownEpsilon001/PT-Leg-Tracker-App/releases/latest/download/manifest.json`
+always points at the newest manifest.
 
 ## Merge risk
 

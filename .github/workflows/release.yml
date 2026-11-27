@@ -1,0 +1,205 @@
+# Builds the CYD firmware and the Android app, signs a manifest, and publishes a
+# GitHub Release when a version tag (v1.2.3) is pushed. Run it by hand from the
+# Actions tab to build everything and keep the files as a workflow artifact
+# instead, without making a release.
+#
+# Secrets it reads (tools/release/setup-release-keys.ps1 creates and uploads them):
+#   OTA_SIGNING_KEY            ECDSA P-256 private key (PEM) that signs manifest.json
+#   ANDROID_KEYSTORE_B64       release keystore, base64
+#   ANDROID_KEYSTORE_PASSWORD  its password
+#   ANDROID_KEY_ALIAS          the key's alias inside it
+# A tag build fails without them. A manual run builds unsigned files instead.
+#
+# [TH] คอมไพล์เฟิร์มแวร์จอ CYD และแอป Android เซ็น manifest แล้วสร้าง GitHub Release เมื่อ push แท็กเวอร์ชัน
+#      สั่งรันเองจากแท็บ Actions ได้ จะได้ไฟล์ทั้งหมดเป็น artifact โดยไม่สร้างรีลีส
+
+name: release
+
+on:
+  push:
+    tags: ["v*.*.*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version for a test build (no release is made)"
+        default: "0.0.1"
+
+permissions:
+  contents: write
+
+env:
+  ESP32_CORE: "3.3.11"
+  ESP32_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
+  # Same pins as firmware/README.md and this PC's library folder.
+  LIBS: lvgl@8.4.0 TFT_eSPI@2.5.43 ArduinoJson@7.4.3 RTClib@2.1.4
+
+jobs:
+  version:
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.v.outputs.version }}
+      code: ${{ steps.v.outputs.code }}
+      release: ${{ steps.v.outputs.release }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: v
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          if [ "$GITHUB_REF_TYPE" = tag ]; then
+            version="${GITHUB_REF_NAME#v}"; release=true
+          else
+            version="$INPUT_VERSION"; release=false
+          fi
+          code=$(python3 tools/release/make-manifest.py version-code "$version")
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "release=$release" >> "$GITHUB_OUTPUT"
+          echo "version $version, Android versionCode $code, release $release"
+      - run: python3 tools/release/make-manifest.py test
+
+  firmware:
+    needs: version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: arduino/setup-arduino-cli@v2
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.arduino15
+            ~/Arduino/libraries
+          key: arduino-${{ env.ESP32_CORE }}-${{ env.LIBS }}
+      - name: Core and pinned libraries
+        run: |
+          arduino-cli config init --overwrite --additional-urls "$ESP32_INDEX"
+          arduino-cli core update-index
+          arduino-cli core install "esp32:esp32@$ESP32_CORE"
+          arduino-cli lib install $LIBS
+      # Without these two copies the display still compiles, but loses
+      # USE_HSPI_PORT and the LVGL settings, and the screen or the SD card breaks.
+      # [TH] ถ้าไม่คัดลอกสองไฟล์นี้ยังคอมไพล์ผ่าน แต่จะไม่มี USE_HSPI_PORT และค่า LVGL จอหรือการ์ด SD จะพัง
+      - name: Library config from the repo
+        run: |
+          lib="$(arduino-cli config get directories.user)/libraries"
+          cp firmware/TFT_eSPI_User_Setup.h "$lib/TFT_eSPI/User_Setup.h"
+          cp firmware/lv_conf.h "$lib/lv_conf.h"
+      - name: Build identity
+        run: |
+          for sketch in pt-leg-display pt-leg-controller; do
+            printf '#define FW_VERSION "%s"\n#define BUILD_COMMIT_STR "%s"\n#define BUILD_BRANCH_STR "%s"\n' \
+              "${{ needs.version.outputs.version }}" "${GITHUB_SHA::7}" "$GITHUB_REF_NAME" \
+              > "firmware/$sketch/build_info.h"
+          done
+      # min_spiffs is the two-slot layout the CYD moves to for OTA; building with
+      # it here catches an image that outgrows a 1.875 MB slot.
+      # [TH] ใช้ min_spiffs ซึ่งมีสองช่องแอปสำหรับ OTA ถ้าไฟล์ใหญ่เกินช่อง 1.875 MB จะล้มเหลวตรงนี้
+      - name: CYD display
+        run: |
+          arduino-cli compile --fqbn esp32:esp32:esp32:PartitionScheme=min_spiffs \
+            --output-dir out/display firmware/pt-leg-display
+          mkdir -p dist
+          cp out/display/pt-leg-display.ino.bin dist/med-flex-display.bin
+      # Compile check only. config.h still has the classic ESP32 pin map, which is
+      # not safe on the S3, so no controller image ships until the S3 port lands.
+      # [TH] ตรวจแค่ว่าคอมไพล์ผ่าน config.h ยังเป็นผังขาของ ESP32 รุ่นเก่า ใช้กับ S3 ไม่ได้ จึงยังไม่ปล่อยไฟล์ตัวควบคุม
+      - name: Controller (ESP32-S3, compile check)
+        run: |
+          arduino-cli compile \
+            --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc,PartitionScheme=esp_sr_16" \
+            firmware/pt-leg-controller
+      - uses: actions/upload-artifact@v4
+        with:
+          name: firmware
+          path: dist/
+
+  app:
+    needs: version
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: PT-Leg-Tracker
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: PT-Leg-Tracker/package-lock.json
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+      - run: npm ci
+      - run: npm run build
+      - run: npx cap sync android
+      # gradle.properties points Gradle at Android Studio's JDK on the dev PC.
+      - run: sed -i '/^org.gradle.java.home/d' android/gradle.properties
+      - name: Release keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.ANDROID_KEYSTORE_B64 }}
+        run: |
+          if [ -n "$KEYSTORE_B64" ]; then
+            printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.jks"
+            echo "ANDROID_KEYSTORE=$RUNNER_TEMP/release.jks" >> "$GITHUB_ENV"
+          elif [ "${{ needs.version.outputs.release }}" = true ]; then
+            echo "::error::ANDROID_KEYSTORE_B64 is not set; run tools/release/setup-release-keys.ps1"; exit 1
+          else
+            echo "::warning::no release keystore, the APK is unsigned"
+          fi
+      - name: Build APK
+        working-directory: PT-Leg-Tracker/android
+        env:
+          APP_VERSION: ${{ needs.version.outputs.version }}
+          APP_VERSION_CODE: ${{ needs.version.outputs.code }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+        run: |
+          chmod +x gradlew
+          ./gradlew assembleRelease --no-daemon
+          mkdir -p "$GITHUB_WORKSPACE/dist"
+          cp app/build/outputs/apk/release/app-release*.apk "$GITHUB_WORKSPACE/dist/med-flex.apk"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app
+          path: dist/
+
+  publish:
+    needs: [version, firmware, app]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - run: python3 tools/release/make-manifest.py build "${{ needs.version.outputs.version }}" "${GITHUB_SHA::7}" dist
+      # The check against the committed public key catches a secret that does not
+      # match what the boards have compiled in.
+      # [TH] ตรวจกับกุญแจสาธารณะที่อยู่ใน repo เพื่อจับกรณีกุญแจลับไม่ตรงกับที่บอร์ดใช้
+      - name: Sign manifest
+        env:
+          OTA_SIGNING_KEY: ${{ secrets.OTA_SIGNING_KEY }}
+        run: |
+          if [ -z "$OTA_SIGNING_KEY" ]; then
+            if [ "${{ needs.version.outputs.release }}" = true ]; then
+              echo "::error::OTA_SIGNING_KEY is not set; run tools/release/setup-release-keys.ps1"; exit 1
+            fi
+            echo "::warning::no signing key, manifest.json is unsigned"; exit 0
+          fi
+          umask 077
+          printf '%s\n' "$OTA_SIGNING_KEY" > "$RUNNER_TEMP/ota.pem"
+          openssl dgst -sha256 -sign "$RUNNER_TEMP/ota.pem" -out dist/manifest.sig dist/manifest.json
+          rm "$RUNNER_TEMP/ota.pem"
+          openssl dgst -sha256 -verify firmware/ota-signing-public.pem -signature dist/manifest.sig dist/manifest.json
+      - if: needs.version.outputs.release != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-files
+          path: dist/
+      - if: needs.version.outputs.release == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release create "$GITHUB_REF_NAME" dist/* \
+            --title "Med-Flex Auto Smart $GITHUB_REF_NAME" --generate-notes

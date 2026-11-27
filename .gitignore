@@ -35,3 +35,8 @@ firmware/s3-audio-bringup/voice_config.h
 
 # Website app download: built by website/build-apk.ps1, uploaded with the site, not kept in Git
 website/media/*.apk
+
+# Release signing keys live outside the repo (tools/release/setup-release-keys.ps1)
+*.jks
+*.keystore
+ota-signing-key.pem

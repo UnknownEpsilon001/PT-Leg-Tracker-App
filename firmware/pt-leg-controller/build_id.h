@@ -7,7 +7,16 @@
 //      flash.ps1 ส่งค่า BUILD_COMMIT และ BUILD_BRANCH มาให้
 //      ถ้าคอมไพล์จาก Arduino IDE จะไม่มีสองค่านี้และพิมพ์ว่า "unknown" จึงแยกออกได้จากพอร์ตอนุกรม
 
+// The release workflow sets FW_VERSION from the tag in build_info.h, so that
+// file is read first. Local builds keep this default.
+// [TH] เวิร์กโฟลว์รีลีสตั้ง FW_VERSION จากแท็กไว้ใน build_info.h จึงต้องอ่านไฟล์นั้นก่อน คอมไพล์ในเครื่องใช้ค่าตั้งต้นนี้
+#if __has_include("build_info.h")
+#include "build_info.h"
+#endif
+
+#ifndef FW_VERSION
 #define FW_VERSION "0.1.0"
+#endif
 
 #define BUILD_STR_(x) #x
 #define BUILD_STR(x) BUILD_STR_(x)
@@ -16,10 +25,6 @@
 // after, so only the sketch recompiles when the commit changes; the core and the
 // libraries stay cached. The -D flags are the older way and still work.
 // [TH] flash.ps1 เขียน build_info.h ไว้ข้างสเก็ตช์ทุกครั้งที่คอมไพล์แล้วลบทิ้ง เปลี่ยนคอมมิตจึงคอมไพล์ใหม่แค่สเก็ตช์
-#if __has_include("build_info.h")
-#include "build_info.h"
-#endif
-
 #ifndef BUILD_COMMIT_STR
 #ifdef BUILD_COMMIT
 #define BUILD_COMMIT_STR BUILD_STR(BUILD_COMMIT)
