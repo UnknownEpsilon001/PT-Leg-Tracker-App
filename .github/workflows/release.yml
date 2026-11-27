@@ -25,7 +25,7 @@ on:
         default: "0.0.1"
 
 permissions:
-  contents: write
+  contents: read
 
 env:
   ESP32_CORE: "3.3.11"
@@ -63,7 +63,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: arduino/setup-arduino-cli@v2
+      - uses: arduino/setup-arduino-cli@b3cda96fddef6af6c56b4c5efb5c47e2357935db # v2.1.0
       - uses: actions/cache@v4
         with:
           path: |
@@ -167,6 +167,8 @@ jobs:
   publish:
     needs: [version, firmware, app]
     runs-on: ubuntu-latest
+    permissions:
+      contents: write # gh release create
     steps:
       - uses: actions/checkout@v4
       - uses: actions/download-artifact@v4
