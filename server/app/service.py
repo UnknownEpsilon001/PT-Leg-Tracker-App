@@ -20,6 +20,11 @@ AUTO_CLOSE_AFTER_SEC = 60
 # [TH] สัญญาณชีพ idle จะปิดรอบที่เปิดอยู่ได้เมื่อรอบมีอายุเกินนี้ เพราะสัญญาณชีพที่สร้างก่อนเริ่มอาจมาถึงหลังเหตุการณ์ started
 HEAL_GRACE_SEC = 10
 
+# A pain report this soon after a session ends is about that session: it is what
+# the after-session check-in collects.
+# [TH] รายงานอาการที่มาภายในเวลานี้หลังรอบจบ ถือเป็นของรอบนั้น ซึ่งคือสิ่งที่การถามอาการหลังจบรอบเก็บ
+RECENT_SESSION_SEC = 15 * 60
+
 # The device writes its card in Thai local time, which has no DST.
 # [TH] อุปกรณ์เขียนเวลาลงการ์ดเป็นเวลาไทย ซึ่งไม่มีการปรับเวลาตามฤดูกาล
 DEVICE_TZ = timezone(timedelta(hours=7))
@@ -381,15 +386,36 @@ class SessionService:
     def report_pain(
         self, level: int | None, note: str | None, device_id: str = DEFAULT_DEVICE_ID
     ) -> str:
-        # [TH] บันทึกอาการเจ็บที่ผู้ป่วยบอกผู้ช่วยเสียง ผูกกับรอบที่กำลังทำงานถ้ามี
-        open_session = db.get_open_session(device_id)
+        # [TH] บันทึกอาการเจ็บที่ผู้ป่วยบอกผู้ช่วยเสียง ผูกกับรอบที่กำลังทำงาน
+        #      หรือรอบที่เพิ่งจบไม่เกิน RECENT_SESSION_SEC (การถามอาการหลังจบรอบ)
+        session = db.get_open_session(device_id) or self._recent_session(device_id)
         return db.insert_pain_report(
             device_id,
-            None if open_session is None else open_session["id"],
+            None if session is None else session["id"],
             self._iso_now(),
             level,
             note,
         )
+
+    def _recent_session(self, device_id: str):
+        """The last finished session if it ended within RECENT_SESSION_SEC: a
+        report made in the after-session check-in belongs to it.
+
+        [TH] รอบล่าสุดที่จบภายใน RECENT_SESSION_SEC รายงานที่ได้ตอนถามอาการหลังจบรอบเป็นของรอบนี้
+        """
+        last = db.get_last_finished_session(device_id)
+        if last is None:
+            return None
+        ended = datetime.fromisoformat(last["ended_at"]).timestamp()
+        return last if self._now() - ended <= RECENT_SESSION_SEC else None
+
+    @_locked
+    def last_session_summary(self, device_id: str = DEFAULT_DEVICE_ID) -> dict | None:
+        # [TH] สรุปรอบที่เพิ่งจบ ใช้เปิดบทสนทนาถามอาการหลังออกกำลังกาย
+        last = self._recent_session(device_id)
+        if last is None:
+            return None
+        return {"reps": last["reps"], "minutes": round((last["duration_sec"] or 0) / 60)}
 
     @_locked
     def pain_reports(self, device_id: str = DEFAULT_DEVICE_ID, limit: int = 50) -> list[dict]:
@@ -401,7 +427,6 @@ class SessionService:
                 "reportedAt": r["reported_at"],
                 "level": r["level"],
                 "note": r["note"],
-                "sessionId": r["session_id"],
             }
             for r in rows
         ]

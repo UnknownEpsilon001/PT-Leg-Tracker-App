@@ -1,6 +1,8 @@
 """Voice assistant relay: device or app <-> this server <-> Gemini Live.
 
-One WebSocket per conversation at /api/voice?deviceId=...  The client streams
+One WebSocket per conversation at /api/voice?deviceId=...  Add &checkin=1 to
+open an after-session check-in, where the assistant speaks first and asks about
+pain. The client streams
 mic audio up and plays the reply that comes down. The Gemini key stays here.
 
 Client -> server
@@ -140,11 +142,12 @@ TOOLS = [
     },
     {
         "name": "log_pain_report",
-        "description": "Record that the patient reported knee pain, for the therapist.",
+        "description": "Record knee pain or another symptom the patient reported, for the"
+        " therapist. Also used for the answer to the after-session check-in.",
         "parameters": {
             "type": "OBJECT",
             "properties": {
-                "level": {"type": "INTEGER", "description": "Pain 0-10 if the patient said one"},
+                "level": {"type": "INTEGER", "description": "Pain 0-10 if the patient said one; 0 when they say there is no pain"},
                 "note": {"type": "STRING", "description": "What the patient said, in Thai"},
             },
         },
@@ -223,6 +226,20 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
     except ConflictError as exc:
         return {"ok": False, "reason": str(exc)}
     return {"ok": False, "reason": f"unknown tool {name}"}
+
+
+def _log_summary(result: dict) -> str:
+    """A tool result reduced to what is safe to log: never the patient's words
+    or their history, only whether it worked and how much came back.
+
+    [TH] ผลของเครื่องมือแบบที่บันทึกลง log ได้ ไม่บันทึกคำพูดหรือประวัติของผู้ป่วย
+         บอกแค่สำเร็จหรือไม่และได้ข้อมูลกลับมาเท่าไร
+    """
+    if "sessionCount" in result:
+        return f"{result['sessionCount']} sessions, {len(result.get('painReports', []))} pain reports"
+    if result.get("ok") is False:
+        return f"refused: {result.get('reason', '')}"
+    return "ok"
 
 
 _client = None  # one genai client per process: a temporary one gets closed under us
@@ -333,7 +350,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 replies = []
                 for call in msg.tool_call.function_calls:
                     result = run_tool(service, device_id, call.name, call.args or {})
-                    log.info("[VOICE] %s tool %s -> %s", device_id, call.name, result)
+                    log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
                     replies.append(
                         types.FunctionResponse(id=call.id, name=call.name, response=result)
                     )
@@ -373,8 +390,36 @@ MAX_CONVERSATIONS = 4
 _open: set[str] = set()
 
 
+def checkin_message(summary: dict | None) -> str:
+    """What the server tells Gemini to open an after-session check-in with. It is
+    marked as coming from the system, so the model speaks first instead of
+    treating it as the patient's words.
+
+    [TH] ข้อความที่เซิร์ฟเวอร์ส่งให้ Gemini เพื่อเปิดการถามอาการหลังจบรอบ ระบุว่ามาจากระบบ
+         โมเดลจึงเป็นฝ่ายพูดก่อน ไม่ถือว่าเป็นคำพูดของผู้ป่วย
+    """
+    # No recent session: ask about the knee without claiming one just ended.
+    # [TH] ถ้าไม่มีรอบที่เพิ่งจบ ให้ถามเรื่องเข่าโดยไม่อ้างว่าเพิ่งออกกำลังกายเสร็จ
+    opening = (
+        f"ผู้ป่วยเพิ่งออกกำลังกายเสร็จ ทำได้ {summary['reps']} รอบ ใช้เวลา {summary['minutes']} นาที "
+        "ให้ชมสั้นๆ แล้วถามว่า"
+        if summary
+        else "ให้ทักทายสั้นๆ แล้วถามว่า"
+    )
+    return (
+        f"[ข้อความจากระบบ ไม่ใช่ผู้ป่วยพูด] {opening}"
+        "ตอนนี้ปวดเข่าระดับเท่าไหร่จาก 0 ถึง 10 และมีอาการอื่นไหม "
+        "เมื่อผู้ป่วยตอบ ให้เรียก log_pain_report พร้อมระดับและสิ่งที่ผู้ป่วยบอก "
+        "แล้วขอบคุณสั้นๆ ถ้าปวดตั้งแต่ระดับ 7 ขึ้นไป ให้แนะนำให้แจ้งนักกายภาพบำบัด"
+    )
+
+
+async def _start_checkin(session, service, device_id: str) -> None:
+    await session.send_realtime_input(text=checkin_message(service.last_session_summary(device_id)))
+
+
 @router.websocket("/api/voice")
-async def voice(ws: WebSocket, deviceId: str = "default"):
+async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False):
     # HTTP middleware never sees a WebSocket, so the tunnel check runs here,
     # before accept(): a refused socket costs no Gemini session.
     # [TH] มิดเดิลแวร์ HTTP ไม่เห็น WebSocket จึงตรวจโทเคนตรงนี้ก่อน accept()
@@ -388,12 +433,12 @@ async def voice(ws: WebSocket, deviceId: str = "default"):
         return
     _open.add(deviceId)
     try:
-        await _converse(ws, deviceId)
+        await _converse(ws, deviceId, checkin)
     finally:
         _open.discard(deviceId)
 
 
-async def _converse(ws: WebSocket, deviceId: str) -> None:
+async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:
     service = ws.app.state.service
     try:
         connection = ws.app.state.voice_connect()
@@ -402,7 +447,9 @@ async def _converse(ws: WebSocket, deviceId: str) -> None:
         session = await asyncio.wait_for(connection.__aenter__(), CONNECT_TIMEOUT_SEC)
         try:
             await ws.send_json({"type": "ready"})
-            log.info("[VOICE] %s conversation open", deviceId)
+            log.info("[VOICE] %s conversation open%s", deviceId, " (check-in)" if checkin else "")
+            if checkin:
+                await _start_checkin(session, service, deviceId)
             tasks = [
                 asyncio.create_task(_uplink(ws, session)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),

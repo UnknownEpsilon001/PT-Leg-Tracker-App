@@ -55,6 +55,8 @@ The Gemini API key lives on the server only. The server loads the patient's cont
 - `set_rep_target(reps)`: changes the rep target, 1-99 only. The AI repeats the number and calls the tool only after the patient confirms. Movement timings are not exposed: they stay the therapist's prescription.
 - `get_history`: this machine's finished sessions (date, reps, minutes) and pain reports over the last 30 days, in Thai dates. The AI summarises trends from the data only and refers rising pain to the therapist.
 
+**After-session check-in.** When a session with reps ends, the S3 notices it by polling `/api/sessions/current` every 3 s while idle. It beeps and opens `/api/voice?deviceId=X&checkin=1`. For a check-in, the server sends Gemini a message marked as coming from the system: the session's reps and minutes, plus an instruction to praise briefly, ask the pain level 0-10 and any other symptoms, and save the answer with `log_pain_report`. A report made within 15 minutes of a session ending is linked to that session. Tool results are logged as a name and an ok/count only, never the patient's words.
+
 The system prompt also carries the device facts and the app's own knee-OA articles (`PT-Leg-Tracker/public/editable-content/knowledge.json`), loaded at server start, so the assistant answers health questions from the same text the app shows.
 
 Tool calling was checked against `gemini-3.8-live` before Step 1: the model called `get_session_status` and spoke the numbers it got back.

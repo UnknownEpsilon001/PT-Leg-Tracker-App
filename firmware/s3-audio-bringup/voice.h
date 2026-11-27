@@ -8,6 +8,8 @@ void voiceBegin();       // once, after the I2S ports are up
 void voiceToggle();      // button press: start a conversation, or end the open one
 void voiceTick();        // every loop()
 bool voiceActive();
+void voiceStartCheckin();  // open an after-session check-in conversation
+bool voiceCheckinDue();    // true once, right after a session with reps has ended
 
 // Provided by the sketch.
 // [TH] ฟังก์ชันที่สเก็ตช์หลักเตรียมไว้ให้

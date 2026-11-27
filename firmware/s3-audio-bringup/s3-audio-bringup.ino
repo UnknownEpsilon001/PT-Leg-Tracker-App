@@ -348,7 +348,14 @@ static bool talkPressed() {
 void loop() {
   int c = Serial.available() ? Serial.read() : Serial0.available() ? Serial0.read() : -1;
   bool woke = wakeHeard && !voiceActive();
-  if (woke || c == 'v' || talkPressed()) {
+  // c < 0: a serial command that arrived this pass is handled, not swallowed.
+  if (c < 0 && !voiceActive() && !meterOn && voiceCheckinDue()) {
+    // The session just ended: the assistant opens by asking about pain.
+    // [TH] รอบเพิ่งจบ ผู้ช่วยจะเปิดบทสนทนาด้วยการถามเรื่องความปวด
+    srPause();
+    wakeBeep();
+    voiceStartCheckin();
+  } else if (woke || c == 'v' || talkPressed()) {
     meterOn = false;  // the conversation owns the mic
     bool starting = !voiceActive();
     srPause();

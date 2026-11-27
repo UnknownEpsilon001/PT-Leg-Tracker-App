@@ -270,6 +270,13 @@ static void netTask(void*) {
     lastWasBeat = job == BEAT;
     uint32_t t0 = millis();
     int code = job == POLL ? httpPollCommand(url) : httpPost(url, body);
+    // A kept-open connection the server closed in the meantime fails on first use
+    // (uvicorn drops idle keep-alive after 5 s). One retry on a fresh connection
+    // keeps that from costing the 5 s quiet period below. Every request here is
+    // safe to repeat: the server dedups events and uploads by uid.
+    // [TH] การเชื่อมต่อที่เซิร์ฟเวอร์ปิดไประหว่างนั้นจะล้มเหลวครั้งแรกที่ใช้ จึงลองใหม่หนึ่งครั้งด้วยการเชื่อมต่อใหม่
+    //      ไม่ต้องเสียช่วงพัก 5 วินาที คำขอทุกชนิดส่งซ้ำได้ปลอดภัยเพราะเซิร์ฟเวอร์ตัดรายการซ้ำด้วย uid
+    if (code < 0 && netWifiUp()) code = job == POLL ? httpPollCommand(url) : httpPost(url, body);
     bool ok = code >= 200 && code < 300;
     // Slow or failed requests only: each one delays commands reaching the motor.
     // [TH] พิมพ์เฉพาะคำขอที่ช้าหรือล้มเหลว เพราะทุกคำขอที่ช้าทำให้คำสั่งถึงมอเตอร์ช้าลง

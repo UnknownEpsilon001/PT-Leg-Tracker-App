@@ -8,7 +8,7 @@ from app.service import SessionService
 
 def test_reports_are_per_device_and_newest_first(clock):
     svc = SessionService(now=clock)
-    session_id = svc.handle_event("started", 0, 0, "d1")
+    svc.handle_event("started", 0, 0, "d1")
     svc.report_pain(6, "เจ็บเข่าขวา", "d1")
     clock.advance(60)
     svc.report_pain(None, "ปวดตึง", "d1")
@@ -19,9 +19,9 @@ def test_reports_are_per_device_and_newest_first(clock):
     assert res.status_code == 200
     body = res.json()
     assert [r["note"] for r in body] == ["ปวดตึง", "เจ็บเข่าขวา"]
-    assert body[1]["level"] == 6 and body[1]["sessionId"] == session_id
+    assert body[1]["level"] == 6
     assert body[0]["level"] is None
-    assert set(body[0]) == {"id", "reportedAt", "level", "note", "sessionId"}
+    assert set(body[0]) == {"id", "reportedAt", "level", "note"}
 
 
 def test_no_reports_is_an_empty_list(clock):

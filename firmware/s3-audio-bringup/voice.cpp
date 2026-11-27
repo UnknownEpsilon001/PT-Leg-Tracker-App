@@ -1,6 +1,7 @@
 #include "voice.h"
 
 #include <ArduinoJson.h>
+#include <HTTPClient.h>
 #include <LittleFS.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
@@ -102,8 +103,12 @@ static void onText(const uint8_t *payload, size_t len) {
   } else if (!strcmp(type, "interrupted")) {
     xStreamBufferReset(playBuf);
   } else if (!strcmp(type, "error")) {
-    say("[VOICE] server error: %s\n", (const char *)(doc["code"] | "?"));
-    finish(true);
+    const char *code = doc["code"] | "?";
+    say("[VOICE] server error: %s\n", code);
+    // busy means a conversation for this device is already open (often the
+    // app), so the AI is there: no "AI not available" cue.
+    // [TH] busy แปลว่ามีบทสนทนาของเครื่องนี้เปิดอยู่แล้ว (มักเป็นในแอป) AI ยังใช้ได้ จึงไม่เล่นเสียงแจ้งว่าไม่พร้อม
+    finish(strcmp(code, "busy") != 0);
   }
 }
 
@@ -144,11 +149,7 @@ void voiceBegin() {
 
 bool voiceActive() { return state != State::Idle; }
 
-void voiceToggle() {
-  if (state != State::Idle) {
-    finish(false);
-    return;
-  }
+static void start(bool checkin) {
   if (WiFi.status() != WL_CONNECTED) {
     say("[VOICE] no Wi-Fi\n");
     playOfflineCue();
@@ -159,7 +160,64 @@ void voiceToggle() {
   xStreamBufferReset(playBuf);
   startedMs = millis();
   setState(State::Connecting);
-  ws.begin(SERVER_HOST, SERVER_PORT, "/api/voice?deviceId=" DEVICE_ID);
+  ws.begin(SERVER_HOST, SERVER_PORT,
+           checkin ? "/api/voice?deviceId=" DEVICE_ID "&checkin=1" : "/api/voice?deviceId=" DEVICE_ID);
+}
+
+void voiceToggle() {
+  if (state != State::Idle) finish(false);
+  else start(false);
+}
+
+void voiceStartCheckin() {
+  if (state == State::Idle) start(true);
+}
+
+// After-session check-in: watch the server's session state while idle, and
+// report the moment a session that did reps has just ended. The sketch then
+// opens a check-in conversation, where the assistant asks about pain first.
+// [TH] การถามอาการหลังจบรอบ: ขณะว่างให้ดูสถานะรอบจากเซิร์ฟเวอร์ เมื่อรอบที่มีการทำซ้ำเพิ่งจบ
+//      สเก็ตช์จะเปิดบทสนทนาถามอาการ ซึ่งผู้ช่วยจะเป็นฝ่ายถามเรื่องความปวดก่อน
+static constexpr uint32_t CHECKIN_POLL_MS = 3000;
+// After a failed poll, wait longer: each attempt blocks loop() for up to the
+// connect + read timeouts below, which must not happen every 3 s.
+// [TH] ถ้าโพลล้มเหลวให้รอนานขึ้น เพราะแต่ละครั้งบล็อก loop() ได้นานเท่าเวลารอเชื่อมต่อและรออ่าน
+static constexpr uint32_t CHECKIN_BACKOFF_MS = 30000;
+// A session counts as "just ended" only if it was seen running this recently,
+// so an outage mid-session never produces a check-in hours later.
+// [TH] นับว่ารอบ "เพิ่งจบ" เฉพาะเมื่อเห็นว่ากำลังทำงานภายในเวลานี้ ช่วงที่เน็ตหลุดจึงไม่ทำให้ถามอาการทีหลังหลายชั่วโมง
+static constexpr uint32_t CHECKIN_FRESH_MS = 60000;
+
+bool voiceCheckinDue() {
+  static uint32_t lastPoll = 0, waitMs = CHECKIN_POLL_MS, lastRunningMs = 0;
+  static bool wasRunning = false;
+  static uint16_t lastReps = 0;
+  if (state != State::Idle || WiFi.status() != WL_CONNECTED) return false;
+  if (millis() - lastPoll < waitMs) return false;
+  lastPoll = millis();
+
+  HTTPClient http;
+  http.setConnectTimeout(800);
+  http.setTimeout(1200);
+  http.begin("http://" SERVER_HOST ":" + String(SERVER_PORT) + "/api/sessions/current?deviceId=" DEVICE_ID);
+  int code = http.GET();
+  bool due = false;
+  JsonDocument doc;
+  if (code == 200 && !deserializeJson(doc, http.getStream())) {
+    waitMs = CHECKIN_POLL_MS;
+    bool running = !strcmp(doc["state"] | "", "running");
+    if (running) {
+      lastReps = doc["reps"] | 0;
+      lastRunningMs = millis();
+    }
+    due = wasRunning && !running && lastReps > 0 && millis() - lastRunningMs <= CHECKIN_FRESH_MS;
+    wasRunning = running;
+  } else {
+    waitMs = CHECKIN_BACKOFF_MS;
+  }
+  http.end();
+  if (due) say("[VOICE] session finished with %u reps, starting check-in\n", lastReps);
+  return due;
 }
 
 void voiceTick() {
