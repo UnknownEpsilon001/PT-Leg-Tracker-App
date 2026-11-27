@@ -100,8 +100,20 @@ $shortFailures = 0
 # PTLT_SUPERVISED tells the server someone is here to read it.
 # [TH] โหมดเซิร์ฟเวอร์อย่างเดียวคอยรันการอัปเดตจากระยะไกล เซิร์ฟเวอร์เขียนไฟล์นี้เมื่อแอดมินหรือการตรวจรีลีสรายชั่วโมงขอ
 $updateRequest = Join-Path $serverDir 'update-request.json'
+$updateFailed = Join-Path $serverDir 'update-failed.json'
+$repoDir = Split-Path $serverDir -Parent
 if ($NoMock) { $env:PTLT_SUPERVISED = '1' }
 Remove-Item -LiteralPath $updateRequest -ErrorAction SilentlyContinue
+# Set after an update installs: the commit to go back to if the new server does
+# not come up. The updater's own rollback only covers pip and the tests.
+# [TH] ตั้งค่าหลังอัปเดตเสร็จ: คอมมิตที่จะย้อนกลับไปถ้าเซิร์ฟเวอร์ใหม่เปิดไม่ขึ้น ตัวอัปเดตย้อนกลับเองแค่กรณี pip กับการทดสอบล้มเหลว
+$script:rollbackTo = $null
+$script:rollbackRef = $null
+
+function Write-UpdateFailed([string]$ref) {
+    @{ ref = $ref; failedAt = (Get-Date).ToUniversalTime().ToString('o') } |
+        ConvertTo-Json | Set-Content -LiteralPath $updateFailed -Encoding ASCII
+}
 
 function Invoke-RequestedUpdate($run) {
     $ref = 'origin/main'
@@ -111,13 +123,28 @@ function Invoke-RequestedUpdate($run) {
     Write-Host "update requested ($ref): stopping the server to install it" -ForegroundColor Cyan
     Stop-Process -Id $run.Process.Id -Force
     $run.Process.WaitForExit(10000) | Out-Null
+    $before = (git -C $repoDir rev-parse HEAD).Trim()
     $updater = Join-Path $PSScriptRoot 'update-server.ps1'
     & powershell -NoProfile -ExecutionPolicy Bypass -File $updater -Port $Port -Ref $ref -SkipStart
     if ($LASTEXITCODE -eq 0) {
         Write-Host 'update installed; starting the new server' -ForegroundColor Green
+        if ((git -C $repoDir rev-parse HEAD).Trim() -ne $before) {
+            $script:rollbackTo = $before
+            $script:rollbackRef = $ref
+        }
     } else {
+        Write-UpdateFailed $ref
         Write-Host 'update failed (see above); starting the server that was there before' -ForegroundColor Red
     }
+}
+
+function Undo-Update {
+    Write-Host "the updated server did not start; going back to $($script:rollbackTo.Substring(0, 7))" -ForegroundColor Red
+    git -C $repoDir reset --hard --quiet $script:rollbackTo
+    & $python -m pip install --disable-pip-version-check -q -r (Join-Path $serverDir 'requirements-frozen.txt')
+    Write-UpdateFailed $script:rollbackRef
+    $script:rollbackTo = $null
+    $script:rollbackRef = $null
 }
 
 try {
@@ -127,6 +154,7 @@ try {
             Write-Host 'server did not come up. Its last output:' -ForegroundColor Red
             Show-Log $run 30
             if (-not $run.Process.HasExited) { Stop-Process -Id $run.Process.Id -Force }
+            if ($script:rollbackTo) { Undo-Update; continue }
             $shortFailures++
             if ($shortFailures -ge 5) {
                 Stop-WithMessage "server failed 5 times; latest log: $($run.LogFile)"
@@ -137,6 +165,8 @@ try {
             continue
         }
 
+        $script:rollbackTo = $null
+        $script:rollbackRef = $null
         Show-Addresses $base $run.LogFile
 
         if (-not $NoMock) {

@@ -17,6 +17,8 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setenv("ADMIN_TOKEN", "admin-s3cret")
     monkeypatch.setenv("PTLT_SUPERVISED", "1")
     monkeypatch.setattr(admin, "REQUEST_FILE", tmp_path / "update-request.json")
+    monkeypatch.setattr(admin, "FAILED_FILE", tmp_path / "update-failed.json")
+    monkeypatch.setattr(admin, "on_main", lambda ref: True)
     monkeypatch.setattr(admin, "latest_release", lambda fetch=True: "v1.2.0")
     monkeypatch.setattr(admin, "has_commit", lambda ref: False)
     return tmp_path / "update-request.json"
@@ -112,3 +114,23 @@ def test_auto_update_skips_when_current_or_busy(env, client, service, clock, mon
 def test_auto_update_off_without_supervisor(env, service, monkeypatch):
     monkeypatch.delenv("PTLT_SUPERVISED")
     assert admin.start_auto_update(service) is None
+
+
+def test_auto_update_does_not_retry_a_failed_release(env, service):
+    admin.FAILED_FILE.write_text(json.dumps({"ref": "v1.2.0"}))
+    assert admin.auto_update_once(service) is None
+    assert not env.exists()
+
+
+def test_manual_update_clears_the_failed_mark(env, client):
+    admin.FAILED_FILE.write_text(json.dumps({"ref": "v1.2.0"}))
+    assert client.post("/api/admin/update", headers=KEY, json={"target": "release"}).status_code == 202
+    assert not admin.FAILED_FILE.exists()
+
+
+def test_tag_not_on_main_is_never_installed(env, client, service, monkeypatch):
+    monkeypatch.setattr(admin, "on_main", lambda ref: False)
+    assert admin.auto_update_once(service) is None
+    res = client.post("/api/admin/update", headers=KEY, json={"target": "release"})
+    assert res.status_code == 409
+    assert not env.exists()

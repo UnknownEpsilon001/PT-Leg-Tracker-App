@@ -39,6 +39,10 @@ log = logging.getLogger("uvicorn.error")
 SERVER_DIR = Path(__file__).resolve().parent.parent
 REPO_DIR = SERVER_DIR.parent
 REQUEST_FILE = SERVER_DIR / "update-request.json"
+# dev.ps1 writes the ref of an update that failed and was rolled back, so the
+# hourly check does not try the same broken release again every hour.
+# [TH] dev.ps1 เขียน ref ของการอัปเดตที่ล้มเหลวและย้อนกลับแล้ว การตรวจรายชั่วโมงจะได้ไม่ลองรีลีสเสียตัวเดิมซ้ำ
+FAILED_FILE = SERVER_DIR / "update-failed.json"
 AUTO_CHECK_SEC = 3600
 
 
@@ -71,11 +75,28 @@ def has_commit(ref: str) -> bool:
         return False
 
 
-def pending_request() -> dict | None:
+def on_main(ref: str) -> bool:
+    """True when origin/main contains ref. A tag pushed on a feature branch must
+    not fast-forward the server onto code that was never merged."""
     try:
-        return json.loads(REQUEST_FILE.read_text(encoding="utf-8"))
+        return _git("merge-base", "--is-ancestor", ref, "origin/main").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def _read(path: Path) -> dict | None:
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def pending_request() -> dict | None:
+    return _read(REQUEST_FILE)
+
+
+def failed_update() -> dict | None:
+    return _read(FAILED_FILE)
 
 
 def request_update(ref: str, by: str) -> dict:
@@ -113,6 +134,7 @@ def version(request: Request):
         "hasLatestRelease": bool(release) and has_commit(release),
         "supervised": supervised(),
         "pending": pending_request(),
+        "lastFailed": failed_update(),
     }
 
 
@@ -134,8 +156,12 @@ def update(request: Request, body: UpdateBody | None = None):
         ref = latest_release()
         if ref is None:
             raise HTTPException(404, "no release tag on GitHub yet")
+        if not on_main(ref):
+            raise HTTPException(409, f"{ref} is not on main yet")
     else:
         ref = "origin/main"
+    # A person asked, so a release that failed before may be tried again.
+    FAILED_FILE.unlink(missing_ok=True)
     return request_update(ref, "admin")
 
 
@@ -144,7 +170,9 @@ def auto_update_once(service) -> str | None:
     if pending_request() or service.busy():
         return None
     release = latest_release()
-    if release is None or has_commit(release):
+    if release is None or has_commit(release) or not on_main(release):
+        return None
+    if (failed_update() or {}).get("ref") == release:
         return None
     request_update(release, "auto")
     return release
