@@ -2,7 +2,29 @@
 // Tests for merging sessions with pain logs into record rows.
 import { describe, expect, it } from 'vitest'
 import type { PainLog, Session } from '@/types'
-import { buildRecordRows } from './records'
+import { buildRecordRows, dayLabel, weekDone, type RecordRow } from './records'
+
+describe('dayLabel and weekDone', () => {
+  // Friday 13 Nov 2026, local time; that week's Monday is 9 Nov
+  const now = new Date(2026, 10, 13, 15, 0)
+  const row = (d: Date): RecordRow => ({
+    id: d.toISOString(),
+    date: d.toISOString(),
+    durationSec: 600,
+    source: 'device',
+  })
+
+  it('names today and yesterday by the local calendar day', () => {
+    expect(dayLabel(new Date(2026, 10, 13, 0, 30).toISOString(), now)).toBe('วันนี้')
+    expect(dayLabel(new Date(2026, 10, 12, 23, 59).toISOString(), now)).toBe('เมื่อวาน')
+    expect(dayLabel(new Date(2026, 10, 10, 9).toISOString(), now)).not.toMatch(/วันนี้|เมื่อวาน/)
+  })
+
+  it('marks only this Monday-first week', () => {
+    const rows = [8, 9, 10, 13, 16].map((d) => row(new Date(2026, 10, d, 9)))
+    expect(weekDone(rows, now)).toEqual([true, true, false, false, true, false, false])
+  })
+})
 
 const session = (id: string, date: string): Session => ({
   id,

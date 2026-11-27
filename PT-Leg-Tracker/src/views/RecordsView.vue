@@ -1,11 +1,11 @@
 <script setup lang="ts">
-// หน้าบันทึกของฉัน: รวมเซสชันกับบันทึกความปวดเป็นตาราง พร้อมกราฟแนวโน้ม
-// Records screen: sessions + pain logs as a table, with a trend chart.
+// หน้าบันทึกของฉัน: วันที่ทำแล้วในสัปดาห์นี้ กราฟความปวด อาการที่แจ้งผู้ช่วย AI และประวัติการออกกำลังกาย
+// Records screen: days done this week, pain trend chart, pain told to the AI, and exercise history.
 import { computed, onMounted, ref } from 'vue'
 import AppIcon from '@/components/AppIcon.vue'
 import TrendChart from '@/components/TrendChart.vue'
 import { getPainReports } from '@/lib/device'
-import { buildRecordRows } from '@/lib/records'
+import { buildRecordRows, dayLabel, weekDone } from '@/lib/records'
 import { usePainLogStore } from '@/stores/painlog'
 import { useSessionsStore } from '@/stores/sessions'
 import { useSettingsStore } from '@/stores/settings'
@@ -62,18 +62,18 @@ function localMonthDay(iso: string) {
   return `${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`
 }
 
-const thisWeekCount = computed(() => {
-  const weekAgo = Date.now() - 7 * 24 * 3600 * 1000
-  return rows.value.filter((r) => new Date(r.date).getTime() >= weekAgo).length
-})
+const DAY_NAMES = ['จ', 'อ', 'พ', 'พฤ', 'ศ', 'ส', 'อา']
+const week = computed(() => weekDone(rows.value))
+const daysDone = computed(() => week.value.filter(Boolean).length)
 
-function fmt(dateIso: string) {
-  return new Date(dateIso).toLocaleDateString('th-TH', {
-    day: 'numeric',
-    month: 'short',
-    year: 'numeric',
-  })
-}
+// The chart in words: compare the oldest and newest point shown.
+// [TH] บอกแนวโน้มเป็นคำ: เทียบจุดแรกกับจุดล่าสุดในกราฟ
+const trend = computed(() => {
+  const p = painPoints.value
+  if (p.length < 2) return ''
+  const diff = p[p.length - 1]!.value - p[0]!.value
+  return diff < 0 ? 'ปวดลดลง' : diff > 0 ? 'ปวดเพิ่มขึ้น' : 'ปวดเท่าเดิม'
+})
 
 function mins(sec: number) {
   return Math.round(sec / 60)
@@ -82,38 +82,50 @@ function mins(sec: number) {
 
 <template>
   <main class="page">
-    <h2 class="week">สัปดาห์นี้ออกกำลังกาย {{ thisWeekCount }} ครั้ง</h2>
+    <section class="week">
+      <h2>สัปดาห์นี้ทำแล้ว {{ daysDone }} วัน</h2>
+      <ol class="days">
+        <li v-for="(d, i) in DAY_NAMES" :key="d" :class="{ on: week[i] }">
+          <span class="dot"><AppIcon v-if="week[i]" name="check" /></span>
+          {{ d }}
+        </li>
+      </ol>
+    </section>
 
-    <div class="card" v-if="painPoints.length >= 2">
-      <h2>ระดับความปวดหลังออกกำลังกาย (0-10)</h2>
+    <section v-if="painPoints.length >= 2" class="chart">
+      <h2>ความปวดหลังออกกำลังกาย</h2>
       <TrendChart :points="painPoints" :max="10" />
-    </div>
+      <p class="trend">{{ trend }}</p>
+    </section>
 
     <template v-if="hasServer">
       <h2 class="section">อาการเจ็บที่แจ้งผู้ช่วย AI</h2>
-      <p v-if="reportsFailed" class="card muted">ดึงข้อมูลจากเซิร์ฟเวอร์ไม่ได้ ลองใหม่ภายหลัง</p>
-      <p v-else-if="reports === null" class="card muted">กำลังโหลด…</p>
-      <p v-else-if="reports.length === 0" class="card muted">ยังไม่มีการแจ้งอาการเจ็บ</p>
-      <ul v-else class="card history">
+      <p v-if="reportsFailed" class="empty">ดึงข้อมูลจากเซิร์ฟเวอร์ไม่ได้ ลองใหม่ภายหลัง</p>
+      <p v-else-if="reports === null" class="empty">กำลังโหลด…</p>
+      <p v-else-if="reports.length === 0" class="empty">ยังไม่มีการแจ้งอาการเจ็บ</p>
+      <ul v-else class="history">
         <li v-for="r in reports" :key="r.id" class="row pain">
           <span class="meta">
             <span class="date">{{ fmtDateTime(r.reportedAt) }}</span>
-            <span class="level">{{ r.level !== null ? `ระดับ ${r.level}/10` : 'ไม่ได้บอกระดับ' }}</span>
+            <span class="level">{{
+              r.level !== null ? `ระดับ ${r.level}/10` : 'ไม่ได้บอกระดับ'
+            }}</span>
           </span>
           <span v-if="r.note" class="note">“{{ r.note }}”</span>
         </li>
       </ul>
     </template>
 
-    <h2 class="section">ประวัติการออกกำลังกาย</h2>
-    <p v-if="sorted.length === 0" class="card">ยังไม่มีบันทึก เริ่มออกกำลังกายครั้งแรกได้เลย</p>
-    <ul v-else class="card history">
+    <h2 class="section">ประวัติ</h2>
+    <p v-if="sorted.length === 0" class="empty">ยังไม่มีบันทึก เริ่มออกกำลังกายครั้งแรกได้เลย</p>
+    <ul v-else class="history">
       <li v-for="r in sorted" :key="r.id" class="row">
         <span class="meta">
-          <span class="date">{{ fmt(r.date) }}</span>
-          <span>{{ r.durationSec !== null ? mins(r.durationSec) + ' นาที' : 'บันทึกอาการ' }}</span>
-          <span v-if="r.painAfter !== undefined">ปวด {{ r.painAfter }}/10</span>
-          <span v-else>—</span>
+          <span class="date">{{ dayLabel(r.date) }}</span>
+          <span class="sub">
+            {{ r.durationSec !== null ? mins(r.durationSec) + ' นาที' : 'บันทึกอาการ' }}
+            <template v-if="r.painAfter !== undefined">&nbsp; ปวด {{ r.painAfter }}/10</template>
+          </span>
         </span>
         <span class="src"><AppIcon :name="r.source === 'device' ? 'wifi' : 'pencil'" /></span>
       </li>
@@ -123,19 +135,72 @@ function mins(sec: number) {
 
 <style scoped>
 .week {
-  font-size: 1.4rem;
-  margin-bottom: 1rem;
+  padding: 1rem;
+  border-radius: 1rem;
+  background: var(--c-primary-wash);
+  margin-bottom: 1.25rem;
+}
+
+.week h2 {
+  color: var(--c-primary-dark);
+  margin-bottom: 0.6rem;
+}
+
+.days {
+  display: flex;
+  justify-content: space-between;
+  list-style: none;
+  padding: 0;
+}
+
+.days li {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.2rem;
+  font-size: 0.8rem;
+  color: var(--c-muted);
+}
+
+.dot {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.9rem;
+  height: 1.9rem;
+  border-radius: 50%;
+  background: var(--c-card);
+  color: #fff;
+  font-size: 0.9rem;
+}
+
+.days li.on .dot {
+  background: var(--c-primary);
+}
+
+.chart h2 {
+  margin-bottom: 0.25rem;
+}
+
+.trend {
+  text-align: right;
+  font-weight: 600;
+  color: var(--c-primary);
 }
 
 .section {
   margin: 1.25rem 0 0.25rem;
 }
 
+.empty {
+  color: var(--c-muted);
+}
+
 /* [TH] ประวัติเป็นรายการเดียว คั่นแต่ละแถวด้วยเส้น */
 /* History is one list with a rule between rows. */
 .history {
   list-style: none;
-  padding-block: 0;
+  padding: 0;
 }
 
 .row {
@@ -143,22 +208,26 @@ function mins(sec: number) {
   justify-content: space-between;
   align-items: center;
   gap: 0.75rem;
-  padding: 0.75rem 0;
+  padding: 0.7rem 0;
   font-variant-numeric: tabular-nums;
-}
-
-.meta {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 0 0.75rem;
 }
 
 .row + .row {
   border-top: 1px solid var(--c-border);
 }
 
+.meta {
+  display: flex;
+  flex-direction: column;
+}
+
 .date {
   font-weight: 600;
+}
+
+.sub {
+  color: var(--c-muted);
+  font-size: 0.9rem;
 }
 
 .src {
@@ -178,8 +247,7 @@ function mins(sec: number) {
   font-weight: 600;
 }
 
-.note,
-.muted {
+.note {
   color: var(--c-muted);
 }
 </style>

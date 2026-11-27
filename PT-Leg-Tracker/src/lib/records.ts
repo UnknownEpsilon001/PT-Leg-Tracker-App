@@ -49,3 +49,32 @@ export function buildRecordRows(sessions: Session[], painLogs: PainLog[]): Recor
   }
   return rows
 }
+
+const DAY_MS = 24 * 3600 * 1000
+
+// Midnight of the phone's own calendar day, so "today" means the patient's today.
+// [TH] เที่ยงคืนของวันตามเวลาเครื่อง "วันนี้" จะได้ตรงกับวันของผู้ป่วย
+function startOfDay(d: Date): number {
+  return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime()
+}
+
+/** วันนี้ / เมื่อวาน, else a short Thai date. */
+// [TH] คืนคำว่า "วันนี้" หรือ "เมื่อวาน" ถ้าไม่ใช่ ใช้วันที่แบบสั้นภาษาไทย
+export function dayLabel(iso: string, now = new Date()): string {
+  const days = Math.round((startOfDay(now) - startOfDay(new Date(iso))) / DAY_MS)
+  if (days === 0) return 'วันนี้'
+  if (days === 1) return 'เมื่อวาน'
+  return new Date(iso).toLocaleDateString('th-TH', { day: 'numeric', month: 'short' })
+}
+
+/** Monday-first flags for this calendar week: true where any row falls on that day. */
+// [TH] สัปดาห์นี้ (เริ่มวันจันทร์) วันไหนมีบันทึกอย่างน้อยหนึ่งรายการ
+export function weekDone(rows: RecordRow[], now = new Date()): boolean[] {
+  const monday = startOfDay(now) - ((now.getDay() + 6) % 7) * DAY_MS
+  const done = Array<boolean>(7).fill(false)
+  for (const r of rows) {
+    const i = Math.round((startOfDay(new Date(r.date)) - monday) / DAY_MS)
+    if (i >= 0 && i < 7) done[i] = true
+  }
+  return done
+}

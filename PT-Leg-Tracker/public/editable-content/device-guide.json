@@ -1,23 +1,61 @@
 {
-  "videos": [],
+  "videos": [
+    { "type": "youtube", "id": "8epqsyAOZgE", "title": "วิดีโอสาธิตการใช้เครื่อง" }
+  ],
   "steps": [
     {
-      "id": "step-1",
-      "title": "ขั้นตอนที่ 1 นั่งบนเก้าอี้ให้มั่นคง",
-      "caption": "นั่งหลังตรงบนเก้าอี้ที่มั่นคง เท้าทั้งสองข้างวางราบกับพื้น",
-      "image": "/editable-content/images/guide/step-1.svg"
+      "id": "plug-in",
+      "title": "ขั้นตอนที่ 1 เสียบสายไฟ",
+      "caption": "เสียบสายไฟเข้ากับช่องเสียบที่ตัวเครื่องให้แน่น",
+      "image": "/editable-content/images/guide/plug-in.jpg"
     },
     {
-      "id": "step-2",
-      "title": "ขั้นตอนที่ 2 สวมอุปกรณ์ที่ขา",
-      "caption": "สวมอุปกรณ์บริหารเข่าที่ขาข้างที่ต้องการ รัดสายให้กระชับแต่ไม่แน่นเกินไป",
-      "image": "/editable-content/images/guide/step-2.svg"
+      "id": "switch-on",
+      "title": "ขั้นตอนที่ 2 เปิดสวิตช์",
+      "caption": "กดสวิตช์ข้างช่องเสียบสายไฟไปที่ตำแหน่งเปิด",
+      "image": "/editable-content/images/guide/switch-on.jpg"
     },
     {
-      "id": "step-3",
-      "title": "ขั้นตอนที่ 3 กดปุ่มเริ่มและบริหารตามจังหวะ",
-      "caption": "กดปุ่มเริ่มที่เครื่อง แล้วเหยียด-งอเข่าตามจังหวะของอุปกรณ์จนครบเวลา",
-      "image": "/editable-content/images/guide/step-3.svg"
+      "id": "strap-leg",
+      "title": "ขั้นตอนที่ 3 รัดสายที่ขา",
+      "caption": "นั่งให้มั่นคง วางขาบนที่รองขา แล้วรัดสายให้กระชับแต่ไม่แน่นเกินไป",
+      "image": "/editable-content/images/guide/strap-1.jpg"
+    },
+    {
+      "id": "strap-lock",
+      "title": "ขั้นตอนที่ 4 ล็อกสายรัด",
+      "caption": "ดึงสายผ่านหัวล็อกให้พอดี ดูว่าสายไม่บิดและไม่รัดจนเจ็บ",
+      "image": "/editable-content/images/guide/strap-2.jpg"
+    },
+    {
+      "id": "press-start",
+      "title": "ขั้นตอนที่ 5 กดปุ่มเริ่ม",
+      "caption": "กดปุ่มสีเขียว (เริ่ม) ที่กล่องควบคุม",
+      "image": "/editable-content/images/guide/press-start.jpg"
+    },
+    {
+      "id": "confirm-screen",
+      "title": "ขั้นตอนที่ 6 เลือกจำนวนรอบ",
+      "caption": "หน้าจอจะขึ้นคำว่า รอยืนยัน กด + หรือ - เพื่อเลือกจำนวนรอบ",
+      "image": "/editable-content/images/guide/confirm-screen.jpg"
+    },
+    {
+      "id": "confirm-start",
+      "title": "ขั้นตอนที่ 7 ยืนยันเพื่อเริ่ม",
+      "caption": "กด ตกลง ที่หน้าจอ หรือกดปุ่มสีเขียวอีกครั้ง เครื่องจะเริ่มทำงาน",
+      "image": "/editable-content/images/guide/confirm-start.jpg"
+    },
+    {
+      "id": "press-stop",
+      "title": "ขั้นตอนที่ 8 หยุดระหว่างทำงาน",
+      "caption": "ถ้าต้องการหยุดก่อนครบรอบ ให้กดปุ่มสีแดง (หยุด)",
+      "image": "/editable-content/images/guide/press-stop.jpg"
+    },
+    {
+      "id": "emergency-stop",
+      "title": "ปุ่มหยุดฉุกเฉิน",
+      "caption": "ถ้ามีอาการผิดปกติหรือเครื่องทำงานผิดจังหวะ ให้กดปุ่มหยุดฉุกเฉินสีแดงอันใหญ่ทันที เครื่องจะตัดไฟทั้งหมด",
+      "image": "/editable-content/images/guide/emergency-stop.jpg"
     }
   ]
 }

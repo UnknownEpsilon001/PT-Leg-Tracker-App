@@ -1,13 +1,15 @@
 <script setup lang="ts">
 // หน้าออกกำลังกาย: สั่งเริ่ม/หยุดเครื่องผ่านเซิร์ฟเวอร์ แสดงเวลา/จำนวนรอบสด บันทึกความปวดก่อน-หลัง
 // Exercise screen: start/stop the device via the server, live timer/reps, before/after pain logging.
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useRouter } from 'vue-router'
 import AppIcon from '@/components/AppIcon.vue'
 import PainScale from '@/components/PainScale.vue'
 import ConfettiBurst from '@/components/ConfettiBurst.vue'
+import StepBar from '@/components/StepBar.vue'
 import TargetStepper from '@/components/TargetStepper.vue'
 import { flushClaims, queueClaim } from '@/lib/claims'
+import { loadDeviceGuide } from '@/lib/content'
 import { DeviceError, getCurrent, queueStart, queueStop, setTarget } from '@/lib/device'
 import { canOpenConfirm, confirmSeed, planConfirmStep } from '@/lib/start-confirm'
 import { performTargetStep, planTargetStep } from '@/lib/target-step'
@@ -63,25 +65,30 @@ const targetShown = computed(() => targetPending.value ?? target.value)
 const targetLabel = computed(() => {
   if (targetShown.value === null)
     return targetUnconfirmed.value ? 'ส่งค่าไปแล้ว แต่ยืนยันค่าจริงไม่ได้' : 'ไม่ทราบค่า'
-  return targetShown.value > 0 ? `${targetShown.value} ครั้ง` : 'ไม่จำกัด'
+  return targetShown.value > 0 ? `${targetShown.value} รอบ` : 'ไม่จำกัด'
 })
 const attachAvailable = ref(false)
 const connLost = ref(false)
 const errorMsg = ref('')
 
-// The pre-start confirmation sheet: open/closed, and the set count it is
-// currently showing while open. This value only ever reaches queueStart — it
+// Before the machine starts the screen walks through three steps: pain before,
+// reps for this session, then wear the device and start.
+// [TH] ก่อนเครื่องเริ่ม หน้าจอมี 3 ขั้น: ความปวดก่อนเริ่ม จำนวนรอบของครั้งนี้ แล้วสวมอุปกรณ์และกดเริ่ม
+const step = ref<1 | 2 | 3>(1)
+
+// The rep count chosen in step 2. This value only ever reaches queueStart — it
 // is never written through setTarget — so a one-off choice here never becomes
 // the machine's stored default. 0 is a legal choice ("run until STOP"), so
-// confirmValue is a plain number, never null.
-// [TH] แผ่นยืนยันก่อนเริ่ม: เปิด/ปิด และจำนวนที่กำลังแสดงอยู่ขณะเปิด ค่านี้จะไปถึงแค่ queueStart เท่านั้น
-//      ไม่เคยเขียนผ่าน setTarget ทางเลือกครั้งเดียวตรงนี้จึงไม่มีวันกลายเป็นค่าเริ่มต้นที่เครื่องจำไว้
-//      0 เป็นค่าที่เลือกได้จริง ("ทำไปเรื่อยๆ จนกว่าจะกด STOP") confirmValue จึงเป็นตัวเลขล้วนๆ ไม่มี null
-const confirmOpen = ref(false)
+// confirmValue is a plain number, never null. repsKnown stays false until the
+// machine's real target has been learned; until then step 2 offers no stepper
+// and start sends no number at all.
+// [TH] จำนวนรอบที่เลือกในขั้นที่ 2 ค่านี้ไปถึงแค่ queueStart เท่านั้น ไม่เคยเขียนผ่าน setTarget
+//      ทางเลือกครั้งเดียวตรงนี้จึงไม่กลายเป็นค่าเริ่มต้นที่เครื่องจำไว้ 0 เป็นค่าที่เลือกได้จริง ("ทำไปเรื่อยๆ")
+//      repsKnown เป็น false จนกว่าจะรู้ค่าเป้าหมายจริงของเครื่อง ระหว่างนั้นขั้นที่ 2 ไม่มีปุ่มปรับ และตอนเริ่มจะไม่ส่งตัวเลขไป
 const confirmValue = ref(0)
-const confirmLabel = computed(() =>
-  confirmValue.value > 0 ? `${confirmValue.value} ครั้ง` : 'ไม่จำกัด',
-)
+const repsKnown = ref(false)
+const confirmLabel = computed(() => (confirmValue.value > 0 ? `${confirmValue.value}` : 'ไม่จำกัด'))
+const wearImage = ref<string | null>(null)
 
 let poller: ReturnType<typeof setTimeout> | null = null
 let disposed = false
@@ -112,6 +119,21 @@ const clock = computed(() => {
 const ringPct = computed(() => {
   const t = targetShown.value
   return t !== null && t > 0 ? Math.min(100, (reps.value / t) * 100) : 100
+})
+
+// What the after screen says was done. "ทำครบ" only when the target was reached.
+// [TH] ข้อความสรุปหลังจบ ใช้คำว่า "ทำครบ" เฉพาะเมื่อถึงเป้าหมายจริง
+const doneTitle = computed(() => {
+  const t = targetShown.value
+  return t !== null && t > 0 && reps.value >= t
+    ? `ทำครบ ${reps.value} รอบแล้ว`
+    : `ทำได้ ${reps.value} รอบ`
+})
+const doneTime = computed(() => {
+  const s = elapsedSec.value
+  if (!s) return ''
+  const m = Math.floor(s / 60)
+  return m > 0 ? `ใช้เวลา ${m} นาที ${s % 60} วินาที` : `ใช้เวลา ${s} วินาที`
 })
 
 function stopPolling() {
@@ -272,43 +294,41 @@ async function start() {
     errorMsg.value = 'ยังไม่ได้ตั้งรหัสเครื่อง (ให้เจ้าหน้าที่ตั้งค่าในเมนูตั้งค่า)'
     return
   }
-  // Ask how many sets to run before committing — but only when `target` is a
-  // baseline the sheet can seed itself with honestly. canOpenConfirm says no
-  // while a stepTarget() edit is still in flight, or before any value has ever
-  // been learned; in both cases we fall through to the pre-Task-10 behaviour
-  // below and start with no body, exactly as before this sheet existed.
-  // [TH] ถามจำนวนเซ็ตก่อนเริ่มจริง แต่จะเปิดแผ่นยืนยันก็ต่อเมื่อ target ตอนนี้เป็นค่าตั้งต้นที่เชื่อถือได้เท่านั้น
-  //      canOpenConfirm จะตอบว่าไม่ได้ ถ้าการแก้ไขจาก stepTarget() ยังค้างอยู่ หรือยังไม่เคยรู้ค่าเลย
-  //      ทั้งสองกรณีจะข้ามไปใช้พฤติกรรมเดิมก่อน Task 10 ด้านล่าง คือเริ่มโดยไม่ส่งค่าไปเลย เหมือนก่อนมีแผ่นนี้
-  if (canOpenConfirm(target.value, targetPending.value)) {
-    confirmValue.value = confirmSeed(target.value)
-    confirmOpen.value = true
-    return
-  }
-  // An unlearned target sends no body: device.ts leaves whatever the machine
-  // already holds untouched, rather than us guessing and overwriting it. The
-  // same applies while a stepTarget() edit is still in flight (targetPending
-  // non-null): targetShown may already read ahead of `target` from taps the
-  // server has not confirmed yet, and `target` itself is stale until it does.
-  // Sending it here would win the race against that outstanding setTarget and
-  // silently revert the in-flight edit the moment the device polls this start.
-  // [TH] ถ้ายังไม่รู้ค่าเป้าหมายจะไม่ส่งค่านี้ไปเลย เครื่องจะใช้ค่าที่มันถืออยู่เดิม
-  //      แทนที่จะให้แอปเดาแล้วไปเขียนทับ กรณีที่การแก้ไขจาก stepTarget() ยังค้างอยู่ก็เช่นกัน
-  //      (targetPending ไม่เป็น null): ค่าที่หน้าจอแสดง (targetShown) อาจนำหน้า target ไปแล้ว
-  //      จากการกดที่เซิร์ฟเวอร์ยังไม่ยืนยัน และ target เองก็เป็นค่าเก่าจนกว่าจะยืนยันเสร็จ
-  //      ถ้าส่งค่านี้ไปตอนนี้จะไปแข่งกับ setTarget ที่ยังค้างอยู่ และอาจทับการแก้ไขที่ค้างอยู่นั้น
-  //      เงียบๆ ทันทีที่เครื่องโพลคำสั่งเริ่มนี้
-  await commitStart(undefined)
+  // Step 2's number goes out only when it was seeded from a learned target. An
+  // unlearned target sends no body: device.ts leaves whatever the machine
+  // already holds untouched, rather than us guessing and overwriting it.
+  // [TH] ส่งตัวเลขจากขั้นที่ 2 ก็ต่อเมื่อตั้งต้นจากค่าเป้าหมายที่รู้จริงเท่านั้น
+  //      ถ้ายังไม่รู้ค่าจะไม่ส่งค่าไปเลย เครื่องจะใช้ค่าที่มันถืออยู่เดิม แทนที่แอปจะเดาแล้วเขียนทับ
+  await commitStart(repsKnown.value ? confirmValue.value : undefined)
 }
 
-// Shared by both paths that actually queue a start: the direct path above
-// (canOpenConfirm said no — no sheet, no target) and confirmStart() below (the
-// sheet's ตกลง). Only the sheet ever supplies a defined number, and it goes
+// Seeds step 2 from the machine's real target, but only when that target is a
+// baseline we can vouch for (canOpenConfirm says no before any value has been
+// learned or while a stepTarget() edit is still in flight).
+// [TH] ตั้งต้นขั้นที่ 2 จากค่าเป้าหมายจริงของเครื่อง เฉพาะเมื่อเชื่อถือได้
+//      (canOpenConfirm ตอบว่าไม่ได้ถ้ายังไม่เคยรู้ค่า หรือการแก้ไขจาก stepTarget() ยังค้างอยู่)
+function seedReps() {
+  if (repsKnown.value || !canOpenConfirm(target.value, targetPending.value)) return
+  confirmValue.value = confirmSeed(target.value)
+  repsKnown.value = true
+}
+
+function goStep(n: 1 | 2 | 3) {
+  if (n === 2) seedReps()
+  step.value = n
+}
+
+// The target can arrive after the patient already reached step 2 (slow network).
+// [TH] ค่าเป้าหมายอาจมาถึงหลังจากผู้ป่วยไปถึงขั้นที่ 2 แล้ว (เครือข่ายช้า)
+watch(target, () => {
+  if (step.value >= 2) seedReps()
+})
+
+// Queues the start. Only step 2 ever supplies a defined number, and it goes
 // straight to queueStart — never to setTarget — so the choice stays scoped to
 // this one session.
-// [TH] ใช้ร่วมกันโดยสองทางที่เข้าคิวเริ่มจริง: ทางตรงด้านบน (canOpenConfirm ตอบว่าไม่ได้ — ไม่มีแผ่นยืนยัน
-//      ไม่มีค่าเป้าหมาย) และ confirmStart() ด้านล่าง (การกดตกลงบนแผ่นยืนยัน) มีแต่แผ่นยืนยันเท่านั้นที่ส่งตัวเลขจริงมา
-//      และไปที่ queueStart ตรงๆ ไม่ผ่าน setTarget เลย ทางเลือกจึงมีผลแค่เซสชันนี้เซสชันเดียว
+// [TH] เข้าคิวคำสั่งเริ่ม มีแต่ขั้นที่ 2 ที่ส่งตัวเลขจริงมา และไปที่ queueStart ตรงๆ ไม่ผ่าน setTarget
+//      ทางเลือกจึงมีผลแค่เซสชันนี้เซสชันเดียว
 async function commitStart(targetReps: number | undefined) {
   phase.value = 'starting'
   attachAvailable.value = false
@@ -332,16 +352,6 @@ async function commitStart(targetReps: number | undefined) {
 
 function stepConfirm(delta: number) {
   confirmValue.value = planConfirmStep(confirmValue.value, delta)
-}
-
-async function confirmStart() {
-  confirmOpen.value = false
-  await commitStart(confirmValue.value)
-}
-
-function cancelConfirm() {
-  confirmOpen.value = false
-  phase.value = 'before'
 }
 
 function attach() {
@@ -401,6 +411,11 @@ async function save() {
 }
 
 onMounted(async () => {
+  // Step 3 shows the guide's strap picture (step id "strap-leg"); no picture is fine.
+  // [TH] ขั้นที่ 3 ใช้รูปรัดสายที่ขา (ขั้นตอน id "strap-leg") จากหน้าวิธีใช้เครื่อง ถ้าไม่มีก็ไม่แสดงรูป
+  void loadDeviceGuide()
+    .then((g) => (wearImage.value = g.steps.find((s) => s.id === 'strap-leg')?.image ?? null))
+    .catch(() => {})
   if (!serverUrl.value || !deviceCode.value) return
   try {
     const cur = await getCurrent(serverUrl.value, deviceCode.value)
@@ -428,44 +443,87 @@ onUnmounted(() => {
 </script>
 
 <template>
-  <main class="page">
+  <main class="page flow">
     <template v-if="phase === 'before' || phase === 'starting'">
-      <template v-if="confirmOpen">
-        <div class="card">
-          <h2>รอยืนยัน</h2>
-          <TargetStepper
-            :value="confirmValue"
-            :label="confirmLabel"
-            prefix=""
-            noun="เซ็ต"
-            @step="stepConfirm"
-          />
-        </div>
-        <button class="primary wide" @click="confirmStart"><AppIcon name="check" /> ตกลง</button>
-        <button class="secondary wide" @click="cancelConfirm">ยกเลิก</button>
+      <StepBar :current="step" :total="3" :label="`ขั้นที่ ${step} จาก 3`" />
+
+      <template v-if="step === 1">
+        <h2 class="ask">ตอนนี้ปวดเข่าแค่ไหน?</h2>
+        <PainScale v-model="painBefore" />
       </template>
+
+      <template v-else-if="step === 2">
+        <h2 class="ask">ทำกี่รอบดี?</h2>
+        <template v-if="repsKnown">
+          <p class="note">เลือกเฉพาะครั้งนี้ เครื่องจะไม่จำค่านี้</p>
+          <div class="big-stepper">
+            <button
+              class="round"
+              aria-label="ลดจำนวนรอบ"
+              :disabled="confirmValue === 0"
+              @click="stepConfirm(-1)"
+            >
+              −
+            </button>
+            <p class="big-num" aria-live="polite">
+              {{ confirmLabel }}<span v-if="confirmValue > 0">รอบ</span>
+            </p>
+            <button
+              class="round"
+              aria-label="เพิ่มจำนวนรอบ"
+              :disabled="confirmValue === 99"
+              @click="stepConfirm(1)"
+            >
+              +
+            </button>
+          </div>
+        </template>
+        <p v-else class="note">ยังไม่ทราบจำนวนรอบของเครื่อง เครื่องจะใช้ค่าที่ตั้งไว้</p>
+      </template>
+
       <template v-else>
-        <div class="card">
-          <h2>ก่อนเริ่ม ปวดเข่าแค่ไหน?</h2>
-          <PainScale v-model="painBefore" />
-        </div>
-        <TargetStepper :value="targetShown" :label="targetLabel" @step="stepTarget" />
-        <p class="card">
-          สวมอุปกรณ์ให้เรียบร้อย (ดูวิธีใช้ได้ที่เมนู "วิธีใช้เครื่อง") แล้วกดเริ่ม
-        </p>
+        <h2 class="ask">พร้อมเริ่มแล้ว</h2>
+        <img v-if="wearImage" :src="wearImage" alt="การสวมอุปกรณ์ที่ขา" class="wear" />
+        <p class="wear-text">สวมอุปกรณ์ที่ขาให้เรียบร้อย แล้วกดเริ่ม</p>
+        <dl class="summary">
+          <div>
+            <dt>ปวดก่อนเริ่ม</dt>
+            <dd>{{ painBefore }} / 10</dd>
+            <button
+              class="edit"
+              aria-label="แก้ความปวดก่อนเริ่ม"
+              :disabled="phase === 'starting'"
+              @click="goStep(1)"
+            >
+              <AppIcon name="pencil" />
+            </button>
+          </div>
+          <div>
+            <dt>จำนวน</dt>
+            <dd>
+              {{
+                repsKnown
+                  ? confirmValue > 0
+                    ? `${confirmValue} รอบ`
+                    : 'ไม่จำกัด'
+                  : 'ค่าที่ตั้งไว้'
+              }}
+            </dd>
+            <button
+              class="edit"
+              aria-label="แก้จำนวนรอบ"
+              :disabled="phase === 'starting'"
+              @click="goStep(2)"
+            >
+              <AppIcon name="pencil" />
+            </button>
+          </div>
+        </dl>
+      </template>
+
+      <div class="actions">
         <p v-if="phase === 'starting' && connLost" class="hint">กำลังเชื่อมต่อ…</p>
         <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
-        <button
-          class="primary wide breathe"
-          :disabled="painBefore === null || phase === 'starting'"
-          @click="start"
-        >
-          <AppIcon name="play" />
-          {{ phase === 'starting' ? 'กำลังสั่งเครื่อง...' : 'สั่งเครื่องเริ่มทำงาน' }}
-        </button>
-        <button v-if="phase === 'starting'" class="secondary wide" @click="cancelStart">
-          ยกเลิกคำสั่งเริ่ม
-        </button>
         <button
           v-if="attachAvailable"
           class="wide"
@@ -474,7 +532,24 @@ onUnmounted(() => {
         >
           <AppIcon name="play" /> เข้าร่วมเซสชันที่กำลังทำงานอยู่
         </button>
-      </template>
+        <button
+          v-if="step < 3"
+          class="primary wide"
+          :disabled="step === 1 && painBefore === null"
+          @click="goStep(step === 1 ? 2 : 3)"
+        >
+          ถัดไป
+        </button>
+        <template v-else>
+          <button class="primary wide" :disabled="phase === 'starting'" @click="start">
+            <AppIcon name="play" />
+            {{ phase === 'starting' ? 'กำลังสั่งเครื่อง...' : 'สั่งเครื่องเริ่มทำงาน' }}
+          </button>
+          <button v-if="phase === 'starting'" class="secondary wide" @click="cancelStart">
+            ยกเลิกคำสั่งเริ่ม
+          </button>
+        </template>
+      </div>
     </template>
 
     <template v-else-if="phase === 'running'">
@@ -493,29 +568,40 @@ onUnmounted(() => {
         <p class="clock">{{ clock }}</p>
       </div>
       <p class="reps">
-        จำนวนรอบ:
+        รอบที่
         <Transition name="pop" mode="out-in">
           <span :key="reps" class="reps-num">{{ reps }}</span>
         </Transition>
-        <span v-if="targetShown !== null && targetShown > 0"> / {{ targetShown }}</span>
+        <span v-if="targetShown !== null && targetShown > 0"> จาก {{ targetShown }}</span>
       </p>
-      <TargetStepper :value="targetShown" :label="targetLabel" @step="stepTarget" />
       <p class="hint">
         {{ connLost ? 'กำลังเชื่อมต่อ…' : 'เครื่องกำลังทำงาน บริหารเข่าตามจังหวะของอุปกรณ์' }}
       </p>
-      <button class="accent wide" @click="stop"><AppIcon name="stop" /> สั่งเครื่องหยุด</button>
+      <TargetStepper :value="targetShown" :label="targetLabel" @step="stepTarget" />
+      <div class="actions">
+        <button class="accent wide stop" @click="stop">
+          <AppIcon name="stop" /> สั่งเครื่องหยุด
+        </button>
+      </div>
     </template>
 
     <template v-else>
       <ConfettiBurst />
-      <div class="card">
-        <h2>หลังออกกำลังกาย ปวดเข่าแค่ไหน?</h2>
-        <PainScale v-model="painAfter" />
+      <div v-if="reps > 0" class="done">
+        <span class="done-tick"><AppIcon name="check" /></span>
+        <div>
+          <p class="done-title">{{ doneTitle }}</p>
+          <p v-if="doneTime" class="done-time">{{ doneTime }}</p>
+        </div>
       </div>
-      <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
-      <button class="primary wide" :disabled="painAfter === null || saving" @click="save">
-        <AppIcon name="check" /> บันทึกผล
-      </button>
+      <h2 class="ask">หลังออกกำลังกาย ปวดเข่าแค่ไหน?</h2>
+      <PainScale v-model="painAfter" />
+      <div class="actions">
+        <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
+        <button class="primary wide" :disabled="painAfter === null || saving" @click="save">
+          <AppIcon name="check" /> บันทึกผล
+        </button>
+      </div>
     </template>
   </main>
 </template>
@@ -525,9 +611,9 @@ onUnmounted(() => {
 /* Progress ring: the teal arc fills with reps done; the clock sits in the middle. */
 .clock-ring {
   position: relative;
-  width: min(15rem, 80vw);
+  width: min(12.5rem, 62vw);
   aspect-ratio: 1;
-  margin: 1.5rem auto 1rem;
+  margin: 0.5rem auto 0.75rem;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -586,20 +672,6 @@ onUnmounted(() => {
       transform: scale(1);
     }
   }
-
-  .breathe {
-    animation: breathe 2.6s ease-in-out infinite;
-  }
-
-  @keyframes breathe {
-    0%,
-    100% {
-      transform: scale(1);
-    }
-    50% {
-      transform: scale(1.02);
-    }
-  }
 }
 
 .reps {
@@ -624,5 +696,147 @@ onUnmounted(() => {
   font-size: 1.2rem;
   min-height: 4rem;
   margin-bottom: 0.625rem;
+}
+
+/* [TH] ปุ่มหลักอยู่ล่างจอเสมอ ใกล้นิ้วโป้ง */
+/* The main button sits at the bottom of the screen, near the thumb. */
+.flow {
+  display: flex;
+  flex-direction: column;
+  min-height: calc(100dvh - 4rem);
+  padding-bottom: 1rem;
+}
+
+/* [TH] ติดขอบล่างจอ ปุ่มหยุดจึงมองเห็นเสมอแม้เนื้อหายาวกว่าจอ */
+/* Sticky, so the stop button stays on screen even when content runs long. */
+.actions {
+  position: sticky;
+  bottom: 0;
+  margin-top: auto;
+  padding-top: 0.75rem;
+  background: var(--c-bg);
+}
+
+.ask {
+  font-size: 1.5rem;
+  margin-bottom: 0.75rem;
+}
+
+.note {
+  color: var(--c-muted);
+  margin-bottom: 1rem;
+}
+
+.big-stepper {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.5rem;
+  margin-top: 1rem;
+}
+
+.round {
+  flex-shrink: 0;
+  width: 4rem;
+  height: 4rem;
+  padding: 0;
+  border-radius: 50%;
+  border-color: var(--c-primary);
+  color: var(--c-primary-dark);
+  font-size: 2rem;
+}
+
+.big-num {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  font-size: 3.5rem;
+  font-weight: 700;
+  line-height: 1.1;
+  font-variant-numeric: tabular-nums;
+}
+
+.big-num span {
+  font-size: 1.2rem;
+  font-weight: 600;
+}
+
+.wear {
+  width: 100%;
+  border-radius: 0.875rem;
+  background: var(--c-primary-wash);
+  margin-bottom: 0.75rem;
+}
+
+.wear-text {
+  font-weight: 500;
+  margin-bottom: 0.5rem;
+}
+
+.summary div {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.25rem 0;
+}
+
+.summary div + div {
+  border-top: 1px solid var(--c-border);
+}
+
+.summary dt {
+  flex: 1;
+  color: var(--c-muted);
+}
+
+.summary dd {
+  margin: 0;
+  font-weight: 600;
+}
+
+.edit {
+  width: 3rem;
+  padding: 0;
+  border-color: transparent;
+  background: transparent;
+  color: var(--c-primary);
+}
+
+.stop {
+  min-height: 4.5rem;
+  font-size: 1.3rem;
+}
+
+.done {
+  display: flex;
+  align-items: center;
+  gap: 0.75rem;
+  padding: 0.75rem 1rem;
+  margin-bottom: 1.25rem;
+  border-radius: 0.875rem;
+  background: var(--c-primary-wash);
+}
+
+.done-tick {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  width: 2.5rem;
+  height: 2.5rem;
+  border-radius: 50%;
+  background: var(--c-primary);
+  color: #fff;
+}
+
+.done-title {
+  font-weight: 700;
+  font-size: 1.15rem;
+  color: var(--c-primary-dark);
+}
+
+.done-time {
+  color: var(--c-muted);
+  font-size: 0.9rem;
 }
 </style>
