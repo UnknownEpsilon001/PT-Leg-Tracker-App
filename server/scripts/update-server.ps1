@@ -1,7 +1,14 @@
 # Safe updater/bootstrapper for the FastAPI server PC.
 # LEO WAS HERE ;3
+# -Ref picks what to update to: origin/main (the default, newest main) or a
+# release tag such as v1.2.0. If the install or the tests fail after the code
+# changed, the checkout goes back to the commit it had and its dependencies are
+# reinstalled, so the old server can start again.
+# [TH] -Ref เลือกว่าจะอัปเดตไปที่ใด: origin/main (ค่าตั้งต้น) หรือแท็กรีลีส เช่น v1.2.0
+#      ถ้าติดตั้งหรือทดสอบไม่ผ่านหลังโค้ดเปลี่ยนแล้ว จะย้อนกลับไปคอมมิตเดิมและติดตั้งแพ็กเกจเดิมใหม่ เซิร์ฟเวอร์เก่าจึงเปิดได้อีก
 param(
     [int]$Port = 8000,
+    [string]$Ref = 'origin/main',
     [switch]$SkipPull,
     [switch]$SkipStart
 )
@@ -16,6 +23,22 @@ function Stop-WithMessage([string]$message) {
     Write-Host ''
     Write-Host "Not completed: $message" -ForegroundColor Red
     exit 1
+}
+
+$script:oldHead = $null
+
+function Restore-OldHead {
+    if (-not $script:oldHead) { return }
+    $now = (git -C $repoDir rev-parse HEAD).Trim()
+    if ($now -eq $script:oldHead) { return }
+    Write-Host ''
+    Write-Host "Rolling back to $($script:oldHead.Substring(0, 7))..." -ForegroundColor Yellow
+    git -C $repoDir reset --hard --quiet $script:oldHead
+    if ($LASTEXITCODE -ne 0) { Write-Host 'Rollback failed: run git reset by hand.' -ForegroundColor Red; return }
+    if (Test-Path $venvPython) {
+        & $venvPython -m pip install --disable-pip-version-check -q -r $requirements
+    }
+    Write-Host 'Rolled back. The previous version will start again.' -ForegroundColor Yellow
 }
 
 function Run-Step([string]$name, [scriptblock]$action) {
@@ -64,8 +87,10 @@ try {
                 Stop-WithMessage 'tracked files have local changes. Commit or restore them before updating.'
             }
 
-            Run-Step 'Downloading main from GitHub' {
-                git pull --ff-only origin main
+            $script:oldHead = (git rev-parse HEAD).Trim()
+            Run-Step "Downloading $Ref from GitHub" {
+                git fetch --tags origin
+                if ($LASTEXITCODE -eq 0) { git merge --ff-only $Ref }
             }
         } finally {
             Pop-Location
@@ -141,5 +166,7 @@ try {
     Write-Host "Starting server on port $Port. Close this window to stop it." -ForegroundColor Green
     & (Join-Path $PSScriptRoot 'dev.ps1') -NoMock -Port $Port
 } catch {
-    Stop-WithMessage $_.Exception.Message
+    $message = $_.Exception.Message
+    Restore-OldHead
+    Stop-WithMessage $message
 }

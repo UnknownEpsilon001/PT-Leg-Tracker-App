@@ -1,0 +1,114 @@
+# [TH] เทสการอัปเดตเซิร์ฟเวอร์จากระยะไกล: กุญแจแอดมิน ไม่อัปเดตระหว่างมีเซสชัน และการตรวจรีลีสทุกชั่วโมง
+# Remote server update: the admin key, no update during a session, the hourly release check.
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from app import admin
+from app.main import create_app
+from app.service import SessionService
+
+KEY = {"X-Admin-Key": "admin-s3cret"}
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "admin-s3cret")
+    monkeypatch.setenv("PTLT_SUPERVISED", "1")
+    monkeypatch.setattr(admin, "REQUEST_FILE", tmp_path / "update-request.json")
+    monkeypatch.setattr(admin, "latest_release", lambda fetch=True: "v1.2.0")
+    monkeypatch.setattr(admin, "has_commit", lambda ref: False)
+    return tmp_path / "update-request.json"
+
+
+@pytest.fixture
+def service(clock):
+    return SessionService(now=clock)
+
+
+@pytest.fixture
+def client(service):
+    return TestClient(create_app(service=service))
+
+
+def start_session(client, service, clock):
+    client.post("/api/device/heartbeat", json={"state": "idle", "elapsedSec": 0, "reps": 0})
+    client.post("/api/sessions/start")
+    client.get("/api/device/command")
+    client.post("/api/device/event", json={"type": "started"})
+    client.post("/api/device/heartbeat", json={"state": "running", "elapsedSec": 5, "reps": 0})
+
+
+def test_update_needs_the_admin_key(env, client):
+    assert client.post("/api/admin/update").status_code == 401
+    assert client.post("/api/admin/update", headers={"X-Admin-Key": "wrong"}).status_code == 401
+    assert client.get("/api/admin/version").status_code == 401
+    assert not env.exists()
+
+
+def test_no_admin_token_set_refuses_everyone(env, client, monkeypatch):
+    monkeypatch.delenv("ADMIN_TOKEN")
+    assert client.post("/api/admin/update", headers=KEY).status_code == 503
+
+
+def test_update_writes_the_request_for_the_supervisor(env, client):
+    res = client.post("/api/admin/update", headers=KEY)
+    assert res.status_code == 202
+    assert json.loads(env.read_text())["ref"] == "origin/main"
+    # a second request while the first waits is refused
+    assert client.post("/api/admin/update", headers=KEY).status_code == 409
+
+
+def test_release_target_uses_the_newest_tag(env, client):
+    res = client.post("/api/admin/update", headers=KEY, json={"target": "release"})
+    assert res.status_code == 202
+    assert json.loads(env.read_text())["ref"] == "v1.2.0"
+
+
+def test_unsupervised_server_refuses(env, client, monkeypatch):
+    monkeypatch.delenv("PTLT_SUPERVISED")
+    assert client.post("/api/admin/update", headers=KEY).status_code == 503
+    assert not env.exists()
+
+
+def test_no_update_during_a_session(env, client, service, clock):
+    start_session(client, service, clock)
+    assert client.get("/api/sessions/current").json()["state"] == "running"
+    assert client.post("/api/admin/update", headers=KEY).status_code == 409
+    assert not env.exists()
+
+
+def test_session_of_a_silent_device_does_not_block(env, client, service, clock):
+    start_session(client, service, clock)
+    clock.advance(600)
+    assert not service.busy()
+    assert client.post("/api/admin/update", headers=KEY).status_code == 202
+
+
+def test_version_reports_release_state(env, client):
+    body = client.get("/api/admin/version", headers=KEY).json()
+    assert body["latestRelease"] == "v1.2.0"
+    assert body["hasLatestRelease"] is False
+    assert body["supervised"] is True
+    assert body["pending"] is None
+    assert "commit" in body["running"]
+
+
+def test_auto_update_requests_a_new_release_when_idle(env, service):
+    assert admin.auto_update_once(service) == "v1.2.0"
+    assert json.loads(env.read_text())["by"] == "auto"
+
+
+def test_auto_update_skips_when_current_or_busy(env, client, service, clock, monkeypatch):
+    monkeypatch.setattr(admin, "has_commit", lambda ref: True)
+    assert admin.auto_update_once(service) is None
+    monkeypatch.setattr(admin, "has_commit", lambda ref: False)
+    start_session(client, service, clock)
+    assert admin.auto_update_once(service) is None
+    assert not env.exists()
+
+
+def test_auto_update_off_without_supervisor(env, service, monkeypatch):
+    monkeypatch.delenv("PTLT_SUPERVISED")
+    assert admin.start_auto_update(service) is None

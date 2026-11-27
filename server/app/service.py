@@ -361,6 +361,23 @@ class SessionService:
         }
 
     @_locked
+    def busy(self) -> bool:
+        """True while a server update would interrupt something: a start on its
+        way to a device, or an open session on a device that is still online.
+        A session left open by a device that went silent does not count, or one
+        unplugged machine would block updates for good.
+
+        [TH] จริงเมื่อการอัปเดตเซิร์ฟเวอร์จะขัดงานที่ทำอยู่: มีคำสั่งเริ่มกำลังไปที่เครื่อง
+             หรือมีเซสชันเปิดอยู่บนเครื่องที่ยังออนไลน์ เซสชันค้างของเครื่องที่เงียบไปไม่นับ
+        """
+        for dev in self._devices.values():
+            if dev.start_pending() or dev.start_in_flight():
+                return True
+        return any(
+            self._device(device_id).device_online() for device_id in db.open_session_devices()
+        )
+
+    @_locked
     def report_pain(
         self, level: int | None, note: str | None, device_id: str = DEFAULT_DEVICE_ID
     ) -> str:

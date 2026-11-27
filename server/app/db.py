@@ -192,6 +192,13 @@ def get_open_session(device_id: str = DEFAULT_DEVICE_ID) -> sqlite3.Row | None:
         ).fetchone()
 
 
+def open_session_devices() -> list[str]:
+    # [TH] รายชื่ออุปกรณ์ที่ยังมีเซสชันเปิดค้างอยู่
+    with _db() as conn:
+        rows = conn.execute("SELECT DISTINCT device_id FROM sessions WHERE ended_at IS NULL")
+        return [row[0] for row in rows]
+
+
 def claim_session(session_id: str, patient_code: str) -> bool:
     # [TH] ผูกเซสชันกับรหัสผู้ป่วย (แอปเรียกเพื่อระบุว่าเซสชันนี้เป็นของใคร)
     with _db() as conn:

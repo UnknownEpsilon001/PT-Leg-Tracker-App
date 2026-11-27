@@ -1,0 +1,167 @@
+"""Remote server update, guarded by the admin key.
+
+The server never updates itself. It writes update-request.json next to the app,
+and the supervisor in scripts/dev.ps1 (the window update-server.cmd leaves open)
+sees the file, stops the server, runs update-server.ps1 and starts the server
+again. The supervisor has to do it because it restarts a stopped server within
+seconds, and a running server would hold the port the updater needs free.
+
+dev.ps1 sets PTLT_SUPERVISED=1 for the server it starts. Without it nothing would
+pick up the request, so the update endpoint answers 503.
+
+The admin key is ADMIN_TOKEN in server/.env, sent as an X-Admin-Key header. It
+is required on every path, the LAN included, because an update runs new code on
+the server PC. It uses its own header so it can travel next to the tunnel's
+Authorization token.
+
+[TH] อัปเดตเซิร์ฟเวอร์จากระยะไกล ต้องมีกุญแจแอดมิน
+     เซิร์ฟเวอร์ไม่อัปเดตตัวเอง แต่เขียน update-request.json ไว้ แล้วตัวคุมใน dev.ps1 เห็นไฟล์
+     จึงหยุดเซิร์ฟเวอร์ รัน update-server.ps1 แล้วเปิดใหม่ ต้องให้ตัวคุมทำเพราะมันเปิดเซิร์ฟเวอร์ที่หยุดขึ้นใหม่ภายในไม่กี่วินาที
+     กุญแจแอดมินคือ ADMIN_TOKEN ใน server/.env ส่งมาในส่วนหัว X-Admin-Key ต้องมีทุกเส้นทางรวมถึง LAN
+     เพราะการอัปเดตคือการรันโค้ดใหม่บนเครื่องเซิร์ฟเวอร์
+"""
+
+import json
+import logging
+import os
+import secrets
+import subprocess
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+
+from fastapi import APIRouter, HTTPException, Request
+from pydantic import BaseModel
+
+router = APIRouter(prefix="/api/admin")
+log = logging.getLogger("uvicorn.error")
+
+SERVER_DIR = Path(__file__).resolve().parent.parent
+REPO_DIR = SERVER_DIR.parent
+REQUEST_FILE = SERVER_DIR / "update-request.json"
+AUTO_CHECK_SEC = 3600
+
+
+def supervised() -> bool:
+    return os.environ.get("PTLT_SUPERVISED") == "1"
+
+
+def _git(*args: str, timeout: int = 10) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", *args], cwd=REPO_DIR, capture_output=True, text=True, timeout=timeout
+    )
+
+
+def latest_release(fetch: bool = True) -> str | None:
+    """Newest v1.2.3 tag, after fetching tags from origin. None if there is none."""
+    try:
+        if fetch:
+            _git("fetch", "--quiet", "--tags", "origin", timeout=60)
+        out = _git("tag", "--list", "v*.*.*", "--sort=-v:refname").stdout.split()
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return out[0] if out else None
+
+
+def has_commit(ref: str) -> bool:
+    """True when HEAD already contains ref, so updating to it changes nothing."""
+    try:
+        return _git("merge-base", "--is-ancestor", ref, "HEAD").returncode == 0
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
+def pending_request() -> dict | None:
+    try:
+        return json.loads(REQUEST_FILE.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+
+
+def request_update(ref: str, by: str) -> dict:
+    body = {
+        "ref": ref,
+        "by": by,
+        "requestedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+    }
+    REQUEST_FILE.write_text(json.dumps(body), encoding="utf-8")
+    log.info("[UPDATE] requested ref=%s by=%s", ref, by)
+    return body
+
+
+def require_admin(request: Request) -> None:
+    expected = os.environ.get("ADMIN_TOKEN", "")
+    if not expected:
+        raise HTTPException(503, "ADMIN_TOKEN is not set in server/.env")
+    given = request.headers.get("x-admin-key", "")
+    if not secrets.compare_digest(given.encode(), expected.encode()):
+        raise HTTPException(401, "admin key required")
+
+
+class UpdateBody(BaseModel):
+    # "main": the newest commit on main. "release": the newest version tag.
+    target: str = "main"
+
+
+@router.get("/version")
+def version(request: Request):
+    require_admin(request)
+    release = latest_release()
+    return {
+        "running": request.app.state.build,
+        "latestRelease": release,
+        "hasLatestRelease": bool(release) and has_commit(release),
+        "supervised": supervised(),
+        "pending": pending_request(),
+    }
+
+
+@router.post("/update", status_code=202)
+def update(request: Request, body: UpdateBody | None = None):
+    require_admin(request)
+    target = (body or UpdateBody()).target
+    if target not in ("main", "release"):
+        raise HTTPException(422, "target must be main or release")
+    if not supervised():
+        raise HTTPException(
+            503, "server was not started by update-server.cmd, so nothing would run the update"
+        )
+    if request.app.state.service.busy():
+        raise HTTPException(409, "a session is running; update after it ends")
+    if pending_request():
+        raise HTTPException(409, "an update is already waiting to run")
+    if target == "release":
+        ref = latest_release()
+        if ref is None:
+            raise HTTPException(404, "no release tag on GitHub yet")
+    else:
+        ref = "origin/main"
+    return request_update(ref, "admin")
+
+
+def auto_update_once(service) -> str | None:
+    """One hourly check: request the newest release if HEAD lacks it and all is idle."""
+    if pending_request() or service.busy():
+        return None
+    release = latest_release()
+    if release is None or has_commit(release):
+        return None
+    request_update(release, "auto")
+    return release
+
+
+def start_auto_update(service) -> threading.Event | None:
+    """Hourly release check, only under the supervisor; PTLT_AUTO_UPDATE=0 turns it off."""
+    if not supervised() or os.environ.get("PTLT_AUTO_UPDATE") == "0":
+        return None
+    stop = threading.Event()
+
+    def loop() -> None:
+        while not stop.wait(AUTO_CHECK_SEC):
+            try:
+                auto_update_once(service)
+            except Exception:  # never let one bad check end the loop
+                log.exception("[UPDATE] auto check failed")
+
+    threading.Thread(target=loop, name="auto-update", daemon=True).start()
+    return stop

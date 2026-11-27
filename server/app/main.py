@@ -4,6 +4,7 @@ import logging
 import os
 import re
 import subprocess
+from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -11,6 +12,8 @@ from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 
+from .admin import router as admin_router
+from .admin import start_auto_update
 from .auth import authorized
 from .routes_app import pain_router
 from .routes_app import router as app_router
@@ -45,13 +48,23 @@ def build_info() -> dict[str, str]:
         "version": VERSION,
         "commit": os.environ.get("BUILD_COMMIT") or _git("rev-parse", "--short=7", "HEAD"),
         "branch": os.environ.get("BUILD_BRANCH") or _git("rev-parse", "--abbrev-ref", "HEAD"),
+        # Newest version tag this checkout contains, "unknown" before the first release.
+        "release": os.environ.get("BUILD_RELEASE") or _git("describe", "--tags", "--abbrev=0"),
         "started": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
 
 
 def create_app(service: SessionService | None = None, voice_connect=None) -> FastAPI:
     load_env()
-    app = FastAPI(title="Med-Flex Auto Smart Server")
+
+    @asynccontextmanager
+    async def lifespan(app: FastAPI):
+        stop = start_auto_update(app.state.service)
+        yield
+        if stop:
+            stop.set()
+
+    app = FastAPI(title="Med-Flex Auto Smart Server", lifespan=lifespan)
 
     # Registered before CORS, so CORS wraps it: a 401 still carries the CORS
     # headers, and the browser reports it as a 401 rather than a network error.
@@ -80,8 +93,9 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     app.include_router(app_router)
     app.include_router(pain_router)
     app.include_router(voice_router)
+    app.include_router(admin_router)
 
-    build = build_info()
+    build = app.state.build = build_info()
     log.info(
         "[BUILD] server v%s commit=%s branch=%s started=%s",
         build["version"], build["commit"], build["branch"], build["started"],

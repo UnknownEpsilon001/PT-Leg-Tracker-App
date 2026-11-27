@@ -95,6 +95,31 @@ $base = "http://127.0.0.1:$Port"
 $run = $null
 $shortFailures = 0
 
+# Server-only mode supervises remote updates: the server writes this file when an
+# admin or the hourly release check asks for one, and this loop runs the updater.
+# PTLT_SUPERVISED tells the server someone is here to read it.
+# [TH] โหมดเซิร์ฟเวอร์อย่างเดียวคอยรันการอัปเดตจากระยะไกล เซิร์ฟเวอร์เขียนไฟล์นี้เมื่อแอดมินหรือการตรวจรีลีสรายชั่วโมงขอ
+$updateRequest = Join-Path $serverDir 'update-request.json'
+if ($NoMock) { $env:PTLT_SUPERVISED = '1' }
+Remove-Item -LiteralPath $updateRequest -ErrorAction SilentlyContinue
+
+function Invoke-RequestedUpdate($run) {
+    $ref = 'origin/main'
+    try { $ref = (Get-Content -Raw -LiteralPath $updateRequest | ConvertFrom-Json).ref } catch { }
+    Remove-Item -LiteralPath $updateRequest -ErrorAction SilentlyContinue
+    Write-Host ''
+    Write-Host "update requested ($ref): stopping the server to install it" -ForegroundColor Cyan
+    Stop-Process -Id $run.Process.Id -Force
+    $run.Process.WaitForExit(10000) | Out-Null
+    $updater = Join-Path $PSScriptRoot 'update-server.ps1'
+    & powershell -NoProfile -ExecutionPolicy Bypass -File $updater -Port $Port -Ref $ref -SkipStart
+    if ($LASTEXITCODE -eq 0) {
+        Write-Host 'update installed; starting the new server' -ForegroundColor Green
+    } else {
+        Write-Host 'update failed (see above); starting the server that was there before' -ForegroundColor Red
+    }
+}
+
 try {
     while ($true) {
         $run = Start-ServerProcess
@@ -126,8 +151,14 @@ try {
         $healthFailures = 0
         $nextHealth = (Get-Date).AddSeconds(10)
         $nextAlive = (Get-Date).AddMinutes(1)
+        $updated = $false
         while (-not $run.Process.HasExited) {
             Start-Sleep -Seconds 1
+            if (Test-Path -LiteralPath $updateRequest) {
+                Invoke-RequestedUpdate $run
+                $updated = $true
+                break
+            }
             if (Test-Path $run.LogFile) {
                 $all = @(Get-Content $run.LogFile)
                 if ($all.Count -gt $seen) {
@@ -158,6 +189,8 @@ try {
                 $nextAlive = $now.AddMinutes(1)
             }
         }
+
+        if ($updated) { $shortFailures = 0; continue }
 
         $run.Process.Refresh()
         Write-Host "server exited with code $($run.Process.ExitCode). Its last output:" -ForegroundColor Red
