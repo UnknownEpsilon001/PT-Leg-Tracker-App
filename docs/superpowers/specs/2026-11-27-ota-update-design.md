@@ -80,20 +80,32 @@ updating the server runs code.
 - **Check once by hand.** Flash a CI-built CYD image over USB and compare its boot
   log with a local build before trusting CI images.
 
-## Server (phase 2)
+## Server (phase 2, done)
 
-- `POST /api/admin/update`, requiring `ADMIN_TOKEN`. It refuses with 409 while
-  any device has a session open. Otherwise it records the current `HEAD` and
-  starts `update-server.ps1` as a detached process outside uvicorn's process
-  tree, then shuts the server down so port 8000 is free.
-- The updater pulls the release tag. If pip or pytest fails, it resets to the
-  recorded `HEAD` and starts the old server again; today it exits and leaves the
-  server down.
-- `GET /api/admin/version` reports the running version and the latest release.
-- Hourly: if a newer release exists and no session is open on any device, the
-  server runs the same update.
-- `tools/update-server-remote.cmd` asks for the key once, posts the update, and
-  waits until the new version answers.
+- `POST /api/admin/update` needs `X-Admin-Key` = `ADMIN_TOKEN` from `server/.env`,
+  on every path, LAN included. Its body is `{"target": "main"}` (the default) or
+  `{"target": "release"}` (the newest `v*.*.*` tag). It refuses with 409 while a
+  start is on its way or an online device has a session open, and with 503 when no
+  supervisor would run the update.
+- The server never updates itself. `dev.ps1` restarts a stopped server within
+  seconds, so a server that shut itself down would never free the port. Instead
+  the server writes `server/update-request.json`, and the `dev.ps1` supervisor
+  that `update-server.cmd` leaves running stops it, runs
+  `update-server.ps1 -Ref <ref> -SkipStart` and starts it again.
+- `update-server.ps1` records `HEAD` before it fetches. If pip or pytest fails
+  after that, it resets to the recorded commit and reinstalls its packages, so the
+  old server starts again.
+- `GET /api/admin/version` reports the running build, the newest release tag, and
+  whether `HEAD` already contains it.
+- Hourly, under the supervisor: if a release tag exists that `HEAD` lacks and
+  nothing is busy, the server requests it. `PTLT_AUTO_UPDATE=0` turns this off.
+- `tools/update-server-remote.cmd` asks for the key once, keeps it DPAPI-encrypted
+  in `%USERPROFILE%\.med-flex-release`, posts the update and waits for the restart.
+- Tested end to end on 2026-11-27 in a throwaway clone: an update to a tag
+  succeeded, and a commit with a failing test rolled back to the old server.
+- **First deploy:** the server PC runs the old `dev.ps1`, which has no update hook.
+  Run `update-server.cmd` there once by hand after this reaches main. Add
+  `ADMIN_TOKEN` to `server/.env` first.
 
 ## App (phase 3)
 
