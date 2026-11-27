@@ -41,9 +41,13 @@ class FakeSession:
         self.turns = list(turns)
         self.audio = []
         self.tool_responses = []
+        self.texts = []
 
-    async def send_realtime_input(self, audio):
-        self.audio.append(audio.data)
+    async def send_realtime_input(self, audio=None, text=None):
+        if audio is not None:
+            self.audio.append(audio.data)
+        if text is not None:
+            self.texts.append(text)
 
     async def send_tool_response(self, function_responses):
         self.tool_responses.append(function_responses)
@@ -285,3 +289,67 @@ def test_history_tool_covers_30_days_of_this_machine(clock):
     assert h["sessions"][0]["minutes"] == 15.0
     assert [p["level"] for p in h["painReports"]] == [4]
     assert h["days"] == 30
+
+
+# --- after-session check-in ---
+
+def test_checkin_opens_with_a_system_message_about_the_session(clock):
+    svc = SessionService(now=clock)
+    svc.handle_event("started", 0, 0, "d1")
+    clock.advance(600)
+    svc.handle_event("stopped", 600, 12, "d1")
+    session = FakeSession([])
+    client = TestClient(create_app(service=svc, voice_connect=_connect(session)))
+    with client.websocket_connect("/api/voice?deviceId=d1&checkin=1") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"
+    [opening] = session.texts
+    assert opening.startswith("[ข้อความจากระบบ")
+    assert "12 รอบ" in opening and "10 นาที" in opening
+
+
+def test_plain_conversation_sends_no_opening(clock):
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        ws.receive_json()
+        ws.send_text('{"type": "end"}')
+        ws.receive()
+    assert session.texts == []
+
+
+def test_report_after_session_links_to_it_for_15_minutes(clock):
+    svc = SessionService(now=clock)
+    sid = svc.handle_event("started", 0, 0, "d1")
+    svc.handle_event("stopped", 300, 5, "d1")
+    clock.advance(14 * 60)
+    svc.report_pain(3, "ตึงนิดหน่อย", "d1")
+    clock.advance(2 * 60)
+    svc.report_pain(2, "ช่วงเย็น", "d1")
+    first, second = db.list_pain_reports("d1")
+    assert first["session_id"] == sid
+    assert second["session_id"] is None
+    assert svc.last_session_summary("d1") is None  # 16 min later: too old
+
+
+def _connect(session):
+    @asynccontextmanager
+    async def connect():
+        yield session
+
+    return connect
+
+
+def test_tool_log_lines_carry_no_patient_words():
+    assert voice._log_summary({"ok": True}) == "ok"
+    assert voice._log_summary({"ok": False, "reason": "no session running"}) == "refused: no session running"
+    history = {"sessionCount": 3, "painReports": [{"note": "เจ็บเข่า"}], "sessions": []}
+    assert voice._log_summary(history) == "3 sessions, 1 pain reports"
+
+
+def test_checkin_without_a_recent_session_claims_no_exercise():
+    message = voice.checkin_message(None)
+    assert "ออกกำลังกายเสร็จ" not in message
+    assert "ปวดเข่าระดับเท่าไหร่" in message
+    assert "12 รอบ" in voice.checkin_message({"reps": 12, "minutes": 10})

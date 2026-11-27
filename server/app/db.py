@@ -219,6 +219,16 @@ def insert_pain_report(
     return report_id
 
 
+def get_last_finished_session(device_id: str) -> sqlite3.Row | None:
+    # [TH] รอบล่าสุดที่จบแล้วของเครื่องนี้
+    with _db() as conn:
+        return conn.execute(
+            "SELECT * FROM sessions WHERE device_id = ? AND ended_at IS NOT NULL"
+            " ORDER BY ended_at DESC LIMIT 1",
+            (device_id,),
+        ).fetchone()
+
+
 def list_device_sessions(device_id: str, since: str) -> list[sqlite3.Row]:
     # [TH] รอบที่จบแล้วของเครื่องนี้ตั้งแต่เวลาที่กำหนด เรียงจากเก่าไปใหม่
     with _db() as conn:

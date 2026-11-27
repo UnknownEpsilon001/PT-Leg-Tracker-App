@@ -12,10 +12,10 @@
 #define BUILD_STR_(x) #x
 #define BUILD_STR(x) BUILD_STR_(x)
 
-// flash.ps1 writes build_info.h next to the sketch for each build and deletes it
-// after, so only the sketch recompiles when the commit changes; the core and the
+// flash.ps1 writes build_info.h under firmware/.build and adds its folder with -I,
+// so only the sketch recompiles when the commit changes; the core and the
 // libraries stay cached. The -D flags are the older way and still work.
-// [TH] flash.ps1 เขียน build_info.h ไว้ข้างสเก็ตช์ทุกครั้งที่คอมไพล์แล้วลบทิ้ง เปลี่ยนคอมมิตจึงคอมไพล์ใหม่แค่สเก็ตช์
+// [TH] flash.ps1 เขียน build_info.h ไว้ใต้ firmware/.build แล้วชี้ด้วย -I เปลี่ยนคอมมิตจึงคอมไพล์ใหม่แค่สเก็ตช์
 #if __has_include("build_info.h")
 #include "build_info.h"
 #endif
