@@ -33,6 +33,8 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
+from . import voice
+
 router = APIRouter(prefix="/api/admin")
 log = logging.getLogger("uvicorn.error")
 
@@ -89,6 +91,16 @@ def _read(path: Path) -> dict | None:
         return json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
+
+
+def busy(service) -> bool:
+    """A session or start in progress, or an open voice conversation: the
+    after-session check-in opens just as the session ends, and an update then
+    would cut the call before the pain answer is saved.
+    [TH] มีรอบหรือคำสั่งเริ่มค้างอยู่ หรือมีบทสนทนาเสียงเปิดอยู่ การถามอาการหลังจบรอบเริ่มตอนรอบเพิ่งจบพอดี
+         ถ้าอัปเดตตอนนั้นสายจะหลุดก่อนบันทึกคำตอบเรื่องความปวด
+    """
+    return bool(voice._open) or service.busy()
 
 
 def pending_request() -> dict | None:
@@ -148,8 +160,8 @@ def update(request: Request, body: UpdateBody | None = None):
         raise HTTPException(
             503, "server was not started by update-server.cmd, so nothing would run the update"
         )
-    if request.app.state.service.busy():
-        raise HTTPException(409, "a session is running; update after it ends")
+    if busy(request.app.state.service):
+        raise HTTPException(409, "a session or voice conversation is running; update after it ends")
     if pending_request():
         raise HTTPException(409, "an update is already waiting to run")
     if target == "release":
@@ -167,7 +179,7 @@ def update(request: Request, body: UpdateBody | None = None):
 
 def auto_update_once(service) -> str | None:
     """One hourly check: request the newest release if HEAD lacks it and all is idle."""
-    if pending_request() or service.busy():
+    if pending_request() or busy(service):
         return None
     release = latest_release()
     if release is None or has_commit(release) or not on_main(release):

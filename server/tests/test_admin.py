@@ -134,3 +134,10 @@ def test_tag_not_on_main_is_never_installed(env, client, service, monkeypatch):
     res = client.post("/api/admin/update", headers=KEY, json={"target": "release"})
     assert res.status_code == 409
     assert not env.exists()
+
+
+def test_no_update_while_a_voice_call_is_open(env, client, service, monkeypatch):
+    monkeypatch.setattr(admin.voice, "_open", {"d1"})
+    assert client.post("/api/admin/update", headers=KEY).status_code == 409
+    assert admin.auto_update_once(service) is None
+    assert not env.exists()
