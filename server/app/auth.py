@@ -18,6 +18,7 @@ With no API_TOKEN set, tunnel traffic is refused outright: fail closed.
      ถ้าไม่ได้ตั้ง API_TOKEN จะปฏิเสธคำขอจาก tunnel ทั้งหมด
 """
 
+import logging
 import os
 import secrets
 from collections.abc import Mapping
@@ -39,3 +40,22 @@ def authorized(headers: Mapping[str, str], query: Mapping[str, str]) -> bool:
     auth = headers.get("authorization", "")
     given = auth[7:] if auth.lower().startswith("bearer ") else query.get("token", "")
     return secrets.compare_digest(given.encode(), expected.encode())
+
+
+class _RequestQueryFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # Uvicorn includes the query in HTTP and WebSocket request paths.
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                value.partition("?")[0] if isinstance(value, str) and value.startswith("/") else value
+                for value in record.args
+            )
+        return True
+
+
+_query_filter = _RequestQueryFilter()
+
+
+def hide_request_queries() -> None:
+    for name in ("uvicorn.access", "uvicorn.error"):
+        logging.getLogger(name).addFilter(_query_filter)

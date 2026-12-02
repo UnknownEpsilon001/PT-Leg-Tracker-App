@@ -1,16 +1,30 @@
 # Interactive app-side controller for testing a real therapy device through the server.
 # LEO WAS HERE ;3
 param(
-    [string]$ServerUrl = 'https://med-flex-server-audio-room.tail325fc2.ts.net',
-    [string]$DeviceId = 'default'
+    [string]$ServerUrl = '',
+    [string]$DeviceId = 'default',
+    [securestring]$ApiToken
 )
 
 $ErrorActionPreference = 'Stop'
-$ServerUrl = $ServerUrl.TrimEnd('/')
+if (-not $ServerUrl.Trim()) {
+    $ServerUrl = Read-Host 'Server URL (Cloudflare HTTPS or LAN HTTP)'
+}
+$ServerUrl = $ServerUrl.Trim().TrimEnd('/')
 $DeviceId = $DeviceId.Trim()
-
-if (-not $ServerUrl) { throw 'ServerUrl cannot be empty.' }
+$serverUri = $null
+if (-not [Uri]::TryCreate($ServerUrl, [UriKind]::Absolute, [ref]$serverUri) -or
+    $serverUri.Scheme -notin @('http', 'https') -or -not $serverUri.Host) {
+    throw 'Enter a valid HTTP or HTTPS server URL.'
+}
 if (-not $DeviceId) { throw 'DeviceId cannot be empty.' }
+$headers = @{}
+if ($serverUri.Scheme -eq 'https') {
+    if (-not $ApiToken) { $ApiToken = Read-Host 'Cloudflare API token' -AsSecureString }
+    if ($ApiToken.Length) {
+        $headers.Authorization = 'Bearer ' + [System.Net.NetworkCredential]::new('', $ApiToken).Password
+    }
+}
 
 $encodedDeviceId = [Uri]::EscapeDataString($DeviceId)
 
@@ -37,6 +51,7 @@ function Invoke-DeviceApi(
         Uri        = $uri
         Method     = $Method
         TimeoutSec = 8
+        Headers    = $headers
     }
     if ($null -ne $Body) {
         $params.ContentType = 'application/json'

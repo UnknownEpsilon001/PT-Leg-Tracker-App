@@ -12,7 +12,7 @@ Learning and self-care companion app for patients with **knee osteoarthritis (OA
 - **กลุ่มเป้าหมาย:** ผู้ป่วยข้อเข่าเสื่อม อายุ 40 ปีขึ้นไป ในพื้นที่ อ.ฝาง แม่อาย ไชยปราการ จ.เชียงใหม่ ผ่านโรงพยาบาลส่งเสริมสุขภาพตำบล / โรงพยาบาลชุมชนที่เข้าร่วมโครงการ
 - **ระยะเวลา:** พฤษภาคม – พฤศจิกายน 2569
 - **ทีมวิจัย:** ครูด้านเทคโนโลยีและนวัตกรรม ร่วมกับนักกายภาพบำบัดปฏิบัติการ และนักศึกษา ปวส. สาขาวิชาเทคโนโลยีอิเล็กทรอนิกส์
-- **ซอฟต์แวร์:** UnknownAimo เป็นผู้เขียนโค้ดทั้งหมดในที่เก็บนี้
+- **ผู้พัฒนาซอฟต์แวร์:** นายปภังกร ปาวงค์ (UnknownAimo) แผนกเทคโนโลยีอิเล็กทรอนิกส์ วิทยาลัยการอาชีพฝาง
 
 Vocational innovation research project (Thai OVEC / วท.ววน. funding, FY 2026) at Fang Industrial and Community Education College, with a licensed physical therapist. All the software in this repository was written by UnknownAimo.
 
@@ -44,7 +44,8 @@ Knowledge base on knee OA · self-care manual · exercise program with demo vide
 
 | Layer  | Tech |
 |--------|------|
-| Device | ESP32 (separate firmware repo) |
+| Device | ESP32 controller, CYD display, and ESP32-S3 voice board |
+| Server | FastAPI and SQLite |
 | App    | Vue 3, TypeScript, Pinia, Vue Router |
 | Build  | Vite |
 | Mobile | Capacitor 8 (Android) |
@@ -57,6 +58,9 @@ PT-Leg-Tracker/
 ├── android/      # Capacitor Android native project
 ├── dist/         # web build output (generated)
 └── capacitor.config.ts
+firmware/         # ESP32 controller, display, and voice sketches
+server/           # FastAPI server and device API
+website/          # Thai/English project site
 docs/             # project documents (funding proposal, etc.)
 ```
 
@@ -69,6 +73,11 @@ cd PT-Leg-Tracker
 npm install
 npm run dev          # web dev server
 ```
+
+Enter the server URL under **ตั้งค่า** in the app. Use the server PC's LAN URL
+on the same Wi-Fi, or the Cloudflare tunnel's HTTPS URL and API token for
+remote access. Set the controller to the LAN URL in the device display's
+settings.
 
 ## Android Build
 

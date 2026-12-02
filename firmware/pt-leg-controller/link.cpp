@@ -229,7 +229,7 @@ void Link::dispatch(const String& line) {
       LinkState s{d["running"] | false, d["phase"] | 0, d["elapsed"] | 0u,
                   (uint16_t)(d["reps"] | 0), (uint16_t)(d["target"] | 0), d["wifi"] | false,
                   d["server"] | false, d["jog"] | false, d["now"] | 0u,
-                  (uint8_t)(d["cd"] | 0)};
+                  (uint8_t)(d["cd"] | 0), d["autoStart"] | 0u};
       onState(s);
     }
   } else if (!strcmp(t, "settings")) {
@@ -311,7 +311,7 @@ void Link::dispatch(const String& line) {
   } else if (!strcmp(t, "ping")) {
     // _lastRx is already stamped in poll(); the payload is the AI start mode.
     // [TH] เวลารับล่าสุดถูกบันทึกแล้วใน poll() ข้อมูลในข้อความคือโหมดเริ่มของ AI
-    if (onPing) onPing(d["ai"] | false);
+    if (onPing) onPing(d["direct"] | false, d["autoReady"] | 0u);
   } else {
     // Parsed, but the type is not one this side handles — counted rather than
     // dropped silently, because a frame arriving with an unexpected type looks
@@ -331,9 +331,11 @@ void Link::sendMic(bool on) {
 void Link::sendMicLevel(uint8_t peak) {
   JsonDocument d; d["t"] = "miclevel"; d["peak"] = peak; emit(_io, d);
 }
-void Link::sendPing(bool aiDirect) {
+void Link::sendPing(bool aiDirect, uint32_t autoReady) {
   JsonDocument d; d["t"] = "ping";
-  if (aiDirect) d["ai"] = true;  // absent = confirm with button — ไม่มีฟิลด์ = ยืนยันด้วยปุ่ม
+  // New key so a mixed pair of firmware versions uses manual confirmation.
+  if (aiDirect) d["direct"] = true;
+  if (autoReady) d["autoReady"] = autoReady;
   emit(_io, d);
 }
 void Link::sendState(const LinkState& st) {
@@ -345,6 +347,7 @@ void Link::sendState(const LinkState& st) {
   d["jog"] = st.jog;
   d["now"] = st.now;
   if (st.countdown) d["cd"] = st.countdown;
+  if (st.autoStartId) d["autoStart"] = st.autoStartId;
   emit(_io, d);
 }
 // The four below go out reliably: each is a single event, and each has a

@@ -338,8 +338,24 @@ static uint32_t uiElapsedRxMs = 0;
 //      กลายเป็น 0-1-0-1-0-1-2-0... จึงให้นาฬิกาบนจอเดินได้เฉพาะตอนที่เห็นว่าเวลาฝั่งคอนโทรลเลอร์เดินจริง
 static bool uiElapsedMoving = false;
 
+static uint32_t gAiCountdownId = 0;
+static uint32_t gAiCountdownReceived = 0;
+static uint32_t gAiCountdownShownAt = 0;
+static bool gAiCountdownIntact = false;
+static bool gAiCountdownComplete = false;
+
 static void onLinkState(const LinkState& s) {
-  uiSetAiCountdown(s.countdown);  // drawn by the confirm screen — หน้ายืนยันเป็นคนวาด
+  uint32_t received = millis();
+  if (s.autoStartId != gAiCountdownId) {
+    gAiCountdownIntact = s.autoStartId && s.countdown == 5;
+    gAiCountdownShownAt = 0;
+  } else if (received - gAiCountdownReceived > 1000) {
+    gAiCountdownIntact = false;
+  }
+  gAiCountdownId = s.autoStartId;
+  gAiCountdownReceived = received;
+  gAiCountdownComplete = gAiCountdownIntact && s.countdown == 0;
+  uiSetAiCountdown(gAiCountdownComplete ? 1 : s.countdown);
   // Resync the local clock only when the controller has really diverged.
   //
   // The wire carries whole seconds, truncated: a frame reading 3 can arrive when
@@ -481,7 +497,11 @@ static int readHistory(HistRow* out, int max) {
 //      ดู confirmStep() ใน ui.cpp
 static void onConfirmSets(uint16_t reps) { gLink.sendSets(reps); }
 // ตกลง/ยกเลิก บนหน้ายืนยัน — true คือกดตกลง (เริ่มรอบ), false คือยกเลิก (กลับไปว่าง)
-static void onConfirmDecision(bool ok) { gLink.sendConfirm(ok); }
+static void onConfirmDecision(bool ok) {
+  gAiCountdownIntact = false;
+  gAiCountdownComplete = false;
+  gLink.sendConfirm(ok);
+}
 
 void setup() {
   // [TH] เริ่มพอร์ตดีบัก, ตั้งลิงก์ UART ไปคอนโทรลเลอร์, เริ่ม UI แล้วทักทายขอค่าตั้งค่า/สถานะ
@@ -732,11 +752,24 @@ void loop() {
     //      นี้ไม่ active อีกแล้วคือสิ่งที่ uiShowConfirm อ่านว่า "เพิ่งเข้าสถานะรอยืนยัน" พอดี uiTarget มีค่า
     //      pendingTargetReps ของคอนโทรลเลอร์อยู่แล้วตอน phase == รอยืนยัน (ดู target() ใน session.h)
     //      ซึ่งตรงกับสิ่งที่ uiShowConfirm ใช้เป็นค่าตั้งต้น/ค่าสะท้อนกลับพอดี
-    if (uiPhase == Phase::Confirm && gLinkUp) uiShowConfirm(uiTarget, gLast, gLinkUp);
+    if (uiPhase == Phase::Confirm && gLinkUp) {
+      uiShowConfirm(uiTarget, gLast, gLinkUp);
+      if (gAiCountdownIntact && uiVisibleAiCountdown() == 5 && !gAiCountdownShownAt)
+        gAiCountdownShownAt = now | 1u;
+    }
   }
-  if (now - lastPing >= 1000) {  // keep the controller's UART watchdog fed — ส่ง ping เลี้ยงตัวเฝ้าระวังของคอนโทรลเลอร์
+  bool direct = uiAiDirect();
+  uint8_t shown = uiVisibleAiCountdown();
+  // Give the operator time to see the countdown even if UART frames arrived
+  // in a burst after the display loop had stalled.
+  bool hadTimeToCancel = gAiCountdownShownAt && (int32_t)(now - gAiCountdownShownAt) >= 4000;
+  uint32_t ready = direct && gLinkUp && shown && gAiCountdownComplete && hadTimeToCancel &&
+                           (int32_t)(now - gAiCountdownReceived) < 1000
+                       ? gAiCountdownId
+                       : 0;
+  if (now - lastPing >= (ready ? 250u : 1000u)) {
     lastPing = now;
-    gLink.sendPing(uiAiDirect());  // carries the AI start mode — พ่วงโหมดเริ่มของ AI
+    gLink.sendPing(direct, ready);
   }
   // Re-ask for settings if the controller was not listening at our boot (it may
   // power up later, or the cable may be reconnected).

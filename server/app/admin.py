@@ -24,16 +24,18 @@ Authorization token.
 import json
 import logging
 import os
+import re
 import secrets
 import subprocess
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
+from urllib import request as http
 
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from . import voice
+from .auth import via_tunnel
 
 router = APIRouter(prefix="/api/admin")
 log = logging.getLogger("uvicorn.error")
@@ -59,14 +61,45 @@ def _git(*args: str, timeout: int = 10) -> subprocess.CompletedProcess:
 
 
 def latest_release(fetch: bool = True) -> str | None:
-    """Newest v1.2.3 tag, after fetching tags from origin. None if there is none."""
+    """Newest published release from the GitHub origin, with its tag present locally."""
     try:
-        if fetch:
-            _git("fetch", "--quiet", "--tags", "origin", timeout=60)
-        out = _git("tag", "--list", "v*.*.*", "--sort=-v:refname").stdout.split()
-    except (OSError, subprocess.SubprocessError):
+        origin = _git("remote", "get-url", "origin")
+        match = re.fullmatch(
+            r"(?:https://github\.com/|git@github\.com:|ssh://git@github\.com/)"
+            r"([\w.-]+/[\w.-]+?)(?:\.git)?/?",
+            origin.stdout.strip(),
+            flags=re.ASCII,
+        )
+        if origin.returncode or not match:
+            return None
+        url = f"https://api.github.com/repos/{match[1]}/releases/latest"
+        request = http.Request(url, headers={"Accept": "application/vnd.github+json"})
+        with http.urlopen(request, timeout=10) as response:
+            result = json.loads(response.read(1024 * 1024))
+        if not isinstance(result, dict):
+            return None
+        tag = result.get("tag_name")
+        if not isinstance(tag, str) or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
+            return None
+        assets = result.get("assets")
+        if not isinstance(assets, list):
+            return None
+        uploaded = {
+            asset["name"]
+            for asset in assets
+            if isinstance(asset, dict)
+            and isinstance(asset.get("name"), str)
+            and asset.get("state") == "uploaded"
+        }
+        if not {"manifest.json", "manifest.sig"} <= uploaded:
+            return None
+        if fetch and _git("fetch", "--quiet", "--tags", "origin", timeout=60).returncode:
+            return None
+        if _git("rev-parse", "--verify", f"refs/tags/{tag}^{{commit}}").returncode:
+            return None
+    except (OSError, ValueError, subprocess.SubprocessError):
         return None
-    return out[0] if out else None
+    return tag
 
 
 def has_commit(ref: str) -> bool:
@@ -93,16 +126,6 @@ def _read(path: Path) -> dict | None:
         return None
 
 
-def busy(service) -> bool:
-    """A session or start in progress, or an open voice conversation: the
-    after-session check-in opens just as the session ends, and an update then
-    would cut the call before the pain answer is saved.
-    [TH] มีรอบหรือคำสั่งเริ่มค้างอยู่ หรือมีบทสนทนาเสียงเปิดอยู่ การถามอาการหลังจบรอบเริ่มตอนรอบเพิ่งจบพอดี
-         ถ้าอัปเดตตอนนั้นสายจะหลุดก่อนบันทึกคำตอบเรื่องความปวด
-    """
-    return bool(voice._open) or service.busy()
-
-
 def pending_request() -> dict | None:
     return _read(REQUEST_FILE)
 
@@ -117,7 +140,12 @@ def request_update(ref: str, by: str) -> dict:
         "by": by,
         "requestedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    REQUEST_FILE.write_text(json.dumps(body), encoding="utf-8")
+    staged = REQUEST_FILE.with_suffix(".tmp")
+    try:
+        staged.write_text(json.dumps(body), encoding="utf-8")
+        staged.replace(REQUEST_FILE)
+    finally:
+        staged.unlink(missing_ok=True)
     log.info("[UPDATE] requested ref=%s by=%s", ref, by)
     return body
 
@@ -160,7 +188,8 @@ def update(request: Request, body: UpdateBody | None = None):
         raise HTTPException(
             503, "server was not started by update-server.cmd, so nothing would run the update"
         )
-    if busy(request.app.state.service):
+    service = request.app.state.service
+    if service.busy():
         raise HTTPException(409, "a session or voice conversation is running; update after it ends")
     if pending_request():
         raise HTTPException(409, "an update is already waiting to run")
@@ -172,21 +201,40 @@ def update(request: Request, body: UpdateBody | None = None):
             raise HTTPException(409, f"{ref} is not on main yet")
     else:
         ref = "origin/main"
-    # A person asked, so a release that failed before may be tried again.
-    FAILED_FILE.unlink(missing_ok=True)
-    return request_update(ref, "admin")
+    def schedule():
+        # A person asked, so a release that failed before may be tried again.
+        FAILED_FILE.unlink(missing_ok=True)
+        return request_update(ref, "admin")
+
+    queued = service.schedule_update(schedule)
+    if queued is None:
+        raise HTTPException(409, "the server is busy or an update is already waiting")
+    return queued
+
+
+@router.get("/update/ready", include_in_schema=False)
+def update_ready(request: Request):
+    # A panel start is independent of the server and can arrive after the request.
+    if (
+        request.client is None
+        or request.client.host not in ("127.0.0.1", "::1")
+        or via_tunnel(request.headers)
+    ):
+        raise HTTPException(404)
+    return {"ready": bool(pending_request()) and not request.app.state.service.busy()}
 
 
 def auto_update_once(service) -> str | None:
     """One hourly check: request the newest release if HEAD lacks it and all is idle."""
-    if pending_request() or busy(service):
+    if pending_request() or service.busy():
         return None
     release = latest_release()
     if release is None or has_commit(release) or not on_main(release):
         return None
     if (failed_update() or {}).get("ref") == release:
         return None
-    request_update(release, "auto")
+    if service.schedule_update(lambda: request_update(release, "auto")) is None:
+        return None
     return release
 
 

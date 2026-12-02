@@ -170,4 +170,5 @@ void uiMicLevel(uint8_t peak);
 // [TH] โหมดเริ่มของ AI สวิตช์ถูกอ่านทุกครั้งที่ส่ง ping ตัวเลขนับถอยหลังมากับข้อความสถานะ
 //      และแสดงบนหน้ายืนยันขณะที่ยังไม่เป็นศูนย์
 bool uiAiDirect();
+uint8_t uiVisibleAiCountdown();
 void uiSetAiCountdown(uint8_t sec);

@@ -2264,6 +2264,9 @@ void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool link
 
 void uiSetAiCountdown(uint8_t sec) { aiCountdown = sec; }
 bool uiAiDirect() { return aiDirect; }
+uint8_t uiVisibleAiCountdown() {
+  return confirmScreenActive() && confirmLastSecsShown > 1000 ? confirmLastSecsShown - 1000 : 0;
+}
 
 bool uiSettingsOpen() { return scrSettings && settingsScreenOpen(); }
 

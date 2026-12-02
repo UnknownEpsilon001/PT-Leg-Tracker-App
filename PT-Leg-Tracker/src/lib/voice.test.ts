@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest'
-import { addTranscript, closeBubbles, floatToPcm16, pcm16ToFloat, voiceUrl } from './voice'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { addTranscript, closeBubbles, floatToPcm16, pcm16ToFloat, voiceUrl, VoiceSession } from './voice'
 
 describe('voiceUrl', () => {
   it('turns the server URL into a WebSocket URL for the device', () => {
@@ -54,5 +54,70 @@ describe('addTranscript', () => {
   it('starts a new bubble after the turn closed, even for the same speaker', () => {
     const list = addTranscript(closeBubbles(addTranscript([], 'ai', 'หนึ่ง')), 'ai', 'สอง')
     expect(list.map((b) => b.text)).toEqual(['หนึ่ง', 'สอง'])
+  })
+})
+
+describe('VoiceSession startup', () => {
+  const url = 'wss://example.test/api/voice'
+
+  afterEach(() => {
+    vi.restoreAllMocks()
+    vi.unstubAllGlobals()
+  })
+
+  function callbacks() {
+    return { status: vi.fn(), bubbles: vi.fn(), error: vi.fn() }
+  }
+
+  it('releases the mic if permission arrives after the user ends the conversation', async () => {
+    const stop = vi.fn()
+    type TestStream = { getTracks: () => { stop: typeof stop }[] }
+    let grantPermission!: (stream: TestStream) => void
+    const permission = new Promise<TestStream>((resolve) => {
+      grantPermission = resolve
+    })
+    const audioContext = vi.fn()
+    vi.stubGlobal('navigator', { mediaDevices: { getUserMedia: () => permission } })
+    vi.stubGlobal('AudioContext', audioContext)
+    const cb = callbacks()
+    const voice = new VoiceSession(url, cb)
+
+    const start = voice.start()
+    voice.stop()
+    grantPermission({ getTracks: () => [{ stop }] })
+    await start
+
+    expect(stop).toHaveBeenCalledOnce()
+    expect(audioContext).not.toHaveBeenCalled()
+    expect(cb.status.mock.calls).toEqual([['connecting'], ['closed']])
+    expect(cb.error).not.toHaveBeenCalled()
+  })
+
+  it('frees the mic and both contexts if the worklet cannot load', async () => {
+    const stop = vi.fn()
+    const close = vi.fn().mockResolvedValue(undefined)
+    const socket = vi.fn()
+    const revoke = vi.spyOn(URL, 'revokeObjectURL')
+    vi.stubGlobal('navigator', {
+      mediaDevices: { getUserMedia: async () => ({ getTracks: () => [{ stop }] }) },
+    })
+    vi.stubGlobal(
+      'AudioContext',
+      class {
+        audioWorklet = { addModule: vi.fn().mockRejectedValue(new Error('worklet unavailable')) }
+        close = close
+      },
+    )
+    vi.stubGlobal('WebSocket', socket)
+    const cb = callbacks()
+
+    await new VoiceSession(url, cb).start()
+
+    expect(stop).toHaveBeenCalledOnce()
+    expect(close).toHaveBeenCalledTimes(2)
+    expect(revoke).toHaveBeenCalledOnce()
+    expect(socket).not.toHaveBeenCalled()
+    expect(cb.error).toHaveBeenCalledWith('connect')
+    expect(cb.status).toHaveBeenLastCalledWith('closed')
   })
 })

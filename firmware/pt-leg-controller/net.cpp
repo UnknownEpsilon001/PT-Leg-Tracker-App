@@ -188,7 +188,7 @@ static int httpPollCommand(const String& url) {
         // [TH] คำตอบแรกหลังเปิดเครื่องอาจเป็น start ที่รับไปก่อนรีเซ็ต ถ้าทำตามขาจะขยับเองหลังไฟกระพริบ
         //      จึงข้าม start นั้นครั้งเดียว ส่วน stop ยังทำตาม
         static bool firstAnswer = true;
-        if (firstAnswer && cmd == "start") {
+        if (firstAnswer && (cmd == "start" || cmd == "voice_start")) {
           Serial.println("net: start pending at boot, skipped - send it again");
           cmd = "";
         }

@@ -10,9 +10,9 @@ const KEY = 'settings'
 // [TH] ค่าตั้งต้น ใช้เมื่อยังไม่เคยบันทึก หรือเติมฟิลด์ที่ขาดจากข้อมูลเดิม
 export const DEFAULTS: Settings = {
   fontLarge: false,
-  // The project's current server. A saved empty value also falls back to it.
-  // [TH] เซิร์ฟเวอร์ปัจจุบันของโครงการ ถ้าค่าที่บันทึกไว้ว่างก็ใช้ค่านี้
-  serverUrl: 'https://med-flex-server-audio-room.tail325fc2.ts.net',
+  // Set the LAN or Cloudflare URL in Settings.
+  // [TH] ใส่ URL ในเครือข่ายท้องถิ่นหรือ Cloudflare ที่หน้าตั้งค่า
+  serverUrl: '',
   deviceCode: 'default',
   apiToken: '',
   lastSync: null,
@@ -25,7 +25,7 @@ export const useSettingsStore = defineStore('settings', () => {
 
   async function hydrate() {
     const saved = await loadJson<Partial<Settings>>(KEY, {})
-    if (!saved.serverUrl) delete saved.serverUrl
+    if (typeof saved.serverUrl !== 'string') delete saved.serverUrl
     settings.value = { ...DEFAULTS, ...saved }
     setApiToken(settings.value.apiToken)
   }

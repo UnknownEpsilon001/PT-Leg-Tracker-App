@@ -34,6 +34,10 @@ function startTalk() {
   bubbles.value = []
   error.value = ''
   panelOpen.value = true
+  if (!settings.settings.serverUrl.trim()) {
+    error.value = 'ตั้งค่าที่อยู่เซิร์ฟเวอร์ก่อนใช้ผู้ช่วย AI'
+    return
+  }
   // Only the newest conversation may touch the panel: an old one still
   // closing would otherwise mark the new one as ended.
   // [TH] ให้เฉพาะบทสนทนาล่าสุดอัปเดตแผงได้ บทสนทนาเก่าที่กำลังปิดจะได้ไม่ไปทำให้บทใหม่ดูเหมือนจบแล้ว

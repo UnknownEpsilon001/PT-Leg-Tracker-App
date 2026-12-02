@@ -8,6 +8,7 @@
 import functools
 import threading
 import time
+from collections.abc import Callable
 from datetime import datetime, timedelta, timezone
 
 from . import db
@@ -57,6 +58,8 @@ class SessionService:
         self._now = now
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceState] = {}
+        self._voice_devices: set[str] = set()
+        self._update_pending = False
 
     def _device(self, device_id: str) -> DeviceState:
         dev = self._devices.get(device_id)
@@ -294,6 +297,8 @@ class SessionService:
     ) -> None:
         # [TH] แอปสั่งเริ่ม: กันซ้ำหลายทาง (มีเซสชันเปิดอยู่ / คำสั่งค้าง / start กำลังไปถึงอุปกรณ์)
         #      ผู้ช่วยเสียงใช้ฟังก์ชันเดียวกันด้วย command="voice_start"
+        if self._update_pending:
+            raise ConflictError("server update pending")
         self._auto_close_if_silent(device_id)
         dev = self._device(device_id)
         if db.get_open_session(device_id) is not None:
@@ -375,12 +380,40 @@ class SessionService:
         [TH] จริงเมื่อการอัปเดตเซิร์ฟเวอร์จะขัดงานที่ทำอยู่: มีคำสั่งเริ่มกำลังไปที่เครื่อง
              หรือมีเซสชันเปิดอยู่บนเครื่องที่ยังออนไลน์ เซสชันค้างของเครื่องที่เงียบไปไม่นับ
         """
+        if self._voice_devices:
+            return True
         for dev in self._devices.values():
             if dev.start_pending() or dev.start_in_flight():
+                return True
+            if dev.device_online() and dev.live_state == "running":
                 return True
         return any(
             self._device(device_id).device_online() for device_id in db.open_session_devices()
         )
+
+    @_locked
+    def open_voice(self, device_id: str, limit: int) -> bool:
+        if (
+            self._update_pending
+            or device_id in self._voice_devices
+            or len(self._voice_devices) >= limit
+        ):
+            return False
+        self._voice_devices.add(device_id)
+        return True
+
+    @_locked
+    def close_voice(self, device_id: str) -> None:
+        self._voice_devices.discard(device_id)
+
+    @_locked
+    def schedule_update(self, write_request: Callable[[], dict]) -> dict | None:
+        # Reserve the restart under the same lock used by remote starts and voice calls.
+        if self._update_pending or self.busy():
+            return None
+        request = write_request()
+        self._update_pending = True
+        return request
 
     @_locked
     def report_pain(

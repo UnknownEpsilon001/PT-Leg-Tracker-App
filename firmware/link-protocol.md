@@ -134,11 +134,14 @@ discarded as repeats.
   no server address set it drops the message.
 - `{"t":"hello"}` — CYD boot; asks the controller for current settings + state.
 - `{"t":"ping"}` — 1 Hz keepalive that feeds the controller's UART watchdog.
-  It carries `"ai":true` while the settings screen's **AI ทำงานทันที** toggle is
-  on ("AI starts directly"); absent means confirm with the button. The toggle
-  lives in the CYD's RAM, so every CYD boot clears it, and the controller only
-  mirrors the latest ping. Riding the ping instead of an acknowledged message
-  means a controller reboot picks the mode up again within a second.
+  It carries `"direct":true` while **AI ทำงานทันที** ("AI starts directly") is on.
+  The controller advertises a countdown ID in the `state` message's
+  `autoStart` field and sends `cd` with the seconds remaining. Once the
+  deadline passes, it briefly sends the same ID with `cd` absent. The display
+  echoes that ID as `autoReady` only if it showed the countdown from the
+  start and still has the confirmation screen open. With a missing reply the
+  controller cancels. A pair running mixed firmware versions uses manual
+  confirmation.
 - `{"t":"mic","on":bool}` — the settings screen's mic meter. `on:true` is
   re-sent every second while the screen is open, and `on:false` goes once when
   it closes. A board with the mic streams `miclevel` while the last `on:true`

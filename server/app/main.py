@@ -14,7 +14,7 @@ from fastapi.responses import JSONResponse
 
 from .admin import router as admin_router
 from .admin import start_auto_update
-from .auth import authorized
+from .auth import authorized, hide_request_queries
 from .routes_app import pain_router
 from .routes_app import router as app_router
 from .routes_device import router as device_router
@@ -56,6 +56,7 @@ def build_info() -> dict[str, str]:
 
 def create_app(service: SessionService | None = None, voice_connect=None) -> FastAPI:
     load_env()
+    hide_request_queries()
 
     @asynccontextmanager
     async def lifespan(app: FastAPI):

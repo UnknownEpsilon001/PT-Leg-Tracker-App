@@ -116,13 +116,12 @@ function Write-UpdateFailed([string]$ref) {
 }
 
 function Invoke-RequestedUpdate($run) {
-    $ref = 'origin/main'
-    try { $ref = (Get-Content -Raw -LiteralPath $updateRequest | ConvertFrom-Json).ref } catch { }
-    Remove-Item -LiteralPath $updateRequest -ErrorAction SilentlyContinue
+    $ref = (Get-Content -Raw -LiteralPath $updateRequest | ConvertFrom-Json -ErrorAction Stop).ref
     Write-Host ''
     Write-Host "update requested ($ref): stopping the server to install it" -ForegroundColor Cyan
     Stop-Process -Id $run.Process.Id -Force
-    $run.Process.WaitForExit(10000) | Out-Null
+    if (-not $run.Process.WaitForExit(10000)) { throw 'The server did not stop for the update.' }
+    Remove-Item -LiteralPath $updateRequest -ErrorAction SilentlyContinue
     $before = (git -C $repoDir rev-parse HEAD).Trim()
     $updater = Join-Path $PSScriptRoot 'update-server.ps1'
     & powershell -NoProfile -ExecutionPolicy Bypass -File $updater -Port $Port -Ref $ref -SkipStart
@@ -185,9 +184,17 @@ try {
         while (-not $run.Process.HasExited) {
             Start-Sleep -Seconds 1
             if (Test-Path -LiteralPath $updateRequest) {
-                Invoke-RequestedUpdate $run
-                $updated = $true
-                break
+                $ready = $false
+                try {
+                    $ready = (Invoke-RestMethod "$base/api/admin/update/ready" -TimeoutSec 2).ready
+                } catch {
+                    # The watchdog below handles an unresponsive server.
+                }
+                if ($ready) {
+                    Invoke-RequestedUpdate $run
+                    $updated = $true
+                    break
+                }
             }
             if (Test-Path $run.LogFile) {
                 $all = @(Get-Content $run.LogFile)

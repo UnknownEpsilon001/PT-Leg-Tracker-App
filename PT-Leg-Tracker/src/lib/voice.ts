@@ -109,32 +109,49 @@ export class VoiceSession {
   ) {}
 
   async start(): Promise<void> {
+    if (this.closed) return
     this.cb.status('connecting')
+    let stream: MediaStream
     try {
-      this.stream = await navigator.mediaDevices.getUserMedia({
+      stream = await navigator.mediaDevices.getUserMedia({
         audio: { echoCancellation: true, noiseSuppression: true, channelCount: 1 },
       })
     } catch {
       this.fail('mic')
       return
     }
-    // A 16 kHz context makes the browser resample the mic for us.
-    // [TH] ใช้ AudioContext 16 kHz ให้เบราว์เซอร์แปลงอัตราสุ่มของไมค์ให้เอง
-    this.micCtx = new AudioContext({ sampleRate: MIC_RATE })
-    this.playCtx = new AudioContext({ sampleRate: PLAY_RATE })
-    const blobUrl = URL.createObjectURL(new Blob([TAP_WORKLET], { type: 'text/javascript' }))
-    await this.micCtx.audioWorklet.addModule(blobUrl)
-    URL.revokeObjectURL(blobUrl)
-    const tap = new AudioWorkletNode(this.micCtx, 'pcm-tap')
-    tap.port.onmessage = (e: MessageEvent<Float32Array>) => this.onMic(e.data)
-    this.micCtx.createMediaStreamSource(this.stream).connect(tap)
+    if (this.closed) {
+      stream.getTracks().forEach((track) => track.stop())
+      return
+    }
+    this.stream = stream
 
-    this.ws = new WebSocket(this.url)
-    this.ws.binaryType = 'arraybuffer'
-    this.ws.onmessage = (e) => this.onMessage(e.data)
-    this.ws.onclose = () => {
-      if (!this.ready) this.fail('connect')
-      else this.stop()
+    try {
+      // A 16 kHz context makes the browser resample the mic for us.
+      // [TH] ใช้ AudioContext 16 kHz ให้เบราว์เซอร์แปลงอัตราสุ่มของไมค์ให้เอง
+      this.micCtx = new AudioContext({ sampleRate: MIC_RATE })
+      this.playCtx = new AudioContext({ sampleRate: PLAY_RATE })
+      const blobUrl = URL.createObjectURL(new Blob([TAP_WORKLET], { type: 'text/javascript' }))
+      try {
+        await this.micCtx.audioWorklet.addModule(blobUrl)
+      } finally {
+        URL.revokeObjectURL(blobUrl)
+      }
+      if (this.closed) return
+
+      const tap = new AudioWorkletNode(this.micCtx, 'pcm-tap')
+      tap.port.onmessage = (e: MessageEvent<Float32Array>) => this.onMic(e.data)
+      this.micCtx.createMediaStreamSource(stream).connect(tap)
+
+      this.ws = new WebSocket(this.url)
+      this.ws.binaryType = 'arraybuffer'
+      this.ws.onmessage = (e) => this.onMessage(e.data)
+      this.ws.onclose = () => {
+        if (!this.ready) this.fail('connect')
+        else this.stop()
+      }
+    } catch {
+      this.fail('connect')
     }
   }
 
@@ -143,8 +160,10 @@ export class VoiceSession {
     if (this.closed) return
     this.closed = true
     clearInterval(this.timer)
-    if (this.ws?.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'end' }))
-    this.ws?.close()
+    if (this.ws) {
+      if (this.ws.readyState === WebSocket.OPEN) this.ws.send(JSON.stringify({ type: 'end' }))
+      this.ws.close()
+    }
     this.stream?.getTracks().forEach((t) => t.stop())
     void this.micCtx?.close()
     void this.playCtx?.close()
@@ -180,6 +199,7 @@ export class VoiceSession {
   }
 
   private onMessage(data: ArrayBuffer | string): void {
+    if (this.closed) return
     if (typeof data !== 'string') {
       this.play(data)
       return

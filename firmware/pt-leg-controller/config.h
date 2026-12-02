@@ -247,7 +247,7 @@
 #define DEFAULT_DEVICE_CODE "default"
 // The project's current server, used when no URL is saved. Same as the app default.
 // [TH] เซิร์ฟเวอร์ปัจจุบันของโครงการ ใช้เมื่อไม่ได้บันทึก URL ไว้ ตรงกับค่าตั้งต้นของแอป
-#define DEFAULT_SERVER_URL "https://med-flex-server-audio-room.tail325fc2.ts.net"
+#define DEFAULT_SERVER_URL ""  // Set the server PC LAN address on the display.
 
 // safety cap: max time a stroke (LIFT/LOWER/SAFE-LOWER) may drive before FAULT
 // [TH] เพดานความปลอดภัย: เวลาสูงสุดที่มอเตอร์วิ่งได้ต่อจังหวะก่อนขึ้นสถานะ FAULT

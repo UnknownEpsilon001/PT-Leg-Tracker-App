@@ -1,6 +1,8 @@
 # [TH] เทสการอัปเดตเซิร์ฟเวอร์จากระยะไกล: กุญแจแอดมิน ไม่อัปเดตระหว่างมีเซสชัน และการตรวจรีลีสทุกชั่วโมง
 # Remote server update: the admin key, no update during a session, the hourly release check.
+import io
 import json
+import subprocess
 
 import pytest
 from fastapi.testclient import TestClient
@@ -136,8 +138,62 @@ def test_tag_not_on_main_is_never_installed(env, client, service, monkeypatch):
     assert not env.exists()
 
 
-def test_no_update_while_a_voice_call_is_open(env, client, service, monkeypatch):
-    monkeypatch.setattr(admin.voice, "_open", {"d1"})
+def test_no_update_while_a_voice_call_is_open(env, client, service):
+    assert service.open_voice("d1", 1)
     assert client.post("/api/admin/update", headers=KEY).status_code == 409
     assert admin.auto_update_once(service) is None
     assert not env.exists()
+
+
+def test_pending_update_blocks_new_remote_starts_and_voice(env, client, service):
+    assert client.post("/api/admin/update", headers=KEY).status_code == 202
+    assert client.post("/api/sessions/start").status_code == 409
+    assert not service.open_voice("default", 1)
+
+
+def test_supervisor_waits_if_device_starts_at_panel(env, client, service):
+    local = TestClient(create_app(service=service), client=("127.0.0.1", 50400))
+    assert client.get("/api/admin/update/ready").status_code == 404
+    assert local.get("/api/admin/update/ready").json() == {"ready": False}
+    assert local.post("/api/admin/update", headers=KEY).status_code == 202
+    assert local.get("/api/admin/update/ready").json() == {"ready": True}
+    # A running heartbeat can be the first thing we hear from the controller.
+    service.handle_heartbeat("running", 1, 0)
+    assert local.get("/api/admin/update/ready").json() == {"ready": False}
+    service.handle_heartbeat("idle", 0, 0)
+    assert local.get("/api/admin/update/ready").json() == {"ready": True}
+
+
+def test_auto_update_rechecks_after_fetching_tags(env, service, monkeypatch):
+    def fetch(fetch=True):
+        assert service.open_voice("default", 1)
+        return "v1.2.0"
+
+    monkeypatch.setattr(admin, "latest_release", fetch)
+    assert admin.auto_update_once(service) is None
+    assert not env.exists()
+
+
+@pytest.mark.parametrize("has_signature", [False, True])
+def test_release_discovery_requires_published_assets(monkeypatch, has_signature):
+    calls = []
+
+    def git(*args, timeout=10):
+        calls.append(args)
+        origin = "https://github.com/example/project.git\n" if args[0] == "remote" else ""
+        return subprocess.CompletedProcess(args, 0, stdout=origin)
+
+    def release(request, timeout):
+        assert request.full_url == "https://api.github.com/repos/example/project/releases/latest"
+        assets = [{"name": "manifest.json", "state": "uploaded"}]
+        if has_signature:
+            assets.append({"name": "manifest.sig", "state": "uploaded"})
+        return io.BytesIO(json.dumps({"tag_name": "v1.2.0", "assets": assets}).encode())
+
+    monkeypatch.setattr(admin, "_git", git)
+    monkeypatch.setattr(admin.http, "urlopen", release)
+    assert admin.latest_release() == ("v1.2.0" if has_signature else None)
+    if has_signature:
+        assert ("rev-parse", "--verify", "refs/tags/v1.2.0^{commit}") in calls
+    else:
+        assert calls == [("remote", "get-url", "origin")]

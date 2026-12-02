@@ -387,7 +387,6 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
 # [TH] เซิร์ฟเวอร์ไม่มีการล็อกอิน ใครเข้าถึงได้ก็เปิดบทสนทนาและใช้เครดิตคีย์ Gemini ได้
 #      จึงจำกัดไว้ที่หนึ่งบทสนทนาต่ออุปกรณ์ และรวมไม่เกิน MAX_CONVERSATIONS
 MAX_CONVERSATIONS = 4
-_open: set[str] = set()
 
 
 def checkin_message(summary: dict | None) -> str:
@@ -427,15 +426,15 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
         await ws.close(code=1008)
         return
     await ws.accept()
-    if deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
+    service = ws.app.state.service
+    if not service.open_voice(deviceId, MAX_CONVERSATIONS):
         await ws.send_json({"type": "error", "code": "busy"})
         await ws.close()
         return
-    _open.add(deviceId)
     try:
         await _converse(ws, deviceId, checkin)
     finally:
-        _open.discard(deviceId)
+        service.close_voice(deviceId)
 
 
 async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:

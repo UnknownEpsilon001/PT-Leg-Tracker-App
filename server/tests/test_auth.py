@@ -1,5 +1,7 @@
 # [TH] เทสการตรวจโทเคนของคำขอที่มาทาง Cloudflare tunnel
 # Token check for requests that come through the Cloudflare tunnel.
+import logging
+
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -8,6 +10,19 @@ from app.main import create_app
 from app.service import SessionService
 
 TUNNEL = {"CF-Connecting-IP": "203.0.113.9"}
+
+
+def test_server_logs_drop_query_strings(client, caplog):
+    caplog.set_level(logging.INFO)
+    logging.getLogger("uvicorn.error").info(
+        '%s - "WebSocket %s" [accepted]', "127.0.0.1", "/api/voice?token=dummy-secret"
+    )
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d', "127.0.0.1", "GET", "/api/version?token=dummy-secret", "1.1", 200
+    )
+    assert "/api/voice" in caplog.text
+    assert "/api/version" in caplog.text
+    assert "dummy-secret" not in caplog.text
 
 
 @pytest.fixture

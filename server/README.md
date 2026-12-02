@@ -67,6 +67,12 @@ Command-line options:
 .\update-server.cmd -SkipPull -SkipStart  # setup/test only
 ```
 
+Server-only mode checks for published GitHub releases containing the signed
+manifest. Set `PTLT_AUTO_UPDATE=0` to disable the hourly check. A pending update
+pauses new app-start commands and voice calls. The supervisor checks for a
+running device session again before stopping the server. Restart an existing
+supervisor window after upgrading to pick up changes to its script.
+
 ## Run
 
 One-shot dev launcher (server in a new window + interactive mock ESP32 in this

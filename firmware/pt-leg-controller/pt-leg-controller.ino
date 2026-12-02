@@ -580,17 +580,23 @@ static void onLinkConfirm(bool ok) {
 //      ในโหมด "AI ทำงานทันที" (สวิตช์บนจอ) หน้านั้นจะนับถอยหลังแล้วยืนยันเอง ทางออกจากหน้ายืนยันทุกทางยังใช้ได้ระหว่างนับ
 //      คือ ยกเลิก, STOP, คำสั่งหยุดจากเซิร์ฟเวอร์ ("หยุด") และปุ่มหยุดฉุกเฉิน ส่วน START ระหว่างนับจะยืนยันทันทีเหมือนเดิม
 static constexpr uint32_t AI_COUNTDOWN_MS = 5000;
+static constexpr uint32_t AI_READY_TIMEOUT_MS = 1500;
 // A voice_start this soon after boot is one the board may have taken before a
 // reset, so it is dropped, the same way net.cpp drops a pending "start".
 // [TH] voice_start ที่มาเร็วขนาดนี้หลังเปิดเครื่องอาจเป็นคำสั่งก่อนรีเซ็ต จึงทิ้งไป แบบเดียวกับที่ net.cpp ทิ้ง start ที่ค้าง
 static constexpr uint32_t AI_BOOT_GUARD_MS = 10000;
 static bool gAiDirect = false;     // mirrors the CYD toggle via ping — ตามสวิตช์บนจอผ่าน ping
-static uint32_t gAutoConfirmAt = 0;  // 0 = no countdown running — 0 = ไม่ได้นับถอยหลัง
+static uint32_t gAutoConfirmAt = 0;  // also identifies the countdown on the UART
+static bool gAutoReady = false;
 
-static void onLinkPing(bool aiDirect) {
+static void onLinkPing(bool aiDirect, uint32_t autoReady) {
   if (aiDirect != gAiDirect)
     Serial.printf("voice: AI start mode -> %s\n", aiDirect ? "direct (countdown)" : "confirm");
   gAiDirect = aiDirect;
+  if (!aiDirect) gAutoConfirmAt = 0;  // stay in manual confirmation
+  int32_t elapsed = (int32_t)(millis() - gAutoConfirmAt);
+  gAutoReady = gAutoConfirmAt && autoReady == gAutoConfirmAt &&
+               elapsed >= 0 && elapsed < (int32_t)AI_READY_TIMEOUT_MS;
 }
 
 static void voiceStart(uint32_t now, bool linkUp) {
@@ -606,11 +612,12 @@ static void voiceStart(uint32_t now, bool linkUp) {
     // Getting out of a fault takes a person at the panel, never a voice.
     // [TH] การออกจากสถานะผิดพลาดต้องมีคนอยู่ที่หน้าปัด ไม่ใช่สั่งด้วยเสียง
     Serial.println("voice: start refused, machine is in FAULT - use the panel");
-  } else if (gSession.running() || gSession.confirming()) {
-    Serial.println("voice: start ignored, a session or confirm is already up");
+  } else if (gJogMode || gSession.running() || gSession.confirming()) {
+    Serial.println("voice: start ignored during jog, a session, or confirmation");
   } else {
     gSession.requestStart(now);
-    gAutoConfirmAt = gAiDirect ? now + AI_COUNTDOWN_MS : 0;
+    gAutoReady = false;
+    gAutoConfirmAt = gAiDirect ? (now + AI_COUNTDOWN_MS) | 1u : 0;
     Serial.printf("voice: confirm opened%s\n", gAiDirect ? ", auto-start in 5 s" : "");
   }
 }
@@ -1033,26 +1040,6 @@ void loop() {
     //      ทั้งที่การยกเลิกหน้ายืนยันไม่เคยตั้งใจให้ล้างค่าตั้งแต่แรก
     if (pressStop && gSession.confirming()) gSession.cancelConfirm(now);
     else if (pressStop) gSession.requestStop(now);
-    // The AI countdown: confirm when it runs out, forget it once Confirm has
-    // been left any other way (cancelled, confirmed, expired, stopped).
-    // [TH] การนับถอยหลังของ AI: ยืนยันเมื่อหมดเวลา และลืมไปเมื่อออกจากหน้ายืนยันด้วยทางอื่นแล้ว
-    // A lost display link drops the mode back to confirm-with-button, and a
-    // countdown nobody can see or cancel any more is cancelled, never finished.
-    // [TH] ลิงก์จอหลุดให้กลับเป็นโหมดยืนยันด้วยปุ่ม และการนับถอยหลังที่ไม่มีใครเห็นหรือยกเลิกได้แล้วจะถูกยกเลิก ไม่ปล่อยให้นับจบ
-    if (!linkUp) gAiDirect = false;
-    if (gAutoConfirmAt) {
-      if (!gSession.confirming()) {
-        gAutoConfirmAt = 0;
-      } else if (!linkUp) {
-        gAutoConfirmAt = 0;
-        Serial.println("voice: display link lost, countdown cancelled");
-        gSession.cancelConfirm(now);
-      } else if ((int32_t)(now - gAutoConfirmAt) >= 0) {
-        gAutoConfirmAt = 0;
-        Serial.println("voice: countdown done, starting");
-        gSession.confirmStart(now);
-      }
-    }
     applyActuator();
   }
   actuatorTick(now);
@@ -1185,7 +1172,7 @@ void loop() {
     gSession.requestStop(now);
 
   static uint32_t lastPoll = 0, lastHb = 0, lastState = 0;
-  if (now - lastPoll >= 1000) {  // [TH] ดึงคำสั่งจากเซิร์ฟเวอร์ทุก 1 วินาที
+  if (gAutoReady || now - lastPoll >= 1000) {  // Check for STOP again before auto-start.
     lastPoll = now;
     int16_t wantTarget = -1;
     NetTimings wantTimings{0, 0, 0, 0, 0};
@@ -1362,6 +1349,27 @@ void loop() {
       voiceStart(now, linkUp);
     }
   }
+  // Process display Cancel and network Stop before accepting the display's
+  // readiness reply. Elapsed time alone never authorizes movement.
+  uint32_t autoNow = millis();
+  uint32_t displayRx = gLink.lastRxMs();
+  bool displayAlive = displayRx && (int32_t)(autoNow - displayRx) <= 2000;
+  if (!displayAlive) gAiDirect = false;
+  if (gAutoConfirmAt) {
+    int32_t elapsed = (int32_t)(autoNow - gAutoConfirmAt);
+    if (!gSession.confirming()) {
+      gAutoConfirmAt = 0;
+    } else if (!displayAlive || elapsed >= (int32_t)AI_READY_TIMEOUT_MS) {
+      gAutoConfirmAt = 0;
+      Serial.println("voice: display readiness missing, countdown cancelled");
+      gSession.cancelConfirm(now);
+    } else if (gAutoReady && elapsed >= 0) {
+      gAutoConfirmAt = 0;
+      Serial.println("voice: display confirmed countdown, starting");
+      gSession.confirmStart(now);
+    }
+  }
+  if (!gAutoConfirmAt) gAutoReady = false;
   // [TH] ส่งสัญญาณชีพถี่ขึ้นตอนทำงาน (ทุก 1 วิ) และห่างตอนว่าง (ทุก 5 วิ)
   uint32_t hbInterval = gSession.running() ? 1000 : 5000;
   if (now - lastHb >= hbInterval) {
@@ -1473,7 +1481,8 @@ void loop() {
     lastState = now;
     LinkState st{gSession.running(), (int)gSession.phase(), gSession.elapsedSec(now),
                  gSession.reps(), gSession.target(), netWifiUp(), netServerUp(), gJogMode,
-                 clockNow(), countdownSec(now)};
+                 clockNow(), countdownSec(now),
+                 gSession.confirming() ? gAutoConfirmAt : 0};
 #if LOOP_DEBUG
     LD_START(st);
 #endif

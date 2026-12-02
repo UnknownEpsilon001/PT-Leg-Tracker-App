@@ -132,7 +132,15 @@ fetch('media/media.json')
 function showMedia(media) {
   const videos = Array.isArray(media.videos) ? media.videos : []
   if (videos.length) showVideos(videos)
-  if (typeof media.apk === 'string' && media.apk) showApk(`media/${media.apk}`)
+  if (typeof media.apk === 'string' && media.apk) {
+    const path = `media/${media.apk}`
+    fetch(path, { method: 'HEAD' })
+      .then((res) => {
+        // Static hosts can serve index.html for an APK that was never uploaded.
+        if (res.ok && !res.headers.get('content-type')?.includes('text/html')) showApk(path)
+      })
+      .catch(() => {}) // Keep the download disabled when the asset is unavailable.
+  }
 }
 
 function showVideos(videos) {

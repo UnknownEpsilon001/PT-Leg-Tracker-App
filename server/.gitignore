@@ -8,4 +8,5 @@ __pycache__/
 
 # Written by the server when an update is requested; dev.ps1 consumes it
 update-request.json
+update-request.tmp
 update-failed.json

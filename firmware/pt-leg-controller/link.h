@@ -20,6 +20,7 @@ struct LinkState {  // สถานะที่คอนโทรลเลอร
   // Seconds until an AI-requested start confirms itself, 0 = none. Sent as "cd"
   // only while counting. [TH] วินาทีที่เหลือก่อนการเริ่มที่ AI ขอจะยืนยันเอง 0 = ไม่มี
   uint8_t countdown;
+  uint32_t autoStartId = 0;  // countdown or final readiness request, 0 = none
 };
 
 // LinkSettings.target's wire sentinel for "this settings message did not carry
@@ -118,7 +119,7 @@ class Link {
   // aiDirect: the CYD's "AI starts directly" toggle. It rides the 1 Hz ping so
   // the controller mirrors it within a second, even after its own reboot.
   // [TH] สวิตช์ "AI ทำงานทันที" ของจอ ส่งไปกับ ping ทุกวินาที คอนโทรลเลอร์จึงตามค่าได้ภายในหนึ่งวินาที
-  void sendPing(bool aiDirect = false);
+  void sendPing(bool aiDirect = false, uint32_t autoReady = 0);
   void sendTarget(uint16_t reps);
   void sendSets(uint16_t reps);   // display -> controller, pending target
   void sendConfirm(bool ok);      // display -> controller, commit or cancel
@@ -194,7 +195,7 @@ class Link {
   void (*onUpload)(const LinkUpload&) = nullptr;  // controller side — แถวจากการ์ดที่จะส่งเซิร์ฟเวอร์
   void (*onUploaded)(uint32_t) = nullptr;         // display side — เซิร์ฟเวอร์รับแถวนั้นแล้ว
   void (*onMic)(bool) = nullptr;                  // controller side — จอขอ/เลิกขอระดับเสียงไมค์
-  void (*onPing)(bool aiDirect) = nullptr;        // controller side — ping พร้อมโหมดเริ่มของ AI
+  void (*onPing)(bool aiDirect, uint32_t autoReady) = nullptr;        // controller side — ping พร้อมโหมดเริ่มของ AI
   void (*onMicLevel)(uint8_t) = nullptr;          // display side — ระดับเสียงไมค์ 0-100
 
   // Retransmission tallies. txRetries counts resends, txDropped the messages
