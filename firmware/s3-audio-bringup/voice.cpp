@@ -13,6 +13,22 @@
 #warning "voice_config.h missing: copy voice_config.example.h and fill in Wi-Fi and server"
 #include "voice_config.example.h"
 #endif
+// A voice_config.h made before the tunnel has neither: it keeps working on the LAN.
+// [TH] voice_config.h ที่สร้างก่อนมีทันเนลจะไม่มีสองค่านี้ จึงยังใช้กับ LAN ได้ตามเดิม
+#ifndef SERVER_TLS
+#define SERVER_TLS 0
+#endif
+#ifndef SERVER_TOKEN
+#define SERVER_TOKEN ""
+#endif
+#include <WiFiClientSecure.h>
+#include "server_ca.h"
+
+// The token rides only on TLS with the certificate checked against server_ca.h,
+// and in a header, never the URL, where proxies and logs would keep it.
+// [TH] ส่งโทเคนเฉพาะตอนใช้ TLS ที่ตรวจใบรับรองกับ server_ca.h แล้ว และส่งในส่วนหัว ไม่ใส่ใน URL ที่ถูกบันทึกไว้ได้
+static const bool SEND_TOKEN = SERVER_TLS && SERVER_TOKEN[0];
+#define AUTH_HEADER "Bearer " SERVER_TOKEN
 
 // The server sends 16-bit mono at 24 kHz in 40 ms frames, paced to stay at most
 // 0.5 s ahead of playback, so 2 s of buffer never fills in normal use.
@@ -143,8 +159,9 @@ void voiceBegin() {
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);
-  say("[VOICE] Wi-Fi %s, server ws://%s:%d, device %s\n", WIFI_SSID, SERVER_HOST, SERVER_PORT,
-      DEVICE_ID);
+  say("[VOICE] Wi-Fi %s, server %s://%s:%d, device %s, token %s\n", WIFI_SSID,
+      SERVER_TLS ? "wss" : "ws", SERVER_HOST, SERVER_PORT, DEVICE_ID,
+      SERVER_TOKEN[0] ? "set" : "none");
 }
 
 bool voiceActive() { return state != State::Idle; }
@@ -160,8 +177,11 @@ static void start(bool checkin) {
   xStreamBufferReset(playBuf);
   startedMs = millis();
   setState(State::Connecting);
-  ws.begin(SERVER_HOST, SERVER_PORT,
-           checkin ? "/api/voice?deviceId=" DEVICE_ID "&checkin=1" : "/api/voice?deviceId=" DEVICE_ID);
+  const char *path = checkin ? "/api/voice?deviceId=" DEVICE_ID "&checkin=1"
+                             : "/api/voice?deviceId=" DEVICE_ID;
+  if (SEND_TOKEN) ws.setExtraHeaders("Authorization: " AUTH_HEADER);
+  if (SERVER_TLS) ws.beginSslWithCA(SERVER_HOST, SERVER_PORT, path, SERVER_ROOT_CA);
+  else ws.begin(SERVER_HOST, SERVER_PORT, path);
 }
 
 void voiceToggle() {
@@ -199,7 +219,17 @@ bool voiceCheckinDue() {
   HTTPClient http;
   http.setConnectTimeout(800);
   http.setTimeout(1200);
-  http.begin("http://" SERVER_HOST ":" + String(SERVER_PORT) + "/api/sessions/current?deviceId=" DEVICE_ID);
+  static WiFiClientSecure tls;
+  static WiFiClient plain;
+  String url = String(SERVER_TLS ? "https://" : "http://") + SERVER_HOST ":" + String(SERVER_PORT) +
+               "/api/sessions/current?deviceId=" DEVICE_ID;
+  if (SERVER_TLS) {
+    tls.setCACert(SERVER_ROOT_CA);
+    http.begin(tls, url);
+  } else {
+    http.begin(plain, url);
+  }
+  if (SEND_TOKEN) http.addHeader("Authorization", AUTH_HEADER);
   int code = http.GET();
   bool due = false;
   JsonDocument doc;

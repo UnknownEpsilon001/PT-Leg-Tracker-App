@@ -33,6 +33,9 @@ firmware/*/build_info.h
 # S3 voice client Wi-Fi and server settings (copy voice_config.example.h)
 firmware/s3-audio-bringup/voice_config.h
 
+# Controller server token (copy firmware/pt-leg-controller/secrets.example.h)
+firmware/pt-leg-controller/secrets.h
+
 # Website app download: built by website/build-apk.ps1, uploaded with the site, not kept in Git
 website/media/*.apk
 

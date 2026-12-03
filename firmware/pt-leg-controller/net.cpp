@@ -19,6 +19,14 @@
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
+#if __has_include("secrets.h")
+#include "secrets.h"
+#else
+#warning "secrets.h missing: copy secrets.example.h; without a token the Cloudflare tunnel answers 401"
+#include "secrets.example.h"
+#endif
+#include "server_ca.h"
+
 // Everything below the lock is shared by the loop (core 1) and the net task
 // (core 0). Hold it only to copy values in or out, never across a request.
 // [TH] ตัวแปรใต้ล็อกนี้ใช้ร่วมกันระหว่างลูป (คอร์ 1) และงานเครือข่าย (คอร์ 0)
@@ -117,9 +125,8 @@ static String urlEncode(const String& s) {
 // connection per request cost 2.1 to 3.0 s each (measured 2026-11-13 over
 // Tailscale Funnel), almost all of it the TLS handshake, so a start took two of
 // them to reach the motor and two more to show as running in the app.
-// The certificate is not checked, as before with http.begin(url).
 // [TH] ใช้การเชื่อมต่อเดียวซ้ำระหว่างคำขอ เดิมเปิด https ใหม่ทุกครั้งใช้ 2.1 ถึง 3.0 วินาที
-//      แทบทั้งหมดคือการจับมือ TLS คำสั่งเริ่มจึงถึงมอเตอร์ช้า ไม่ตรวจใบรับรองเหมือนเดิม
+//      แทบทั้งหมดคือการจับมือ TLS คำสั่งเริ่มจึงถึงมอเตอร์ช้า
 static WiFiClientSecure tlsClient;  // net task only — ใช้ในงานเครือข่ายเท่านั้น
 static WiFiClient plainClient;
 static HTTPClient http;
@@ -129,8 +136,15 @@ static void beginRequest(const String& url) {
   http.setConnectTimeout(HTTP_TIMEOUT_MS);
   http.setTimeout(HTTP_TIMEOUT_MS);
   if (url.startsWith("https://")) {
-    tlsClient.setInsecure();
+    // The certificate is checked against server_ca.h, so the token below only
+    // ever reaches the real server, never someone in the middle of the Wi-Fi.
+    // [TH] ตรวจใบรับรองกับ server_ca.h โทเคนด้านล่างจึงถึงเซิร์ฟเวอร์จริงเท่านั้น ไม่ใช่คนดักกลางทาง
+    tlsClient.setCACert(SERVER_ROOT_CA);
     http.begin(tlsClient, url);
+    // https is the Cloudflare tunnel, which needs the token. Never sent over plain
+    // http, where anyone on the Wi-Fi could read it.
+    // [TH] https คือทันเนล Cloudflare ซึ่งต้องใช้โทเคน ไม่ส่งผ่าน http ธรรมดาที่ใครในวง Wi-Fi ก็อ่านได้
+    if (SERVER_TOKEN[0]) http.addHeader("Authorization", "Bearer " SERVER_TOKEN);
   } else {
     http.begin(plainClient, url);
   }
