@@ -12,6 +12,7 @@
 // [TH] เหตุผล: เดิมลูปหลักเรียก HTTP เอง เมื่อต่อผ่านอินเทอร์เน็ต (https) คำขอหนึ่งใช้เวลานานเกิน
 //      คำขอจึงล้มเหลว และระหว่างรอ ลูปหยุดส่งข้อมูลให้จอ จอจึงกะพริบว่าไม่พบตัวควบคุม และรอบการทำงานหยุดเอง
 #include "net.h"
+#include "config.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
@@ -141,10 +142,14 @@ static void beginRequest(const String& url) {
     // [TH] ตรวจใบรับรองกับ server_ca.h โทเคนด้านล่างจึงถึงเซิร์ฟเวอร์จริงเท่านั้น ไม่ใช่คนดักกลางทาง
     tlsClient.setCACert(SERVER_ROOT_CA);
     http.begin(tlsClient, url);
-    // https is the Cloudflare tunnel, which needs the token. Never sent over plain
-    // http, where anyone on the Wi-Fi could read it.
-    // [TH] https คือทันเนล Cloudflare ซึ่งต้องใช้โทเคน ไม่ส่งผ่าน http ธรรมดาที่ใครในวง Wi-Fi ก็อ่านได้
-    if (SERVER_TOKEN[0]) http.addHeader("Authorization", "Bearer " SERVER_TOKEN);
+    // The token goes only to the project's own tunnel host. The server URL is
+    // typed on the CYD, and any other https site with a valid certificate would
+    // otherwise receive it. The "/" after the host stops look-alikes such as
+    // medflex.dpdns.org.example.com. Never sent over plain http either.
+    // [TH] ส่งโทเคนให้เฉพาะโฮสต์ทันเนลของโครงการ URL เซิร์ฟเวอร์พิมพ์บนจอ CYD
+    //      เว็บ https อื่นที่ใบรับรองถูกต้องจะได้โทเคนไปถ้าไม่ตรวจ "/" หลังโฮสต์กันชื่อเลียนแบบ และไม่ส่งผ่าน http
+    if (SERVER_TOKEN[0] && url.startsWith(DEFAULT_SERVER_URL "/"))
+      http.addHeader("Authorization", "Bearer " SERVER_TOKEN);
   } else {
     http.begin(plainClient, url);
   }
