@@ -1,5 +1,7 @@
 # [TH] เทสการตรวจโทเคนของคำขอที่มาทาง Cloudflare tunnel
 # Token check for requests that come through the Cloudflare tunnel.
+import re
+
 import pytest
 from fastapi.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
@@ -47,6 +49,17 @@ def test_website_is_public_through_tunnel_but_api_is_not(client):
     assert client.get("/api/nope", headers=TUNNEL).status_code == 401
     # browsers must re-check, so an old script never meets a new media.json
     assert page.headers["cache-control"] == "no-cache"
+
+
+def test_website_links_local_files_with_a_version(client):
+    html = client.get("/").text
+    assert re.search(r'src="script\.js\?v=[0-9a-f]+"', html)
+    assert re.search(r'href="style\.css\?v=[0-9a-f]+"', html)
+    assert re.search(r'src="img/logo\.png\?v=[0-9a-f]+"', html)
+    # outside links are left alone
+    assert 'href="https://fonts.googleapis.com"' in html
+    # the versioned URL still serves the file
+    assert client.get(re.search(r'src="(script\.js\?v=[0-9a-f]+)"', html).group(1)).status_code == 200
 
 
 def test_website_path_windows_cannot_name_is_404_not_500(client):

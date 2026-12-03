@@ -10,7 +10,7 @@ from pathlib import Path
 
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse
+from fastapi.responses import HTMLResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 
 from .admin import router as admin_router
@@ -157,9 +157,17 @@ class WebsiteFiles(StaticFiles):
     missing, which Starlette turns into a 500; here it is a plain 404. Every file
     goes out as no-cache, so a browser checks for a newer copy (a cheap 304 when
     nothing changed) and never pairs an old script.js with a new media.json.
+
+    Cloudflare overrides that no-cache on .js, .css and images with its own
+    browser cache time, so each page also links its local files as name?v=<mtime>:
+    a file that changed gets a new URL, which no cache has seen.
     [TH] เส้นทางที่ Windows ตั้งชื่อไม่ได้ (มี ":") ทำให้ os.stat พังเป็น 500 ที่นี่ตอบ 404 แทน
          ทุกไฟล์ส่งแบบ no-cache เบราว์เซอร์จะถามหาไฟล์ใหม่ทุกครั้ง ไม่ใช้ script.js เก่าคู่กับ media.json ใหม่
+         Cloudflare เขียนทับ no-cache ของไฟล์ .js .css และรูปด้วยเวลาแคชของตัวเอง
+         หน้าเว็บจึงลิงก์ไฟล์ในเครื่องเป็น ชื่อ?v=<เวลาแก้ไข> ไฟล์ที่เปลี่ยนจะได้ URL ใหม่ที่ไม่มีแคชใดเคยเห็น
     """
+
+    ASSET_LINK = re.compile(r'(\s(?:src|href)=")([^":?#]+\.(?:js|css|png|jpe?g|webp|svg|ico))"')
 
     def lookup_path(self, path: str):
         try:
@@ -167,8 +175,24 @@ class WebsiteFiles(StaticFiles):
         except OSError:
             return "", None
 
+    def _versioned(self, page: Path) -> str:
+        def stamp(m: re.Match) -> str:
+            asset = (page.parent / m.group(2)).resolve()
+            try:
+                if not asset.is_relative_to(WEBSITE_DIR.resolve()):
+                    return m.group(0)
+                version = f"{asset.stat().st_mtime_ns:x}"
+            except OSError:
+                return m.group(0)
+            return f'{m.group(1)}{m.group(2)}?v={version}"'
+
+        return self.ASSET_LINK.sub(stamp, page.read_text(encoding="utf-8"))
+
     async def get_response(self, path: str, scope):
         response = await super().get_response(path, scope)
+        page = getattr(response, "path", None)
+        if response.status_code == 200 and page and str(page).endswith(".html"):
+            response = HTMLResponse(self._versioned(Path(page)))
         response.headers["Cache-Control"] = "no-cache"
         return response
 
