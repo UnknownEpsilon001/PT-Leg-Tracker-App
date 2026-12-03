@@ -37,6 +37,9 @@ if (-not $Server) {
     }
 }
 $Server = $Server.Trim().TrimEnd("/")
+# A bare host name is the tunnel: without https:// the tunnel token was never sent.
+# [TH] ชื่อโดเมนเปล่าๆ คือทันเนล ถ้าไม่เติม https:// จะไม่ส่งโทเคนทันเนล
+if ($Server -notmatch '^[a-z]+://') { $Server = "https://$Server" }
 
 # DPAPI: only this Windows user on this PC can decrypt these files.
 function Read-Secret([string]$file, [string]$prompt) {
