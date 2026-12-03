@@ -123,9 +123,32 @@ function Invoke-RequestedUpdate($run) {
     Write-Host "update requested ($ref): stopping the server to install it" -ForegroundColor Cyan
     Stop-Process -Id $run.Process.Id -Force
     $run.Process.WaitForExit(10000) | Out-Null
+    # The stand-in answers on the port while the updater runs, so the tunnel shows
+    # an "updating" page and /api a 503, not Cloudflare's 502. It is stopped before
+    # the new server starts and needs the port.
+    # [TH] ตัวแทนตอบบนพอร์ตระหว่างอัปเดต ทันเนลจึงแสดงหน้า "กำลังอัปเดต" และ /api ได้ 503 แทน 502 ของ Cloudflare
+    #      ปิดก่อนเปิดเซิร์ฟเวอร์ใหม่ที่ต้องใช้พอร์ตนี้
+    $standIn = Start-Process -FilePath $python -PassThru -WindowStyle Hidden `
+        -ArgumentList (Join-Path $PSScriptRoot 'maintenance.py'), $Port
+    # The venv's python.exe is a launcher; the port belongs to the Python it starts,
+    # so the updater is told that process. Killing the launcher ends both.
+    # [TH] python.exe ใน venv เป็นตัวเรียก พอร์ตเป็นของ Python ที่มันเปิดต่อ จึงบอกตัวอัปเดตด้วยโปรเซสนั้น
+    $standInPid = 0
+    foreach ($i in 1..20) {
+        $listen = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($listen) { $standInPid = $listen.OwningProcess; break }
+        Start-Sleep -Milliseconds 250
+    }
     $before = (git -C $repoDir rev-parse HEAD).Trim()
     $updater = Join-Path $PSScriptRoot 'update-server.ps1'
-    & powershell -NoProfile -ExecutionPolicy Bypass -File $updater -Port $Port -Ref $ref -SkipStart
+    try {
+        & powershell -NoProfile -ExecutionPolicy Bypass -File $updater -Port $Port -Ref $ref -SkipStart `
+            -AllowPortPid $standInPid
+    } finally {
+        if (-not $standIn.HasExited) { Stop-Process -Id $standIn.Id -Force }
+        $standIn.WaitForExit(5000) | Out-Null
+    }
     if ($LASTEXITCODE -eq 0) {
         Write-Host 'update installed; starting the new server' -ForegroundColor Green
         if ((git -C $repoDir rev-parse HEAD).Trim() -ne $before) {

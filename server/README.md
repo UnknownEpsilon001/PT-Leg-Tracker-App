@@ -64,6 +64,10 @@ No admin rights needed. For a PC nobody logs in to, turn on Windows auto-login.
 
 ## Update the server PC
 
+During a remote or hourly update, `scripts/maintenance.py` holds the port: the
+website shows an "updating" page and `/api` answers 503 with `Retry-After`,
+instead of Cloudflare's 502.
+
 Close the running server, then double-click `update-server.cmd`. It:
 
 1. Refuses to overwrite tracked local changes.

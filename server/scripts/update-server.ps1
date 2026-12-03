@@ -10,7 +10,10 @@ param(
     [int]$Port = 8000,
     [string]$Ref = 'origin/main',
     [switch]$SkipPull,
-    [switch]$SkipStart
+    [switch]$SkipStart,
+    # dev.ps1's "updating" stand-in (maintenance.py) may hold the port; it never opens the database.
+    # [TH] ตัวแทน "กำลังอัปเดต" ของ dev.ps1 ถือพอร์ตไว้ได้ เพราะไม่เคยเปิดฐานข้อมูล
+    [int]$AllowPortPid = 0
 )
 
 $ErrorActionPreference = 'Stop'
@@ -61,7 +64,7 @@ try {
     # Updating or copying SQLite while the old server writes to it is unsafe.
     # [TH] ต้องปิดเซิร์ฟเวอร์เก่าก่อน เพื่อไม่คัดลอกฐานข้อมูลระหว่างที่กำลังเขียน
     $busy = Get-NetTCPConnection -LocalPort $Port -State Listen -ErrorAction SilentlyContinue |
-        Select-Object -First 1
+        Where-Object { $_.OwningProcess -ne $AllowPortPid } | Select-Object -First 1
     if ($busy) {
         $owner = Get-Process -Id $busy.OwningProcess -ErrorAction SilentlyContinue
         $ownerName = if ($owner) { $owner.ProcessName } else { 'unknown process' }
