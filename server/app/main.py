@@ -145,9 +145,32 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     # The public page at /, mounted last so every /api route matches first.
     # [TH] หน้าเว็บสาธารณะที่ / ติดตั้งไว้ท้ายสุดเพื่อให้เส้นทาง /api จับคู่ก่อนเสมอ
     if WEBSITE_DIR.is_dir():
-        app.mount("/", StaticFiles(directory=WEBSITE_DIR, html=True), name="website")
+        app.mount("/", WebsiteFiles(directory=WEBSITE_DIR, html=True), name="website")
 
     return app
+
+
+class WebsiteFiles(StaticFiles):
+    """The website/ folder, made safe for the public tunnel.
+
+    A path Windows cannot name (one with ":" in it) makes os.stat raise instead of
+    missing, which Starlette turns into a 500; here it is a plain 404. Every file
+    goes out as no-cache, so a browser checks for a newer copy (a cheap 304 when
+    nothing changed) and never pairs an old script.js with a new media.json.
+    [TH] เส้นทางที่ Windows ตั้งชื่อไม่ได้ (มี ":") ทำให้ os.stat พังเป็น 500 ที่นี่ตอบ 404 แทน
+         ทุกไฟล์ส่งแบบ no-cache เบราว์เซอร์จะถามหาไฟล์ใหม่ทุกครั้ง ไม่ใช้ script.js เก่าคู่กับ media.json ใหม่
+    """
+
+    def lookup_path(self, path: str):
+        try:
+            return super().lookup_path(path)
+        except OSError:
+            return "", None
+
+    async def get_response(self, path: str, scope):
+        response = await super().get_response(path, scope)
+        response.headers["Cache-Control"] = "no-cache"
+        return response
 
 
 app = create_app()

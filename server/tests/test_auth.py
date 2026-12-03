@@ -45,6 +45,13 @@ def test_website_is_public_through_tunnel_but_api_is_not(client):
     assert "text/html" in page.headers["content-type"]
     # an unknown /api path is still locked, not served by the site
     assert client.get("/api/nope", headers=TUNNEL).status_code == 401
+    # browsers must re-check, so an old script never meets a new media.json
+    assert page.headers["cache-control"] == "no-cache"
+
+
+def test_website_path_windows_cannot_name_is_404_not_500(client):
+    res = client.get("/media/https://github.com/x/med-flex.apk", headers=TUNNEL)
+    assert res.status_code == 404
 
 
 def test_401_still_carries_cors_headers(client):
