@@ -39,6 +39,14 @@ def test_tunnel_request_with_token_passes(client):
     assert client.get("/api/sessions/current?token=s3cret-token", headers=TUNNEL).status_code == 200
 
 
+def test_website_is_public_through_tunnel_but_api_is_not(client):
+    page = client.get("/", headers=TUNNEL)
+    assert page.status_code == 200
+    assert "text/html" in page.headers["content-type"]
+    # an unknown /api path is still locked, not served by the site
+    assert client.get("/api/nope", headers=TUNNEL).status_code == 401
+
+
 def test_401_still_carries_cors_headers(client):
     res = client.get("/api/sessions/current", headers={**TUNNEL, "Origin": "https://localhost"})
     assert res.status_code == 401

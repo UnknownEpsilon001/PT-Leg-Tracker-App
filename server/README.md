@@ -34,7 +34,8 @@ Before you expose the server through a Cloudflare tunnel, set `API_TOKEN` in
 .venv\Scripts\python -c "import secrets; print(secrets.token_urlsafe(32))"
 ```
 
-Every request that arrives through the tunnel (cloudflared marks them with
+The server also serves the public page in `../website/` at `/`, with no token.
+Every `/api` request that arrives through the tunnel (cloudflared marks them with
 `CF-Connecting-IP`) must carry that token, as `Authorization: Bearer <token>`
 or as `?token=<token>` for the voice WebSocket. Otherwise it gets 401. With no
 `API_TOKEN` set, the server refuses all tunnel traffic. LAN requests need no

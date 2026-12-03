@@ -11,6 +11,7 @@ from pathlib import Path
 from fastapi import FastAPI, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from fastapi.staticfiles import StaticFiles
 
 from .admin import router as admin_router
 from .admin import start_auto_update
@@ -23,6 +24,7 @@ from .voice import gemini_connect, load_env
 from .voice import router as voice_router
 
 VERSION = "0.1.0"
+WEBSITE_DIR = Path(__file__).resolve().parents[2] / "website"
 log = logging.getLogger("uvicorn.error")
 
 
@@ -68,13 +70,17 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
 
     # Registered before CORS, so CORS wraps it: a 401 still carries the CORS
     # headers, and the browser reports it as a 401 rather than a network error.
-    # Preflight requests carry no token by design and are let through.
+    # Preflight requests carry no token by design and are let through. Only /api
+    # needs the token; everything else is the public website/ page.
     # [TH] ลงทะเบียนก่อน CORS เพื่อให้ CORS ห่ออยู่ข้างนอก คำตอบ 401 จึงยังมีส่วนหัว CORS
     #      และเบราว์เซอร์รายงานเป็น 401 ไม่ใช่เครือข่ายผิดพลาด คำขอ preflight ไม่มีโทเคนโดยธรรมชาติจึงปล่อยผ่าน
+    #      ต้องใช้โทเคนเฉพาะ /api ส่วนอื่นคือหน้าเว็บสาธารณะใน website/
     @app.middleware("http")
     async def tunnel_token(request: Request, call_next):
-        if request.method != "OPTIONS" and not authorized(
-            request.headers, request.query_params
+        if (
+            request.url.path.startswith("/api")
+            and request.method != "OPTIONS"
+            and not authorized(request.headers, request.query_params)
         ):
             return JSONResponse({"detail": "token required"}, status_code=401)
         return await call_next(request)
@@ -135,6 +141,11 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         if "//" in path:
             request.scope["path"] = re.sub(r"/{2,}", "/", path)
         return await call_next(request)
+
+    # The public page at /, mounted last so every /api route matches first.
+    # [TH] หน้าเว็บสาธารณะที่ / ติดตั้งไว้ท้ายสุดเพื่อให้เส้นทาง /api จับคู่ก่อนเสมอ
+    if WEBSITE_DIR.is_dir():
+        app.mount("/", StaticFiles(directory=WEBSITE_DIR, html=True), name="website")
 
     return app
 
