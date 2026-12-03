@@ -277,7 +277,7 @@ void voiceTick() {
     micStatsCount(true);
     return;
   }
-  size_t got = micRead(micBuf + micFill, SEND_SAMPLES - micFill);
+  size_t got = micReadClean(micBuf + micFill, SEND_SAMPLES - micFill);
   for (size_t i = 0; i < got; i++)
     if (abs(micBuf[micFill + i]) > voiceLevel) lastActivityMs = millis();
   micFill += got;

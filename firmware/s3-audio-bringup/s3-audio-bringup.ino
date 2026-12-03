@@ -35,6 +35,7 @@
 
 #include <ESP_I2S.h>
 #include <ESP_SR.h>
+#include <esp_ns.h>
 #include <LittleFS.h>
 #include <vector>
 
@@ -192,8 +193,7 @@ static int32_t micRawPeak = 0, micOutPeak = 0;
 static uint32_t micClipped = 0, micSamples = 0;
 static bool micCounting = true;
 
-size_t micRead(int16_t *out, size_t n) {
-  size_t got = micI2s.readBytes((char *)out, n * 2) / 2;
+static void micGainAndCount(int16_t *out, size_t got) {
   for (size_t i = 0; i < got; i++) {
     int32_t raw = out[i], v = raw * micGain;
     if (micCounting) {
@@ -205,6 +205,60 @@ size_t micRead(int16_t *out, size_t n) {
     out[i] = (int16_t)v;
   }
   if (micCounting) micSamples += got;
+}
+
+size_t micRead(int16_t *out, size_t n) {
+  size_t got = micI2s.readBytes((char *)out, n * 2) / 2;
+  micGainAndCount(out, got);
+  return got;
+}
+
+// Noise suppression: ESP-SR's WebRTC suppressor, on the raw samples before
+// micGain so a loud noise peak cannot clip first. It only takes 10 ms frames
+// (160 samples). Off by default until the bench has chosen a gain; the n key
+// steps off -> mild -> medium -> aggressive.
+// [TH] ตัดเสียงรบกวน: ใช้ตัวตัดเสียงรบกวน WebRTC ของ ESP-SR กับตัวอย่างดิบก่อนคูณ micGain
+//      เสียงรบกวนดัง ๆ จะได้ไม่ทำให้เสียงแตกก่อน รับเฉพาะเฟรม 10 ms (160 ตัวอย่าง)
+//      ปิดไว้ก่อนจนกว่าจะเลือกค่าเกนที่หน้าโต๊ะได้ ปุ่ม n สลับ ปิด -> เบา -> กลาง -> แรง
+static constexpr size_t NS_FRAME = 160;
+static int nsMode = 0;  // 0 off, 1 mild, 2 medium, 3 aggressive
+static ns_handle_t ns = nullptr;
+static const char *const NS_NAMES[] = {"off", "mild", "medium", "aggressive"};
+
+static void nextNs() {
+  nsMode = (nsMode + 1) % 4;
+  if (ns) ns_destroy(ns);
+  ns = nsMode ? ns_pro_create(10, nsMode - 1, MIC_RATE) : nullptr;
+  if (nsMode && !ns) {
+    nsMode = 0;
+    say("noise suppression: could not create it, staying off\n");
+    return;
+  }
+  say("noise suppression %s, %lu bytes heap free\n", NS_NAMES[nsMode], (unsigned long)ESP.getFreeHeap());
+}
+
+// What the AI hears: whole 10 ms frames, suppressed, then amplified and counted.
+// n is rounded down to whole frames. A read that times out mid-frame drops the
+// partial frame, so callers stay frame-aligned.
+// [TH] เสียงที่ AI ได้ยิน: อ่านเป็นเฟรม 10 ms เต็ม ตัดเสียงรบกวน แล้วขยายและนับ
+//      n ปัดลงเป็นเฟรมเต็ม ถ้าการอ่านหมดเวลากลางเฟรม จะทิ้งเฟรมที่ไม่ครบ ผู้เรียกจึงได้เฟรมเต็มเสมอ
+size_t micReadClean(int16_t *out, size_t n) {
+  n -= n % NS_FRAME;
+  size_t got = 0;
+  while (got < n) {
+    size_t r = micI2s.readBytes((char *)(out + got), (n - got) * 2) / 2;
+    if (!r) break;
+    got += r;
+  }
+  got -= got % NS_FRAME;
+  if (ns) {
+    static int16_t clean[NS_FRAME];
+    for (size_t f = 0; f < got; f += NS_FRAME) {
+      ns_process(ns, out + f, clean);
+      memcpy(out + f, clean, sizeof(clean));
+    }
+  }
+  micGainAndCount(out, got);
   return got;
 }
 
@@ -216,8 +270,8 @@ void micStatsReset() {
 }
 
 void micStatsReport(const char *what) {
-  say("%s: gain %d, raw peak %ld, final peak %ld (%.1f dBFS), clipped %lu of %lu samples (%.2f%%)%s\n", what,
-      micGain, (long)micRawPeak, (long)micOutPeak, 20 * log10f(max(micOutPeak, (int32_t)1) / 32768.0f),
+  say("%s: noise suppression %s, gain %d, raw peak %ld, final peak %ld (%.1f dBFS), clipped %lu of %lu samples (%.2f%%)%s\n", what,
+      NS_NAMES[nsMode], micGain, (long)micRawPeak, (long)micOutPeak, 20 * log10f(max(micOutPeak, (int32_t)1) / 32768.0f),
       (unsigned long)micClipped, (unsigned long)micSamples, micSamples ? 100.0f * micClipped / micSamples : 0.0f,
       micClipped ? " - CLIPPING: press g for a lower gain" : micOutPeak < 300 ? " - very quiet: check SD/WS/SCK and L/R to GND" : "");
   micStatsReset();
@@ -272,7 +326,7 @@ static void record() {
   say("recording %lu s, talk now...\n", (unsigned long)RECORD_SEC);
   recordedSamples = 0;
   micStatsReset();
-  while (recordedSamples < total) recordedSamples += micRead(recording + recordedSamples, total - recordedSamples);
+  while (recordedSamples < total) recordedSamples += micReadClean(recording + recordedSamples, total - recordedSamples);
   micStatsReport("recorded");
 }
 
@@ -294,7 +348,7 @@ static void playRecording() {
 static void meterTick() {
   static uint32_t last = 0;
   int16_t buf[160];
-  micRead(buf, 160);
+  micReadClean(buf, 160);
   if (millis() - last < 200) return;
   last = millis();
   int bars = min(32, (int)(micOutPeak / 1024));
@@ -321,7 +375,8 @@ static void info() {
 
 static void help() {
   say("\nS3 audio bring-up. h help, c cues, 1-9 play cue, a all cues, t tone,\n"
-      "r record %lus, p play recording, m mic meter, g mic gain 4/2/1, i info,\n"
+      "r record %lus, p play recording, m mic meter, g mic gain 4/2/1,\n"
+      "n noise suppression off/mild/medium/aggressive, i info,\n"
       "v talk to the AI (prints its clipping count when it ends)\n",
       (unsigned long)RECORD_SEC);
 }
@@ -414,6 +469,7 @@ void loop() {
     meterOn = !meterOn;
     if (meterOn) srPause();
   } else if (c == 'g') nextGain();
+  else if (c == 'n') nextNs();
   else if (c == 'i') info();
   else if (c == 'c') listCues();
   else if (c == 'h') help();

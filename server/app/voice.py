@@ -33,6 +33,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
+from . import audio_filter
 from .auth import authorized
 from .service import ConflictError
 
@@ -288,10 +289,15 @@ async def _uplink(ws: WebSocket, session) -> None:
     from google.genai import types
 
     buf = bytearray()
+    # Off unless VOICE_SERVER_FILTER=1. One per conversation: it keeps state.
+    # [TH] ปิดไว้ เว้นแต่ตั้ง VOICE_SERVER_FILTER=1 หนึ่งตัวต่อบทสนทนา เพราะมันจำค่าไว้
+    highpass = audio_filter.HighPass(IN_RATE) if audio_filter.enabled() else None
 
     async def flush(n: int) -> None:
         chunk = bytes(buf[:n])
         del buf[:n]
+        if highpass:
+            chunk = highpass.process(chunk)
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
