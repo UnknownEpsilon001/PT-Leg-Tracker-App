@@ -14,6 +14,9 @@ bool voiceCheckinDue();    // true once, right after a session with reps has end
 // Provided by the sketch.
 // [TH] ฟังก์ชันที่สเก็ตช์หลักเตรียมไว้ให้
 size_t micRead(int16_t *out, size_t n);
+void micStatsCount(bool on);  // off: reads are left out of the clipping stats
+void micStatsReset();
+void micStatsReport(const char *what);
 void ampRate(uint32_t rate);
 void ampWrite(int16_t *samples, size_t n);
 void playWav(const String &path);

@@ -99,6 +99,7 @@ static void finish(bool offline) {
     ws.disconnect();
   }
   setState(State::Idle);
+  micStatsReport("[VOICE] mic sent");
   // Let a reply still in the buffer finish before the cue changes the rate.
   // [TH] ให้เสียงตอบที่ค้างในบัฟเฟอร์เล่นจบก่อน แล้วค่อยเปลี่ยนอัตราสุ่มสำหรับเสียงแจ้ง
   while (playing()) delay(20);
@@ -114,6 +115,7 @@ static void onText(const uint8_t *payload, size_t len) {
     lastActivityMs = millis();
     ampRate(PLAY_RATE);
     setState(State::Listening);
+    micStatsReset();
   } else if (!strcmp(type, "transcript")) {
     say("[VOICE] %s: %s\n", (const char *)(doc["role"] | "?"), (const char *)(doc["text"] | ""));
   } else if (!strcmp(type, "interrupted")) {
@@ -267,7 +269,12 @@ void voiceTick() {
     lastActivityMs = millis();
     micFill = 0;
     int16_t drop[160];
-    micRead(drop, 160);  // keep the mic DMA drained
+    // Keep the mic DMA drained. The speaker echo is never sent, so it stays out
+    // of the clipping stats.
+    // [TH] ดึงข้อมูลไมค์ทิ้งไม่ให้ DMA ค้าง เสียงสะท้อนจากลำโพงไม่ได้ส่งออก จึงไม่นับในสถิติเสียงแตก
+    micStatsCount(false);
+    micRead(drop, 160);
+    micStatsCount(true);
     return;
   }
   size_t got = micRead(micBuf + micFill, SEND_SAMPLES - micFill);

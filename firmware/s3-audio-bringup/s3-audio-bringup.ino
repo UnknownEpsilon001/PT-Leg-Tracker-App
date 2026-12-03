@@ -183,10 +183,44 @@ static void tone() {
 
 // Reads up to n mic samples, scaled to 16-bit. Returns how many it got.
 // [TH] อ่านตัวอย่างเสียงไมค์ได้สูงสุด n ค่า ปรับเป็น 16 บิตแล้ว คืนจำนวนที่อ่านได้
+// Also counts, for the clipping check, the peak before and after micGain and how
+// many samples the gain pushed past 16 bits. Peaks are int32 so -32768 reads as
+// 32768. micStatsReport() prints and clears them.
+// [TH] นับไว้ตรวจเสียงแตกด้วย: ค่ายอดก่อนและหลังคูณ micGain และจำนวนตัวอย่างที่เกิน 16 บิต
+//      เก็บยอดเป็น int32 เพื่อให้ -32768 แสดงเป็น 32768 micStatsReport() พิมพ์แล้วล้างค่า
+static int32_t micRawPeak = 0, micOutPeak = 0;
+static uint32_t micClipped = 0, micSamples = 0;
+static bool micCounting = true;
+
 size_t micRead(int16_t *out, size_t n) {
   size_t got = micI2s.readBytes((char *)out, n * 2) / 2;
-  for (size_t i = 0; i < got; i++) out[i] = (int16_t)constrain((int32_t)out[i] * micGain, -32768, 32767);
+  for (size_t i = 0; i < got; i++) {
+    int32_t raw = out[i], v = raw * micGain;
+    if (micCounting) {
+      micRawPeak = max(micRawPeak, abs(raw));
+      if (v > 32767 || v < -32768) micClipped++;
+    }
+    v = constrain(v, -32768, 32767);
+    if (micCounting) micOutPeak = max(micOutPeak, abs(v));
+    out[i] = (int16_t)v;
+  }
+  if (micCounting) micSamples += got;
   return got;
+}
+
+void micStatsCount(bool on) { micCounting = on; }
+
+void micStatsReset() {
+  micRawPeak = micOutPeak = 0;
+  micClipped = micSamples = 0;
+}
+
+void micStatsReport(const char *what) {
+  say("%s: gain %d, raw peak %ld, final peak %ld (%.1f dBFS), clipped %lu of %lu samples (%.2f%%)%s\n", what,
+      micGain, (long)micRawPeak, (long)micOutPeak, 20 * log10f(max(micOutPeak, (int32_t)1) / 32768.0f),
+      (unsigned long)micClipped, (unsigned long)micSamples, micSamples ? 100.0f * micClipped / micSamples : 0.0f,
+      micClipped ? " - CLIPPING: press g for a lower gain" : micOutPeak < 300 ? " - very quiet: check SD/WS/SCK and L/R to GND" : "");
+  micStatsReset();
 }
 
 // --- wake word ---------------------------------------------------------------
@@ -236,15 +270,10 @@ static void record() {
     return;
   }
   say("recording %lu s, talk now...\n", (unsigned long)RECORD_SEC);
-  int16_t peak = 0;
   recordedSamples = 0;
-  while (recordedSamples < total) {
-    size_t got = micRead(recording + recordedSamples, total - recordedSamples);
-    for (size_t i = 0; i < got; i++) peak = max<int16_t>(peak, abs(recording[recordedSamples + i]));
-    recordedSamples += got;
-  }
-  say("done, peak %d (%.1f dBFS)%s\n", peak, 20 * log10f(max(peak, (int16_t)1) / 32768.0f),
-      peak < 300 ? " - very quiet: check SD/WS/SCK and L/R to GND" : peak > 32000 ? " - clipping: lower micGain" : "");
+  micStatsReset();
+  while (recordedSamples < total) recordedSamples += micRead(recording + recordedSamples, total - recordedSamples);
+  micStatsReport("recorded");
 }
 
 static void playRecording() {
@@ -264,18 +293,23 @@ static void playRecording() {
 
 static void meterTick() {
   static uint32_t last = 0;
-  static int16_t peak = 0;
   int16_t buf[160];
-  size_t got = micRead(buf, 160);
-  for (size_t i = 0; i < got; i++) peak = max<int16_t>(peak, abs(buf[i]));
+  micRead(buf, 160);
   if (millis() - last < 200) return;
   last = millis();
-  int bars = peak / 1024;
+  int bars = min(32, (int)(micOutPeak / 1024));
   char bar[33];
   memset(bar, '#', bars);
   bar[bars] = 0;
-  say("mic %5d |%-32s|\n", peak, bar);
-  peak = 0;
+  say("mic raw %5ld out %5ld clip %4lu |%-32s|\n", (long)micRawPeak, (long)micOutPeak, (unsigned long)micClipped, bar);
+  micStatsReset();
+}
+
+// Steps micGain 4 -> 2 -> 1 -> 4 so the bench can compare without a reflash.
+// [TH] สลับ micGain 4 -> 2 -> 1 -> 4 เทียบที่หน้าโต๊ะได้โดยไม่ต้องแฟลชใหม่
+static void nextGain() {
+  micGain = micGain == 4 ? 2 : micGain == 2 ? 1 : 4;
+  say("micGain %d (%+.0f dB)\n", micGain, 20 * log10f(micGain));
 }
 
 static void info() {
@@ -287,7 +321,8 @@ static void info() {
 
 static void help() {
   say("\nS3 audio bring-up. h help, c cues, 1-9 play cue, a all cues, t tone,\n"
-      "r record %lus, p play recording, m mic meter, i info, v talk to the AI\n",
+      "r record %lus, p play recording, m mic meter, g mic gain 4/2/1, i info,\n"
+      "v talk to the AI (prints its clipping count when it ends)\n",
       (unsigned long)RECORD_SEC);
 }
 
@@ -378,7 +413,8 @@ void loop() {
   else if (c == 'm') {
     meterOn = !meterOn;
     if (meterOn) srPause();
-  } else if (c == 'i') info();
+  } else if (c == 'g') nextGain();
+  else if (c == 'i') info();
   else if (c == 'c') listCues();
   else if (c == 'h') help();
   voiceTick();
