@@ -3,6 +3,7 @@
 #include <ArduinoJson.h>
 #include <HTTPClient.h>
 #include <LittleFS.h>
+#include <Preferences.h>
 #include <WebSocketsClient.h>
 #include <WiFi.h>
 #include <freertos/stream_buffer.h>
@@ -43,8 +44,13 @@ static constexpr uint32_t CONNECT_TIMEOUT_MS = 10000;
 // back as the patient's words.
 // [TH] ปิดไมค์ต่ออีกเท่านี้หลังลำโพงหยุด เพื่อไม่ให้หางเสียงถูกส่งกลับไปเป็นคำพูดของผู้ป่วย
 static constexpr uint32_t ECHO_TAIL_MS = 300;
-// Calibration knob: mic peak that counts as speech for the silence timer.
+// Calibration knob: mic peak that counts as speech for the silence timer. A
+// noisy room needs it higher, or the room keeps the conversation open. The l key
+// steps it, and the choice is saved, so it survives a power cycle.
 // [TH] ค่าปรับเทียบ: ระดับเสียงไมค์ที่ถือว่ามีคนพูด ใช้กับตัวจับเวลาความเงียบเท่านั้น
+//      ห้องที่เสียงดังต้องตั้งสูงขึ้น ไม่อย่างนั้นเสียงห้องจะทำให้บทสนทนาไม่ปิด
+//      ปุ่ม l สลับค่า และค่าที่เลือกถูกบันทึกไว้ ปิดเปิดเครื่องแล้วยังอยู่
+static constexpr int16_t VOICE_LEVELS[] = {800, 1300, 2000, 3000, 5000, 8000};
 static int16_t voiceLevel = 1300;
 
 enum class State { Idle, Connecting, Listening };
@@ -151,7 +157,22 @@ static void onEvent(WStype_t type, uint8_t *payload, size_t len) {
   }
 }
 
+void voiceLevelNext() {
+  size_t i = 0;
+  while (i < sizeof(VOICE_LEVELS) / sizeof(*VOICE_LEVELS) && VOICE_LEVELS[i] <= voiceLevel) i++;
+  voiceLevel = i < sizeof(VOICE_LEVELS) / sizeof(*VOICE_LEVELS) ? VOICE_LEVELS[i] : VOICE_LEVELS[0];
+  Preferences prefs;
+  prefs.begin("voice", false);
+  prefs.putShort("level", voiceLevel);
+  prefs.end();
+  say("voiceLevel %d (saved): the mic meter's \"out\" value must stay below it when nobody talks\n", voiceLevel);
+}
+
 void voiceBegin() {
+  Preferences prefs;
+  prefs.begin("voice", true);
+  voiceLevel = prefs.getShort("level", voiceLevel);
+  prefs.end();
   uint8_t *storage = (uint8_t *)ps_malloc(PLAY_BUF_BYTES + 1);
   static StaticStreamBuffer_t sb;
   playBuf = xStreamBufferCreateStatic(PLAY_BUF_BYTES, 2, storage, &sb);

@@ -376,7 +376,7 @@ static void info() {
 static void help() {
   say("\nS3 audio bring-up. h help, c cues, 1-9 play cue, a all cues, t tone,\n"
       "r record %lus, p play recording, m mic meter, g mic gain 4/2/1,\n"
-      "n noise suppression off/mild/medium/aggressive, i info,\n"
+      "n noise suppression off/mild/medium/aggressive, l silence level, i info,\n"
       "v talk to the AI (prints its clipping count when it ends)\n",
       (unsigned long)RECORD_SEC);
 }
@@ -470,6 +470,7 @@ void loop() {
     if (meterOn) srPause();
   } else if (c == 'g') nextGain();
   else if (c == 'n') nextNs();
+  else if (c == 'l') voiceLevelNext();
   else if (c == 'i') info();
   else if (c == 'c') listCues();
   else if (c == 'h') help();
