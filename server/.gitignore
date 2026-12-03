@@ -9,3 +9,6 @@ __pycache__/
 # Written by the server when an update is requested; dev.ps1 consumes it
 update-request.json
 update-failed.json
+
+# Local secrets folder, at any depth under server/
+secrets/
