@@ -14,8 +14,10 @@ order listed.
 
 ## Replace the app
 
-Copy the new `.apk` into this folder as `med-flex.apk`, or use another name
-and change `apk` to match. To build it from the app:
+`apk` points at `releases/latest/download/med-flex.apk` on GitHub, which the
+release workflow fills on every `vX.Y.Z` tag, so a new release needs no change
+here. To serve a local file instead, set `apk` to a bare file name such as
+`med-flex.apk` and copy the file into this folder. To build it from the app:
 
 ```powershell
 .\website\build-apk.ps1

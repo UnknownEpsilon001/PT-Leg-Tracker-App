@@ -132,7 +132,9 @@ fetch('media/media.json')
 function showMedia(media) {
   const videos = Array.isArray(media.videos) ? media.videos : []
   if (videos.length) showVideos(videos)
-  if (typeof media.apk === 'string' && media.apk) showApk(`media/${media.apk}`)
+  // A full URL (the GitHub release) is used as is; a bare name is a file in media/.
+  if (typeof media.apk === 'string' && media.apk)
+    showApk(/^https:\/\//.test(media.apk) ? media.apk : `media/${media.apk}`)
 }
 
 function showVideos(videos) {

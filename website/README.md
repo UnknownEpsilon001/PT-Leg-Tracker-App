@@ -5,9 +5,9 @@ talks to the therapy server, which stays private behind its token.
 
 ## Videos and the app download
 
-Both live in `media/`. `media/media.json` lists the YouTube ids and the name of
-the `.apk` file in that folder; `media/README.md` says how to change them.
-`build-apk.ps1` builds the app and drops it in as `media/med-flex.apk`. Videos
+`media/media.json` lists the YouTube ids and where the `.apk` is. It points at
+the newest GitHub release, so a new version tag updates the download with no
+change here; `media/README.md` says how to use a local file instead. Videos
 play through youtube-nocookie.com.
 
 ## Preview
