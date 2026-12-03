@@ -49,6 +49,18 @@ needs its own copy. Without a key the server still runs, and voice clients get
 `ai_unavailable`. Optional: `GEMINI_LIVE_MODEL` (default `gemini-3.8-live`) and
 `GEMINI_VOICE`.
 
+### Start at login
+
+Double-click `setup-autostart.cmd` once. It puts a launcher in the Windows Startup
+folder that opens `start-server.cmd` and runs the Cloudflare tunnel (made with
+`cloudflared tunnel create`, default name `med-flex`) to `http://localhost:8000`.
+No admin rights needed. For a PC nobody logs in to, turn on Windows auto-login.
+
+```powershell
+.\setup-autostart.cmd -TunnelName my-tunnel   # another tunnel name
+.\setup-autostart.cmd -Remove                 # stop starting at login
+```
+
 ## Update the server PC
 
 Close the running server, then double-click `update-server.cmd`. It:
