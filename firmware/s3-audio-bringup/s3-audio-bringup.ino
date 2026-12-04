@@ -410,11 +410,24 @@ void setup() {
   // ESP-SR wants at least one command phrase. It never leaves wake-word mode
   // here, so the phrase is never listened for.
   // [TH] ESP-SR ต้องมีวลีคำสั่งอย่างน้อยหนึ่งวลี แต่ที่นี่ไม่ออกจากโหมดคำปลุกเลย จึงไม่เคยถูกฟัง
+  // WAKE_WORD 0: ESP_SR.begin() on core 3.3.11 panics while building the
+  // MultiNet commands (multinet7_quantized.c build_fsts), with heap and PSRAM
+  // free, so the S3 boot-looped. Off until that is fixed; the talk button and
+  // the v key do not use ESP-SR.
+  // [TH] WAKE_WORD 0: ESP_SR.begin() บนคอร์ 3.3.11 แครชตอนสร้างคำสั่ง MultiNet ทั้งที่ RAM และ PSRAM ว่าง
+  //      S3 จึงรีบูตวน ปิดไว้จนกว่าจะแก้ได้ ปุ่มพูดและปุ่ม v ไม่ได้ใช้ ESP-SR
+#ifndef WAKE_WORD
+#define WAKE_WORD 0
+#endif
+#if WAKE_WORD
   static const sr_cmd_t unused[] = {{0, "hello"}};
   ESP_SR.onEvent(onSrEvent);
   srReady = ESP_SR.begin(micI2s, unused, 1, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M");
   say(srReady ? "wake word: say \"Hi ESP\"\n"
               : "wake word failed to start: flash with PartitionScheme=esp_sr_16\n");
+#else
+  say("wake word off: press the talk button or send v to talk to the AI\n");
+#endif
   info();
   help();
   listCues();
