@@ -178,7 +178,13 @@ void voiceBegin() {
   playBuf = xStreamBufferCreateStatic(PLAY_BUF_BYTES, 2, storage, &sb);
   xTaskCreatePinnedToCore(playTask, "voicePlay", 4096, nullptr, 5, nullptr, 1);
   ws.onEvent(onEvent);
-  ws.setReconnectInterval(60000);  // one conversation per press, never auto-redial
+  // No long reconnect interval: begin() zeroes the last-failure time, so a 60 s
+  // interval blocked every connect in the first minute after boot and for a
+  // minute after each conversation. There is no auto-redial anyway, because
+  // ws.loop() only runs while a conversation is open.
+  // [TH] ไม่ตั้งช่วงรอเชื่อมต่อใหม่ยาว ๆ เพราะ begin() ตั้งเวลาล้มเหลวล่าสุดเป็น 0
+  //      ช่วง 60 วินาทีจึงบล็อกการเชื่อมต่อทุกครั้งในนาทีแรกหลังเปิดเครื่อง และหนึ่งนาทีหลังทุกบทสนทนา
+  //      และไม่มีการต่อใหม่เองอยู่แล้ว เพราะเรียก ws.loop() เฉพาะตอนมีบทสนทนาเปิดอยู่
 
   WiFi.mode(WIFI_STA);
   WiFi.begin(WIFI_SSID, WIFI_PASS);

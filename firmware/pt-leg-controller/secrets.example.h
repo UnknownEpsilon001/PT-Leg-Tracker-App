@@ -8,3 +8,9 @@
 #pragma once
 
 #define SERVER_TOKEN ""
+
+// Optional: Wi-Fi for a bench board with no CYD attached. Keep these empty for
+// release builds; the CYD or the app overwrite them once they save settings.
+// [TH] ไม่บังคับ: WiFi สำหรับบอร์ดทดสอบที่ไม่ได้ต่อจอ CYD รุ่นที่ปล่อยให้เว้นว่าง
+#define DEFAULT_WIFI_SSID ""
+#define DEFAULT_WIFI_PASS ""

@@ -3,6 +3,16 @@
 #include "settings.h"
 #include <Preferences.h>
 #include "config.h"
+#if __has_include("secrets.h")
+#include "secrets.h"
+#endif
+// Wi-Fi for a bench board with no CYD to hand it one. Release builds leave it
+// empty, and anything the CYD or the app saves replaces it.
+// [TH] WiFi สำหรับบอร์ดทดสอบที่ไม่มีจอ CYD ส่งค่าให้ รุ่นที่ปล่อยจะเว้นว่าง และค่าที่จอหรือแอปบันทึกจะใช้แทน
+#ifndef DEFAULT_WIFI_SSID
+#define DEFAULT_WIFI_SSID ""
+#define DEFAULT_WIFI_PASS ""
+#endif
 
 static const char* NS = "ptleg";  // ชื่อเนมสเปซใน NVS
 
@@ -45,8 +55,8 @@ void settingsLoad(DeviceSettings& s) {
   // [TH] เปิดแบบอ่านอย่างเดียว (true) ; ถ้าไม่มีคีย์ให้คืนค่าตั้งต้นจาก config.h
   Preferences p;
   p.begin(NS, true);
-  s.wifiSsid = p.getString("ssid", "");
-  s.wifiPass = p.getString("pass", "");
+  s.wifiSsid = p.getString("ssid", DEFAULT_WIFI_SSID);
+  s.wifiPass = p.getString("pass", DEFAULT_WIFI_PASS);
   s.serverUrl = p.getString("server", "");
   // An empty or missing URL falls back to the project's current server.
   // [TH] ถ้าไม่มีหรือว่าง ใช้เซิร์ฟเวอร์ปัจจุบันของโครงการ

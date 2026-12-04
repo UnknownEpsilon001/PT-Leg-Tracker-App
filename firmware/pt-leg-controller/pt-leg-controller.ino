@@ -41,6 +41,7 @@
 #include "net.h"
 #include "link.h"
 #include "rtc.h"
+#include "voice.h"
 #include <time.h>
 #include <sys/time.h>
 #include <esp_sntp.h>
@@ -358,6 +359,7 @@ static void applySettings(const DeviceSettings& s) {
                   gSettings.maxTravelSec * 1000u, gSettings.targetReps};
   actuatorSetCap(gSettings.maxTravelSec * 1000u + 500u);
   netBegin(gSettings);
+  voiceConfigure(gSettings);
 }
 
 // The cycle times set the actuator's hard cap, so they are clamped here rather
@@ -825,6 +827,7 @@ void setup() {
                   gSettings.maxTravelSec * 1000u, gSettings.targetReps};
   actuatorSetCap(gSettings.maxTravelSec * 1000u + 500u);
   netBegin(gSettings);
+  voiceBegin(gSettings);  // its own task on core 0 — งานแยกบนคอร์ 0
   // UTC, no DST rule: every epoch on the wire is UTC and the CYD adds the Thai
   // offset only when it formats a datetime for the log.
   // [TH] ตั้งเป็น UTC ล้วน ไม่ใส่เขตเวลา เพราะเวลาที่ส่งกันเป็น UTC ทั้งหมด
@@ -1410,6 +1413,9 @@ void loop() {
     LinkDone d{gSession.finalElapsedSec(), gSession.finalReps(), epoch, gSession.finalFaulted(),
                gSessionUid};
     gLink.sendDone(d);
+    // The assistant asks how the leg feels, but only after a session that moved it.
+    // [TH] ผู้ช่วยถามอาการขา เฉพาะหลังรอบที่ได้ขยับขาจริง
+    if (gSession.finalReps() > 0 && !gSession.finalFaulted()) voiceSessionEnded();
   }
   // [TH] ส่งเหตุการณ์ "เพิ่งเริ่ม" (ตรวจจับขอบสัญญาณครั้งเดียว)
   if (gSession.takeStartedEdge()) {

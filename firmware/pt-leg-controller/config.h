@@ -8,13 +8,13 @@
 // PSRAM), built with PartitionScheme=esp_sr_16. Never use these S3 pins here:
 // 0, 3, 45, 46 (strapping), 19/20 (USB), 26-37 (flash and octal PSRAM), 38/48
 // (RGB LED on DevKitC-1 revisions), 43/44 (USB-serial bridge). The voice
-// hardware owns 4-7 and 15-17 (see audio.h).
+// hardware owns 4-7 and 15-17 (audio pins below).
 //   motor  RPWM 10, LPWM 11, R_EN+L_EN 12   buttons START 13, STOP 14
 //   lamp relay 21   RTC SDA 8 / SCL 9   CYD link TX 1 -> CYD RX, RX 2 <- CYD TX
 // [TH] บอร์ดควบคุมคือ ESP32-S3 N16R8 (DevKitC-1 แฟลช 16 MB, PSRAM แบบ octal 8 MB)
 //      คอมไพล์ด้วย PartitionScheme=esp_sr_16 ห้ามใช้ขาเหล่านี้: 0, 3, 45, 46 (ขากำหนดโหมดบูต)
 //      19/20 (USB), 26-37 (แฟลชและ PSRAM), 38/48 (ไฟ RGB บนบอร์ด), 43/44 (ชิปแปลง USB)
-//      ฮาร์ดแวร์เสียงใช้ขา 4-7 และ 15-17 (ดู audio.h)
+//      ฮาร์ดแวร์เสียงใช้ขา 4-7 และ 15-17 (ดูขาเสียงด้านล่าง)
 
 #include "build_id.h"
 
@@ -237,6 +237,18 @@
 //      RX ของ S3 รับจาก TX ของ CYD (ขา 27) และต่อกราวด์ร่วมกัน
 #define PIN_LINK_TX 1
 #define PIN_LINK_RX 2
+
+// Voice assistant hardware (audio.cpp, voice.cpp). INMP441 mic with L/R to GND,
+// MAX98357 amp with SD and GAIN left open. Talk button to GND, momentary.
+// [TH] ฮาร์ดแวร์ผู้ช่วยเสียง ไมค์ INMP441 ต่อ L/R ลงกราวด์ แอมป์ MAX98357 ปล่อยขา SD และ GAIN ว่าง
+//      ปุ่มพูดต่อลงกราวด์ แบบกดติดปล่อยดับ
+#define PIN_MIC_SCK 4
+#define PIN_MIC_WS 5
+#define PIN_MIC_SD 6
+#define PIN_TALK_BTN 7
+#define PIN_AMP_BCLK 15
+#define PIN_AMP_LRC 16
+#define PIN_AMP_DIN 17
 
 // Pairing code a machine answers to before anyone configures one. Matches the
 // phone app's zero-setup default, so a fresh machine and a fresh app find each

@@ -104,7 +104,7 @@ bool netHasServer() {
 // The device code is typed by hand and may hold any character, so it is encoded
 // before it goes into a query string.
 // [TH] รหัสอุปกรณ์พิมพ์เองจึงอาจมีอักขระใดก็ได้ ต้องเข้ารหัสก่อนใส่ใน query string
-static String urlEncode(const String& s) {
+String netUrlEncode(const String& s) {
   static const char* HEXDIG = "0123456789ABCDEF";
   String out;
   for (size_t i = 0; i < s.length(); i++) {
@@ -267,7 +267,7 @@ static void netTask(void*) {
         job = UPLOAD;
       } else if (now - lastPoll >= POLL_MS && !(hbBody.length() && !evCount && !lastWasBeat)) {
         url = baseUrl + "/api/device/command";
-        if (devCode.length()) url += "?deviceId=" + urlEncode(devCode);
+        if (devCode.length()) url += "?deviceId=" + netUrlEncode(devCode);
         job = POLL;
       } else if (hbBody.length() && !evCount) {
         // Never while an event waits for its retry: a heartbeat sent in that gap

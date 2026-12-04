@@ -41,3 +41,5 @@ String netPollCommand(int16_t* targetOut = nullptr, NetTimings* timingsOut = nul
 void netQueueEvent(const char* type, uint32_t elapsedSec, uint16_t reps, const String& uid); // one-slot buffer, retried until 2xx
                                              // [TH] ใส่เหตุการณ์ลงคิว ส่งซ้ำจนกว่าจะได้ 2xx
 void netHeartbeat(const char* state, uint32_t elapsedSec, uint16_t reps, uint16_t target); // fire-and-forget — ส่งแล้วไม่รอผล
+// Percent-encodes a value for a query string. — เข้ารหัสค่าสำหรับใส่ใน query string
+String netUrlEncode(const String& s);
