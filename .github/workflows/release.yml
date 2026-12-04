@@ -31,7 +31,7 @@ env:
   ESP32_CORE: "3.3.11"
   ESP32_INDEX: https://espressif.github.io/arduino-esp32/package_esp32_index.json
   # Same pins as firmware/README.md and this PC's library folder.
-  LIBS: lvgl@8.4.0 TFT_eSPI@2.5.43 ArduinoJson@7.4.3 RTClib@2.1.4
+  LIBS: lvgl@8.4.0 TFT_eSPI@2.5.43 ArduinoJson@7.4.3 RTClib@2.1.4 WebSockets@2.7.2
 
 jobs:
   version:
@@ -100,14 +100,14 @@ jobs:
             --output-dir out/display firmware/pt-leg-display
           mkdir -p dist
           cp out/display/pt-leg-display.ino.bin dist/med-flex-display.bin
-      # Compile check only. config.h still has the classic ESP32 pin map, which is
-      # not safe on the S3, so no controller image ships until the S3 port lands.
-      # [TH] ตรวจแค่ว่าคอมไพล์ผ่าน config.h ยังเป็นผังขาของ ESP32 รุ่นเก่า ใช้กับ S3 ไม่ได้ จึงยังไม่ปล่อยไฟล์ตัวควบคุม
-      - name: Controller (ESP32-S3, compile check)
+      # Same board settings as firmware/tools/flash.ps1.
+      # [TH] ใช้ค่าบอร์ดเดียวกับ firmware/tools/flash.ps1
+      - name: Controller (ESP32-S3)
         run: |
           arduino-cli compile \
-            --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=cdc,PartitionScheme=esp_sr_16" \
-            firmware/pt-leg-controller
+            --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" \
+            --output-dir out/controller firmware/pt-leg-controller
+          cp out/controller/pt-leg-controller.ino.bin dist/med-flex-controller.bin
       - uses: actions/upload-artifact@v4
         with:
           name: firmware

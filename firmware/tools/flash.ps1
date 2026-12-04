@@ -14,7 +14,7 @@
 #   .\firmware\tools\flash.ps1 -Action auto -Board both -Port COM4 -DisplayPort COM5
 #   .\firmware\tools\flash.ps1 -Check               # run the guards, flash nothing
 #
-# PULL THE UART JUMPERS BEFORE FLASHING. The controller's Serial2 (GPIO 16/17)
+# PULL THE UART JUMPERS BEFORE FLASHING. The controller's Serial2 (GPIO 1/2)
 # and the CYD's (GPIO 22/27) are wired together on an assembled machine. Left
 # connected, the board being flashed is driven by a board that is not in reset,
 # which fakes boot-mode and checksum failures that look like a dead flash chip.
@@ -49,7 +49,16 @@ $scriptArguments = $PSBoundParameters
 # [TH] PartitionScheme=huge_app จำเป็น ไม่ใช่ตัวเลือก สเก็ตช์ฝั่งจอใหญ่เกินพาร์ทิชันมาตรฐาน
 # Required, not optional: the default scheme leaves 1.31 MB for the app and the
 # display sketch lands at 97% of that. See "Build" in firmware/README.md.
-$FQBN = "esp32:esp32:esp32:PartitionScheme=huge_app"
+# The controller is an ESP32-S3 N16R8. CDCOnBoot=default puts Serial on UART0,
+# the board's CH343 USB-serial socket, which is the port this script finds.
+# esp_sr_16 is the voice layout: two 3 MB app slots, LittleFS for the cues.
+# [TH] คอนโทรลเลอร์คือ ESP32-S3 N16R8 CDCOnBoot=default ทำให้ Serial ออกทาง UART0
+#      ซึ่งคือช่อง USB ที่ใช้ชิป CH343 ของบอร์ด esp_sr_16 มีช่องแอปสองช่อง ช่องละ 3 MB และ LittleFS สำหรับเสียงแจ้ง
+$FQBN = @{
+    controller = "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16"
+    display    = "esp32:esp32:esp32:PartitionScheme=huge_app"
+}
+$Chip = @{ controller = "esp32s3"; display = "esp32" }
 
 $repoRoot = Resolve-Path (Join-Path $PSScriptRoot "..\..")
 $firmware = Join-Path $repoRoot "firmware"
@@ -147,10 +156,10 @@ function Resolve-Esptool {
     return $exe
 }
 
-# [TH] แยกพอร์ตด้วย VID ของชิป USB-serial ที่ใช้ในเครื่องนี้: คอนโทรลเลอร์ CP210x,
+# [TH] แยกพอร์ตด้วย VID ของชิป USB-serial ที่ใช้ในเครื่องนี้: คอนโทรลเลอร์ CH343 ของบอร์ด S3 หรือ USB ในตัว S3,
 #      จอ CYD CH340/CH9102 ถ้าพบหลายตัวในกลุ่มเดียวกันจะหยุดแทนการเดา
-# Identify this machine's two boards by their USB bridges: controller = CP210x,
-# display/CYD = CH340/CH9102. Explicit -Port/-DisplayPort always wins. If two
+# Identify this machine's two boards by their USB bridges: controller = the S3
+# board's CH343 (1A86:55D3) or the S3's own USB (303A), display/CYD = CH340/CH9102. Explicit -Port/-DisplayPort always wins. If two
 # matching bridges exist, stop rather than flash a guessed board.
 function Get-EspPorts {
     if (-not (Get-Command arduino-cli -CommandType Application -ErrorAction SilentlyContinue)) {
@@ -167,9 +176,12 @@ function Get-EspPorts {
     } | ForEach-Object {
         $vid = ([string]$_.port.properties.vid).Trim().ToUpperInvariant()
         if ($vid -match "^[0-9A-F]{4}$") { $vid = "0X$vid" }
+        $usbPid = ([string]$_.port.properties.pid).Trim().ToUpperInvariant()
+        if ($usbPid -match "^[0-9A-F]{4}$") { $usbPid = "0X$usbPid" }
         [pscustomobject]@{
             Address = [string]$_.port.address
             Vid = $vid
+            Pid = $usbPid
             Label = [string]$_.port.label
             ProtocolLabel = [string]$_.port.protocol_label
         }
@@ -182,12 +194,10 @@ function Get-EspPorts {
     return @($ports | Sort-Object Address)
 }
 
-function Get-PortRole([string]$vid) {
-    switch ($vid) {
-        "0X10C4" { "controller" }
-        "0X1A86" { "display" }
-        default  { "unknown" }
-    }
+function Get-PortRole([string]$vid, [string]$usbPid) {
+    if ($vid -eq "0X303A" -or ($vid -eq "0X1A86" -and $usbPid -eq "0X55D3")) { return "controller" }
+    if ($vid -eq "0X1A86") { return "display" }
+    return "unknown"
 }
 
 function Show-EspPorts($ports) {
@@ -196,8 +206,8 @@ function Show-EspPorts($ports) {
         return
     }
     foreach ($item in $ports) {
-        $role = Get-PortRole $item.Vid
-        Write-Host ("{0,-8} {1,-12} VID {2}  {3}" -f $item.Address, $role, $item.Vid, $item.Label)
+        $role = Get-PortRole $item.Vid $item.Pid
+        Write-Host ("{0,-8} {1,-12} VID {2} PID {3}  {4}" -f $item.Address, $role, $item.Vid, $item.Pid, $item.Label)
     }
 }
 
@@ -216,15 +226,15 @@ function Resolve-RolePort([string]$role, $ports) {
             throw "Explicit $role port $explicit is not currently detected. Run -Action ports."
         }
         if ($found.Count -gt 1) { throw "Port inventory contains duplicate entries for $explicit." }
-        $detectedRole = Get-PortRole $found[0].Vid
+        $detectedRole = Get-PortRole $found[0].Vid $found[0].Pid
         if (-not $AllowPortRoleMismatch -and $detectedRole -ne "unknown" -and $detectedRole -ne $role) {
             throw "$explicit is detected as $detectedRole, not $role. Check the cables/arguments, or pass -AllowPortRoleMismatch for replacement hardware."
         }
         return $found[0].Address
     }
 
-    $wantedVid = if ($role -eq "controller") { "0X10C4" } else { "0X1A86" }
-    $matches = @($ports | Where-Object { $_.Vid -eq $wantedVid })
+    $wantedVid = if ($role -eq "controller") { "1A86:55D3 or 303A" } else { "1A86" }
+    $matches = @($ports | Where-Object { (Get-PortRole $_.Vid $_.Pid) -eq $role })
     if ($matches.Count -eq 1) { return $matches[0].Address }
     if ($matches.Count -eq 0) {
         $flag = if ($role -eq "controller") { "-Port COMx" } else { "-DisplayPort COMx" }
@@ -298,7 +308,7 @@ function Get-SourceHash($info) {
         # The build flags are hashed too: a new commit must rebuild, or the [BUILD]
         # line would name the commit before it.
         $id = Get-BuildId
-        $payload = [Text.Encoding]::UTF8.GetBytes(($FQBN + "`n" + "$($id.Commit) $($id.Branch)" + "`n" + ($parts -join "`n")))
+        $payload = [Text.Encoding]::UTF8.GetBytes(($FQBN[$info.Role] + "`n" + "$($id.Commit) $($id.Branch)" + "`n" + ($parts -join "`n")))
         return ([BitConverter]::ToString($sha.ComputeHash($payload))).Replace("-", "")
     } finally {
         $sha.Dispose()
@@ -329,7 +339,7 @@ function Get-BuildArtifactHashes($info) {
 function Test-BuildCurrent($info, [string]$sourceHash) {
     if (-not (Test-Path $info.StatePath)) { return $false }
     try { $state = Get-Content -Raw $info.StatePath | ConvertFrom-Json } catch { return $false }
-    if ($state.schemaVersion -ne 2 -or $state.sourceHash -ne $sourceHash -or $state.fqbn -ne $FQBN) {
+    if ($state.schemaVersion -ne 2 -or $state.sourceHash -ne $sourceHash -or $state.fqbn -ne $FQBN[$info.Role]) {
         return $false
     }
     if ($null -eq $state.artifacts) { return $false }
@@ -556,6 +566,15 @@ function Install-StagedBuild($activeInfo, $stagedInfo) {
         }
         throw
     } finally {
+        # [TH] เก็บไฟล์ *_flashed.bin ไว้ อัปโหลดครั้งถัดไปจะเขียนเฉพาะส่วนที่เปลี่ยน ไม่ต้องเขียน srmodels.bin 3.3 MB ใหม่ทุกครั้ง
+        # Keep the core uploader's *_flashed.bin copies of what is on the chip. Its
+        # --diff-with then rewrites only changed sectors, so the 3.3 MB srmodels.bin
+        # is skipped instead of written in full after every compile. A copy that no
+        # longer matches the chip just makes esptool fall back to a full write.
+        if ($installSucceeded -and (Test-Path $backupPath)) {
+            Get-ChildItem -LiteralPath $backupPath -Filter "*_flashed.bin" -File |
+                Copy-Item -Destination $activeInfo.BuildPath -ErrorAction SilentlyContinue
+        }
         # Delete the backup only after the staged build is definitely active.
         # If rollback itself fails, leave the last good build recoverable.
         if ($installSucceeded -and (Test-Path $backupPath)) {
@@ -601,7 +620,7 @@ function Invoke-Compile([string]$role, [switch]$OnlyWhenChanged) {
         $cli = (Get-Command arduino-cli -CommandType Application | Select-Object -First 1).Source
         $expected = if ($role -eq "display") { 180 } else { 120 }
         Invoke-NativeWithProgress -FilePath $cli -ArgumentList @(
-            "compile", "--fqbn", $FQBN, "--build-path", $workPath,
+            "compile", "--fqbn", $FQBN[$role], "--build-path", $workPath,
             "--build-property", "compiler.cpp.extra_flags=-I$infoDir", $stagedInfo.Path
         ) -Activity "Compiling $role" -Kind compile -ExpectedSeconds $expected
         Get-ChildItem -LiteralPath $workPath -File | Copy-Item -Destination $stagedInfo.BuildPath
@@ -609,7 +628,7 @@ function Invoke-Compile([string]$role, [switch]$OnlyWhenChanged) {
         [pscustomobject]@{
             schemaVersion = 2
             sourceHash = $hash
-            fqbn = $FQBN
+            fqbn = $FQBN[$role]
             compiledAt = (Get-Date).ToString("o")
             artifacts = $artifacts
         } | ConvertTo-Json -Depth 4 | Set-Content -Encoding UTF8 $stagedInfo.StatePath
@@ -637,11 +656,11 @@ function Invoke-Upload([string]$role, [string]$comPort) {
         return
     }
     try {
-        if ($Erase) { Invoke-Erase $comPort }
+        if ($Erase) { Invoke-Erase $role $comPort }
         Write-Host "uploading $role -> $comPort" -ForegroundColor Cyan
         $cli = (Get-Command arduino-cli -CommandType Application | Select-Object -First 1).Source
         Invoke-NativeWithProgress -FilePath $cli -ArgumentList @(
-            "upload", "-p", $comPort, "--fqbn", $FQBN, "--build-path", $info.BuildPath, $info.Path
+            "upload", "-p", $comPort, "--fqbn", $FQBN[$role], "--build-path", $info.BuildPath, $info.Path
         ) -Activity "Uploading $role to $comPort" -Kind upload -ExpectedSeconds 30
     } catch [OperationCanceledException] {
         throw
@@ -653,7 +672,7 @@ function Invoke-Upload([string]$role, [string]$comPort) {
     Write-Host "done: $role on $comPort" -ForegroundColor Green
 }
 
-function Invoke-Erase([string]$comPort) {
+function Invoke-Erase([string]$role, [string]$comPort) {
     # [TH] ลบแฟลชทั้งชิป ใช้เมื่อเปลี่ยน partition scheme หรือบอร์ดบูตวนไม่ขึ้น
     #      ค่าใน NVS หายด้วย ฝั่งคอนโทรลเลอร์คือรหัส WiFi และรหัสเครื่อง
     # Whole-chip erase. Needed when the partition scheme changes: uploading a new
@@ -663,7 +682,7 @@ function Invoke-Erase([string]$comPort) {
     $esptool = Resolve-Esptool
     Write-Host "erasing $comPort with $esptool" -ForegroundColor Yellow
     Invoke-NativeWithProgress -FilePath $esptool -ArgumentList @(
-        "--chip", "esp32", "--port", $comPort, "--baud", "921600", "erase_flash"
+        "--chip", $Chip[$role], "--port", $comPort, "--baud", "921600", "erase_flash"
     ) -Activity "Erasing $comPort" -Kind erase -ExpectedSeconds 20
 }
 
@@ -790,7 +809,7 @@ function Invoke-SelectedAction {
 
     if ($Action -in @("upload", "auto")) {
         Write-Host ""
-        Write-Host "UART jumpers off? Disconnect controller GPIO 16/17 and CYD GPIO 22/27" -ForegroundColor Yellow
+        Write-Host "UART jumpers off? Disconnect controller GPIO 1/2 and CYD GPIO 22/27" -ForegroundColor Yellow
         Write-Host "before uploading." -ForegroundColor Yellow
         # Compilation can take minutes. Confirm no board disappeared or moved.
         $freshPorts = @(Get-EspPorts)

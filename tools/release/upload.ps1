@@ -4,7 +4,8 @@
 # Flashes the prebuilt controller and CYD firmware in this release folder. No
 # Arduino install needed: esptool.exe ships next to this script. Each board is
 # found by its USB-serial chip, the same rule firmware/tools/flash.ps1 uses:
-# controller = CP210x (VID 10C4), CYD display = CH340/CH9102 (VID 1A86).
+# controller = the ESP32-S3 board's CH343 (1A86:55D3) or the S3's own USB (303A),
+# CYD display = CH340/CH9102 (VID 1A86).
 #
 #   upload.cmd                                   # flash every board plugged in
 #   upload.cmd -Board controller
@@ -36,14 +37,25 @@ if (-not (Test-Path $esptool)) {
     throw "esptool.exe is missing from $PSScriptRoot"
 }
 
-$vids = @{ controller = "VID_10C4"; display = "VID_1A86" }
+$chips = @{ controller = "esp32s3"; display = "esp32" }
+$bridges = @{ controller = "1A86:55D3 or 303A"; display = "1A86" }
 $explicit = @{ controller = $ControllerPort; display = $DisplayPort }
 
 $serialPorts = @(Get-CimInstance Win32_PnPEntity -Filter "PNPClass = 'Ports'" |
     Where-Object { $_.Name -match '\((COM\d+)\)' })
 
-function Find-Ports([string]$vid) {
-    @($serialPorts | Where-Object { $_.PNPDeviceID -like "*$vid*" } |
+# The S3 board's CH343 shares its vendor ID with the CYD's CH340, so the
+# product ID tells them apart.
+# [TH] CH343 ของบอร์ด S3 ใช้รหัสผู้ผลิตเดียวกับ CH340 ของจอ CYD จึงแยกด้วยรหัสสินค้า
+function Get-PortRole($dev) {
+    $id = $dev.PNPDeviceID
+    if ($id -like "*VID_303A*" -or $id -like "*VID_1A86&PID_55D3*") { return "controller" }
+    if ($id -like "*VID_1A86*") { return "display" }
+    return "unknown"
+}
+
+function Find-Ports([string]$role) {
+    @($serialPorts | Where-Object { (Get-PortRole $_) -eq $role } |
         ForEach-Object { [regex]::Match($_.Name, '\((COM\d+)\)').Groups[1].Value } |
         Sort-Object -Unique)
 }
@@ -54,8 +66,8 @@ function Find-Ports([string]$vid) {
 function Assert-PortRole([string]$role, [string]$port) {
     $other = if ($role -eq "controller") { "display" } else { "controller" }
     $dev = $serialPorts | Where-Object { $_.Name -match "\($([regex]::Escape($port))\)" } | Select-Object -First 1
-    if ($dev -and $dev.PNPDeviceID -like "*$($vids[$other])*") {
-        throw "$port is a $other board ($($vids[$other])), not the $role. Check the port numbers."
+    if ($dev -and (Get-PortRole $dev) -eq $other) {
+        throw "$port is a $other board ($($bridges[$other])), not the $role. Check the port numbers."
     }
 }
 
@@ -67,7 +79,7 @@ function Resolve-Port([string]$role) {
     # @() again here: a one-item result comes back from the function as a bare
     # string, and "COM8"[0] is "C"
     # [TH] ต้องครอบ @() อีกครั้ง ผลลัพธ์รายการเดียวจะกลับมาเป็นสตริงเปล่า และ "COM8"[0] คือ "C"
-    $found = @(Find-Ports $vids[$role])
+    $found = @(Find-Ports $role)
     if ($found.Count -gt 1) {
         $flag = if ($role -eq "controller") { "-ControllerPort" } else { "-DisplayPort" }
         throw "More than one $role board found ($($found -join ', ')). Unplug the extra one or pass $flag."
@@ -84,7 +96,7 @@ function Invoke-Esptool([string[]]$argList, [string]$what) {
 function Publish-Board([string]$role, [string]$port) {
     $dir = Join-Path $PSScriptRoot "firmware\$role"
     $lines = @(Get-Content (Join-Path $dir "flash_args") | Where-Object { $_.Trim() })
-    $argList = @("--chip", "esp32", "--port", $port, "--baud", "921600",
+    $argList = @("--chip", $chips[$role], "--port", $port, "--baud", "921600",
         "--before", "default-reset", "--after", "hard-reset", "write-flash") + (-split $lines[0])
     foreach ($line in $lines[1..($lines.Count - 1)]) {
         $offset, $file = -split $line
@@ -92,7 +104,7 @@ function Publish-Board([string]$role, [string]$port) {
     }
     if ($Erase) {
         Write-Host "  erasing the whole chip (about 20 s)..."
-        Invoke-Esptool @("--chip", "esp32", "--port", $port, "erase-flash") "erase of $role on $port"
+        Invoke-Esptool @("--chip", $chips[$role], "--port", $port, "erase-flash") "erase of $role on $port"
     }
     Write-Host "  writing 4 images; esptool shows the percent for each"
     Invoke-Esptool $argList "upload of $role on $port"
@@ -108,10 +120,10 @@ $plan = [ordered]@{}
 foreach ($role in $roles) {
     $port = Resolve-Port $role
     if ($port) { $plan[$role] = $port }
-    elseif ($Board -ne "both") { throw "No $role board found (USB $($vids[$role])). Plug it in or pass its port." }
+    elseif ($Board -ne "both") { throw "No $role board found (USB $($bridges[$role])). Plug it in or pass its port." }
     else { Write-Host "no $role board plugged in - skipped" -ForegroundColor Yellow }
 }
-if ($plan.Count -eq 0) { throw "No controller (CP210x) or CYD (CH340) board found. Plug one in and retry." }
+if ($plan.Count -eq 0) { throw "No controller (S3, CH343) or CYD (CH340) board found. Plug one in and retry." }
 
 foreach ($role in $plan.Keys) { Write-Host ("{0,-11} -> {1}" -f $role, $plan[$role]) }
 Write-Host "Pull the controller<->CYD UART jumpers first; a connected link fakes flash errors." -ForegroundColor Yellow

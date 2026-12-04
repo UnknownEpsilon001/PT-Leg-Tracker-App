@@ -21,11 +21,11 @@ import tempfile
 from pathlib import Path
 
 # Asset names stay the same every release, so .../releases/latest/download/<name>
-# always points at the newest one. The controller joins this table once the S3
-# port has its pin map.
-# [TH] ชื่อไฟล์คงที่ทุกรีลีส ลิงก์ latest/download จึงชี้ไฟล์ล่าสุดเสมอ ตัวควบคุมจะเพิ่มเมื่อพอร์ต S3 มีผังขาแล้ว
+# always points at the newest one.
+# [TH] ชื่อไฟล์คงที่ทุกรีลีส ลิงก์ latest/download จึงชี้ไฟล์ล่าสุดเสมอ
 IMAGES = {
     "med-flex-display.bin": {"role": "display", "chip": "esp32"},
+    "med-flex-controller.bin": {"role": "controller", "chip": "esp32s3"},
 }
 APK = "med-flex.apk"
 
@@ -82,8 +82,10 @@ def self_test() -> None:
     with tempfile.TemporaryDirectory() as tmp:
         d = Path(tmp)
         (d / "med-flex-display.bin").write_bytes(b"\xe9display")
+        (d / "med-flex-controller.bin").write_bytes(b"\xe9controller")
         (d / APK).write_bytes(b"PK apk")
         m = build("1.3.0", "abc1234", d)
+        assert m["images"][1]["role"] == "controller" and m["images"][1]["chip"] == "esp32s3"
         assert m["images"][0]["role"] == "display" and m["images"][0]["chip"] == "esp32"
         assert m["images"][0]["sha256"] == hashlib.sha256(b"\xe9display").hexdigest()
         assert m["images"][0]["size"] == 8
