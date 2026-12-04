@@ -21,11 +21,11 @@ Vocational innovation research project (Thai OVEC / วท.ววน. funding, F
 ```
 ┌──────────────┐        ┌──────────┐        ┌─────────────────┐
 │ เครื่องกายภาพ │  WiFi  │  Server  │  HTTP  │  Android App    │
-│ (ESP32)      ├───────►│          │◄───────┤  (Vue+Capacitor)│
+│ (ESP32-S3)   ├───────►│          │◄───────┤  (Vue+Capacitor)│
 └──────────────┘ upload └──────────┘  pull  └─────────────────┘
 ```
 
-1. **ESP32** on the leg therapy device records session data and uploads it to the server
+1. **ESP32-S3** controller on the leg therapy device runs the motor and the voice assistant, records session data and uploads it to the server. A CYD touchscreen is the panel
 2. **Server** stores session history
 3. **App** pulls the data, then displays and analyzes it (session time, pain level, progress)
 
@@ -44,7 +44,7 @@ Knowledge base on knee OA · self-care manual · exercise program with demo vide
 
 | Layer  | Tech |
 |--------|------|
-| Device | ESP32 (separate firmware repo) |
+| Device | ESP32-S3 N16R8 controller + ESP32 CYD display (`firmware/`) |
 | App    | Vue 3, TypeScript, Pinia, Vue Router |
 | Build  | Vite |
 | Mobile | Capacitor 8 (Android) |

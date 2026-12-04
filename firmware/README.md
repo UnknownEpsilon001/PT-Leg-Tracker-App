@@ -4,7 +4,7 @@ Two ESP32s per machine:
 
 | Sketch | Board | Job |
 |---|---|---|
-| `pt-leg-controller/` | plain ESP32 dev board (`esp32:esp32:esp32`) | BTS7960 motor drive, timed motion state machine, panel buttons + lamps, Wi-Fi + server client, NVS settings |
+| `pt-leg-controller/` | ESP32-S3 N16R8 DevKitC-1 (`esp32:esp32:esp32s3`) | BTS7960 motor drive, timed motion state machine, panel buttons + lamps, Wi-Fi + server client, NVS settings, voice assistant (mic, speaker, talk button) |
 | `pt-leg-display/` | ESP32-2432S028R "Cheap Yellow Display" (`esp32:esp32:esp32`) | LVGL touch UI only |
 
 They talk over UART (19200 8N1, cross-wired RX↔TX + common GND, each line
@@ -367,12 +367,56 @@ anyone is watching.
      ความดังถูกกำหนดที่เครื่องมือนั้นที่เดียว เพราะเฟิร์มแวร์ไม่มีการปรับความดังเลย
      คลิปถูกโหลดเข้าหน่วยความจำจนครบก่อนเล่น การ์ดจึงไม่ถูกอ่านระหว่างมีเสียง
 
+## ESP32-S3 offline mic and speaker test (`s3-audio-test/`)
+
+Use [s3-audio-test.ino](s3-audio-test/s3-audio-test.ino) to bench-test the
+ESP32-S3 N16R8, INMP441, and MAX98357A over USB. You only need the ESP32 Arduino
+core and a serial monitor. Keep motor power disconnected for the bench test.
+
+| Module | Connections to the ESP32-S3 |
+| --- | --- |
+| INMP441 mic | SCK → GPIO 4, WS → GPIO 5, SD → GPIO 6, VDD → 3.3 V, L/R and GND → GND |
+| MAX98357A amp | BCLK → GPIO 15, LRC → GPIO 16, DIN → GPIO 17, VIN → 5 V, GND → GND |
+
+Connect the speaker across the amp's `SPK+` and `SPK−` terminals. Use the
+[project wiring diagram](pin-layout.html#voice) for the full audio pinout.
+
+The offline sketch uses internal RAM. The bench board booted with **ESP32S3 Dev
+Module**, **Flash Size 16 MB**, **DIO 80 MHz**, **PSRAM Disabled**, and **USB CDC
+On Boot Enabled**. Keep the board's existing partition scheme. For the bench
+board, this was Arduino's **Default 4MB with spiffs** partition scheme, which
+uses the first 4 MB of the 16 MB flash. Select your board's port and upload.
+Reflash its previous sketch when you finish testing.
+
+Open Serial Monitor at **115200 baud** and send one letter at a time.
+
+| Send | What to check |
+| --- | --- |
+| `l` | Hear the mic through the speaker as you speak. Send `l` again to stop. Keep the speaker away from the mic to reduce feedback. |
+| `n` | Toggle Espressif noise suppression during live playback or before starting a new recording. It starts off after reset. |
+| `t` | Hear a short beep from the speaker. |
+| `m` | Compare the meter in a quiet room and while speaking near the mic. Send `m` again to stop the meter. |
+| `r` | Wait for `Recording for 3 seconds`, then say a short phrase. |
+| `p` | Listen for the phrase you just recorded. Repeat `p` to replay it. |
+| `h` | Show the command list. |
+
+To compare noise suppression, run a fan near the mic and send `l`. Speak the
+same phrase with suppression off and on. Keep the mic, speaker, and fan in
+place. The mic meter continues to display the raw input in both modes.
+
+If `t` is silent, check the amp's power, I²S wires, and speaker terminals. If
+the meter stays flat while you speak, check the mic's 3.3 V, I²S wires, and
+L/R connection to ground. `I2S setup: ... ready` only confirms that the S3
+configured its I²S ports. Use the beep, moving meter, and replay to confirm the
+hardware works.
+
 ## ESP32-S3 audio bring-up (`s3-audio-bringup/`)
 
 Step 3 of the voice assistant (`docs/superpowers/specs/2026-11-26-voice-assistant-design.md`).
-A standalone sketch for the new ESP32-S3 N16R8 controller board. It proves the
-INMP441 mic and the MAX98357 amp before any audio code moves into the
-controller. Wiring and the serial commands are at the top of the `.ino`.
+A standalone bench sketch for the ESP32-S3 N16R8 controller board. Since v1.1
+the controller sketch carries the same voice code, so this one stays as the
+audio test bench and the place to work on the wake word. Wiring and the serial
+commands are at the top of the `.ino`.
 
 1. Compile and upload with Flash Size 16MB, PSRAM "OPI PSRAM", USB CDC On
    Boot "Enabled" and Partition Scheme "ESP SR 16M". That scheme gives a 3 MB
@@ -397,11 +441,10 @@ controller. Wiring and the serial commands are at the top of the `.ino`.
    When the server or Gemini cannot be reached, it plays `/ai_offline.wav`, or
    `/stop.wav` until that cue exists. The serial log shows `[VOICE]` states and
    both sides' transcripts.
-5. Wake word (Step 5): say "Hi ESP". The board beeps (low then high) and opens
-   a conversation, the same as the button. This uses ESP-SR's built-in WakeNet
-   model until a custom "MedFlex" model is trained. WakeNet reads the mic
-   itself, so the sketch pauses it during a conversation, `r` and `m`, and
-   resumes it afterwards.
+5. Wake word (Step 5): off. `ESP_SR.begin()` on core 3.3.11 crashes while it
+   builds the MultiNet command list, and the S3 boot-loops, so `WAKE_WORD`
+   defaults to 0. Build with `-DWAKE_WORD=1` only to work on that crash. When
+   it is on, saying "Hi ESP" beeps and opens a conversation like the button.
 
 The cues play unchanged. The S3 widens the 8-bit samples to 16-bit as it plays.
 `micGain` and `volume` near the top of the sketch are the bench calibration
@@ -565,11 +608,19 @@ comment goes missing, which is as close to a gate as this coupling gets.
 ## Build
 
 ```powershell
-arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-controller
+arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" firmware/pt-leg-controller
 arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-display
 ```
 
-**`PartitionScheme=huge_app` is required, not optional.** The default scheme
+The two boards are different chips and need different settings.
+
+- **Controller (ESP32-S3 N16R8).** `PSRAM=opi` turns on the 8 MB of PSRAM that
+  holds the voice reply buffer. `CDCOnBoot=default` sends `Serial` to UART0,
+  which is the board's CH343 USB socket, the one `flash.ps1` finds. With `cdc`
+  the log goes to the other socket and the CH343 port stays silent.
+  `PartitionScheme=esp_sr_16` gives two 3 MB app slots and a LittleFS partition
+  for the voice cues (`tools/load-s3-cues.ps1`).
+- **Display (CYD).** **`PartitionScheme=huge_app` is required, not optional.** The default scheme
 reserves half of the 4 MB flash for OTA and leaves 1.31 MB for the app; the
 display sketch (LVGL + Thai font + the Wi-Fi stack the settings-screen SSID scan
 pulls in) lands at 97% of that. `huge_app` gives 3 MB and drops OTA, which this
@@ -578,7 +629,7 @@ design never uses — both boards are flashed over USB.
 ## Flash
 
 ```powershell
-arduino-cli upload -p COMx --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-controller
+arduino-cli upload -p COMx --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" firmware/pt-leg-controller
 arduino-cli upload -p COMy --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-display
 ```
 
@@ -604,8 +655,9 @@ Full-auto mode stores each build and its source hash under ignored
 `firmware/.build/`. If that board's code and required build configuration have
 not changed and every required build artifact still matches its saved SHA-256,
 it skips compilation and uploads the current binary. It identifies this
-machine's controller by its CP210x USB bridge and the CYD display by its
-CH340/CH9102 bridge. Ports are checked before compiling and checked again before
+machine's controller by the S3 board's CH343 USB bridge (1A86:55D3) or the S3's
+own USB (303A), and the CYD display by its CH340/CH9102 bridge. The CH343 and
+the CH340 share a vendor ID, so the product ID tells them apart. Ports are checked before compiling and checked again before
 uploading so an unplug or COM-port move stops the run. Explicit `-Port` and
 `-DisplayPort` values override automatic selection, but a port whose known role
 is the opposite board is rejected. Use `-AllowPortRoleMismatch` only when a
@@ -642,7 +694,8 @@ the new table does not have:
 
 ```powershell
 $esptool = "$env:LOCALAPPDATA\Arduino15\packages\esp32\tools\esptool_py\4.5.1\esptool.exe"
-& $esptool --chip esp32 --port COM4 --baud 921600 erase_flash
+& $esptool --chip esp32 --port COM4 --baud 921600 erase_flash     # CYD
+& $esptool --chip esp32s3 --port COM16 --baud 921600 erase_flash  # controller
 ```
 
 Then flash normally. This costs the NVS settings too, which on the controller
@@ -673,7 +726,7 @@ changes against cached objects have produced broken images.
 The panel buttons hang off the controller, so their polarity can be checked with
 that board alone — no CYD, no UART jumpers. Two things make this work:
 
-- the display link is on `Serial2` (GPIO 16/17), so USB serial (UART0) is free;
+- the display link is on `Serial2` (GPIO 1/2), so USB serial (UART0) is free;
 - the UART-loss safe-stop is guarded by `gLink.lastRxMs() != 0`, so a board that
   never saw a display does not stop itself.
 
@@ -681,10 +734,15 @@ Build with `BENCH_DEBUG=1` for a running commentary on the USB port — button
 edges, raw pin levels, phase and rep changes, all printed on change only:
 
 ```powershell
-arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" `
+arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" `
   --build-property compiler.cpp.extra_flags=-DBENCH_DEBUG=1 --clean `
-  --upload -p COM4 firmware/pt-leg-controller
+  --upload -p COM16 firmware/pt-leg-controller
 ```
+
+A bench board with no display gets no Wi-Fi settings, so the voice assistant
+has no network. Set `DEFAULT_WIFI_SSID` and `DEFAULT_WIFI_PASS` in the
+gitignored `secrets.h` (see `secrets.example.h`). The board uses them until the
+CYD or the app saves real settings.
 
 `--clean` is required: the flag changes a `#define`, and Arduino's cache happily
 reuses stale objects compiled without it. The source line stays at `0`, so the
@@ -784,9 +842,9 @@ suspicion; until then a starting press prints
 
 ## The panel lamps
 
-Two 12 V lamps on **one changeover relay**, driven from **GPIO 23**: green on the
-relay's NO contact, yellow on NC. The bench machine's second relay channel (the
-old yellow on GPIO 32) died, so both lamps moved onto one channel. The contact
+Two 12 V lamps on **one changeover relay**, driven from **GPIO 21**: green on the
+relay's NO contact, yellow on NC. The bench machine's second relay channel died,
+so both lamps moved onto one channel. The contact
 lights exactly one lamp at any moment:
 
 | Lamps | Means |
@@ -834,9 +892,6 @@ an active-low relay board. Clear it only for a board that energizes on HIGH, and
 **check this before first power-up**: backwards, green is lit whenever the
 machine is idle and yellow while it is working, which is the dangerous way round.
 
-GPIO 23 was already the lamp pin under the single-LED design. GPIO 32 is free
-again.
-
 ## The motor drive
 
 The two motor relays are gone; a **BTS7960** H-bridge drives the motor through
@@ -882,8 +937,8 @@ down. The cost of the full cap is stated plainly in `actuator.cpp`: a stroke
 plus a *stranded* fade can drive for up to twice `capMs` before the backstop
 lands, where the relay build had one.
 
-**There is no firmware-controlled cut in the motor supply.** A relay on GPIO 33
-was designed and then dropped, and the reason is worth keeping: the machine
+**There is no firmware-controlled cut in the motor supply.** A motor-supply
+relay was designed and then dropped, and the reason is worth keeping: the machine
 already has a panel **emergency stop** that opens the whole 12 V feed — motor
 rail, panel lamps and the controller itself, all together.
 
@@ -895,8 +950,7 @@ open when the firmware is the thing that died. The cost is that it is manual and
 needs an operator present, which is already the rule this machine runs under and
 is stated in `config.h`.
 
-So GPIO 33 is free, the machine is down to two relay channels (the two lamps),
-and everything `actuator.cpp` does to stop the motor is a signal-level cut: `EN`
+So the machine is down to one relay channel (the two lamps), and everything `actuator.cpp` does to stop the motor is a signal-level cut: `EN`
 LOW plus both PWM channels at zero.
 
 ## Jog mode — hold a button to move the leg by hand
@@ -1106,23 +1160,29 @@ motor side, measure the driver's outputs. The display's event lines are off in
 
 ## Wiring
 
-- Motor drive: a **BTS7960** H-bridge module. RPWM GPIO 22 (P3 connector), LPWM
-  GPIO 27 (CN1) — the two wires the relay coils used, so the harness is
-  unchanged. `R_EN` and `L_EN` are wired **together** to GPIO 4. All three are
+The controller is an **ESP32-S3 N16R8** (DevKitC-1) from v1.1. The full map
+with colours is in [pin-layout.html](pin-layout.html). Never use GPIO 0, 3, 45,
+46 (strapping), 19/20 (USB), 26-37 (flash and octal PSRAM), 38/48 (RGB LED) or
+43/44 (the CH343 serial port).
+
+- Motor drive: a **BTS7960** H-bridge module. RPWM GPIO 10, LPWM GPIO 11.
+  `R_EN` and `L_EN` are wired **together** to GPIO 12. All three are
   active-HIGH and LOW is the safe level on each; there is no `RELAY_ACTIVE_LOW`
   for the motor any more. There are no limit switches — travel is timed by
   `liftSec`/`lowerSec`, both editable and capped by `maxTravelSec`.
 - Emergency stop: a panel button that opens the whole 12 V supply — motor rail,
   lamps and the controller together. It is the machine's only hardware cut and
   the only thing that stops a shorted output FET. Not wired to any GPIO.
-- Panel buttons: START GPIO 25, STOP GPIO 26. Momentary, INPUT_PULLUP, other
+- Panel buttons: START GPIO 13, STOP GPIO 14. Momentary, INPUT_PULLUP, other
   side to GND; both normally-open (`BTN_START_NC` / `BTN_STOP_NC`, both `0` in
-  `config.h`). GPIO 33 is free — nothing reads it and nothing reserves it.
-- Panel lamps: one relay on GPIO 23, green on its NO contact and yellow on NC.
+  `config.h`).
+- Panel lamps: one relay on GPIO 21, green on its NO contact and yellow on NC.
   Green while a session is in progress, yellow while idle, blinking for jog mode
   and a latched FAULT. The relay board is active-low, so `LED_ACTIVE_LOW` is set.
-  GPIO 32 is free.
-- UART: controller GPIO 16 (RX) / 17 (TX) ↔ CYD GPIO 22 (RX) / 27 (TX),
+- DS3231 clock: SDA GPIO 8, SCL GPIO 9.
+- Voice: INMP441 mic SCK GPIO 4, WS GPIO 5, SD GPIO 6 (L/R to GND); MAX98357
+  amp BCLK GPIO 15, LRC GPIO 16, DIN GPIO 17; talk button GPIO 7 to GND.
+- UART: controller GPIO 2 (RX) / 1 (TX) ↔ CYD GPIO 22 (RX) / 27 (TX),
   cross-wired, common GND. 19200 8N1, bench-confirmed. Both RX pins enable their
   internal pull-up in `setup()`; a floating RX prefixes every frame with `0xFF`
   junk, and the ~45k internal is weak enough that a **10k to 3V3 on the CYD's
