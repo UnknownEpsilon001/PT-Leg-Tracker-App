@@ -308,8 +308,7 @@ footer {
 /* --- small screens --- */
 .menu { display: none; }
 
-@media (max-width: 760px) {
-  body { font-size: 17px; }
+@media (max-width: 860px) {
   .brand { margin-right: auto; font-size: 0.95rem; }
   /* 44 px: the smallest comfortable tap target */
   .tool { height: 2.75rem; min-width: 2.75rem; }
@@ -337,7 +336,10 @@ footer {
     border-bottom: 1px solid var(--rule);
   }
   .top nav a:last-child { border-bottom: 0; }
+}
 
+@media (max-width: 760px) {
+  body { font-size: 17px; }
   main section { padding: 3rem 1.25rem; }
   h2 { font-size: 1.75rem; }
   h3 { font-size: 1.35rem; }

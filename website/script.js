@@ -158,7 +158,7 @@ function showApk(url) {
   link.setAttribute('download', '')
   link.classList.remove('disabled')
   link.removeAttribute('aria-disabled')
-  link.dataset.th = 'ดาวน์โหลดแอป (.apk)'
-  link.dataset.en = 'Download the app (.apk)'
+  link.dataset.th = 'ดาวน์โหลดแอปพลิเคชัน (.apk)'
+  link.dataset.en = 'Download the application (.apk)'
   link.textContent = link.dataset[document.documentElement.lang]
 }
