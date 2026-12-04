@@ -807,7 +807,7 @@ void setup() {
   // 4 KB holds ~2 s of link traffic, so a network stall cannot overflow it and drop frames.
   // [TH] บัฟเฟอร์ 4 KB เก็บข้อมูลจากจอได้ราว 2 วินาที ช่วงที่ค้างรอเครือข่ายจึงไม่ทำให้ข้อความหาย
   Serial2.setRxBufferSize(4096);
-  Serial2.begin(19200, SERIAL_8N1, 16, 17);  // UART to CYD — สาย UART ไปบอร์ดจอ (RX=16, TX=17)
+  Serial2.begin(19200, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);  // UART to CYD — สาย UART ไปบอร์ดจอ
   // Hold RX high while the other board is idle. A floating RX picks up noise
   // that the UART reads as start bits, prefixing every message with a run of
   // 0xFF; link.cpp trims that off, but not creating it is better. Internal
@@ -817,7 +817,7 @@ void setup() {
   //      ขารับที่ลอยจะรับสัญญาณรบกวนซึ่ง UART อ่านเป็นบิตเริ่ม ทำให้มีไบต์ 0xFF นำหน้าทุกข้อความ
   //      link.cpp ตัดทิ้งให้อยู่แล้ว แต่ไม่ให้เกิดตั้งแต่แรกดีกว่า
   //      ตัวต้านทานภายในราว 45 กิโลโอห์มซึ่งค่อนข้างอ่อน ถ้ายังมีขยะอยู่ให้ใส่ตัวต้านทาน 10 กิโลโอห์มไป 3.3V
-  gpio_set_pull_mode(GPIO_NUM_16, GPIO_PULLUP_ONLY);
+  gpio_set_pull_mode((gpio_num_t)PIN_LINK_RX, GPIO_PULLUP_ONLY);
 
   settingsLoad(gSettings);
   gSession.cfg = {gSettings.liftSec * 1000u,  gSettings.lowerSec * 1000u,

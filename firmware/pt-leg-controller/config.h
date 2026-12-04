@@ -3,6 +3,18 @@
 // ค่าคงที่การตั้งค่าฮาร์ดแวร์ของบอร์ดควบคุม (ESP32 ฝั่งคอนโทรลเลอร์)
 // รวมหมายเลขขา GPIO ของตัวขับมอเตอร์ ปุ่ม และหลอดไฟ กับค่าตั้งต้นของรอบการทำงาน
 // Hardware pin map + default cycle timings for the controller MCU.
+//
+// The controller is an ESP32-S3 N16R8 (DevKitC-1, 16 MB flash, 8 MB octal
+// PSRAM), built with PartitionScheme=esp_sr_16. Never use these S3 pins here:
+// 0, 3, 45, 46 (strapping), 19/20 (USB), 26-37 (flash and octal PSRAM), 38/48
+// (RGB LED on DevKitC-1 revisions), 43/44 (USB-serial bridge). The voice
+// hardware owns 4-7 and 15-17 (see audio.h).
+//   motor  RPWM 10, LPWM 11, R_EN+L_EN 12   buttons START 13, STOP 14
+//   lamp relay 21   RTC SDA 8 / SCL 9   CYD link TX 1 -> CYD RX, RX 2 <- CYD TX
+// [TH] บอร์ดควบคุมคือ ESP32-S3 N16R8 (DevKitC-1 แฟลช 16 MB, PSRAM แบบ octal 8 MB)
+//      คอมไพล์ด้วย PartitionScheme=esp_sr_16 ห้ามใช้ขาเหล่านี้: 0, 3, 45, 46 (ขากำหนดโหมดบูต)
+//      19/20 (USB), 26-37 (แฟลชและ PSRAM), 38/48 (ไฟ RGB บนบอร์ด), 43/44 (ชิปแปลง USB)
+//      ฮาร์ดแวร์เสียงใช้ขา 4-7 และ 15-17 (ดู audio.h)
 
 #include "build_id.h"
 
@@ -10,18 +22,12 @@
 // [TH] พิมพ์ในบรรทัด [BUILD] เพื่อให้รู้ว่าเฟิร์มแวร์นี้ใช้ตัวขับมอเตอร์รุ่นใด
 #define MOTOR_DRIVER "BTS7960"
 
-// The motor is driven by a BTS7960 H-bridge module, not by a pair of relays. The
-// two signal wires keep the connectors the relay coils used, so no harness is
-// re-run: RPWM takes P3 and LPWM takes CN1. Inputs are active-HIGH — there is no
-// RELAY_ACTIVE_LOW for the motor any more, and LOW is the safe level on all
-// three signal pins.
-// [TH] มอเตอร์ขับด้วยโมดูลสะพานเอช BTS7960 ไม่ใช่รีเลย์คู่เดิมแล้ว
-//      สายสัญญาณสองเส้นยังใช้ขั้วต่อชุดเดิมของขดลวดรีเลย์ จึงไม่ต้องเดินสายใหม่
-//      RPWM ใช้ขั้ว P3 และ LPWM ใช้ขั้ว CN1
-//      ขาสัญญาณของโมดูลนี้สั่งงานด้วยลอจิกสูง จึงไม่มี RELAY_ACTIVE_LOW สำหรับมอเตอร์อีกต่อไป
+// The motor is driven by a BTS7960 H-bridge module. Inputs are active-HIGH, and
+// LOW is the safe level on all three signal pins.
+// [TH] มอเตอร์ขับด้วยโมดูลสะพานเอช BTS7960 ขาสัญญาณสั่งงานด้วยลอจิกสูง
 //      และลอจิกต่ำคือระดับที่ปลอดภัยของขาสัญญาณทั้งสามขา
-#define PIN_MOT_RPWM 22 // P3 connector — ขา RPWM สั่งมอเตอร์ "ยกขึ้น"
-#define PIN_MOT_LPWM 27 // CN1 connector — ขา LPWM สั่งมอเตอร์ "ลดลง"
+#define PIN_MOT_RPWM 10 // BTS7960 RPWM — ขา RPWM สั่งมอเตอร์ "ยกขึ้น"
+#define PIN_MOT_LPWM 11 // BTS7960 LPWM — ขา LPWM สั่งมอเตอร์ "ลดลง"
 // Which half-bridge lifts depends on which way round the motor leads sit on the
 // BTS7960's M+/M- terminals. On the first bench test the leg went DOWN during
 // Lift and UP during Lower, so this machine is wired reversed: 1 makes LPWM lift
@@ -43,7 +49,7 @@
 //      แต่การใช้ขาร่วมกันไม่ได้เสียอะไร เพราะ BTS7960 กันการนำกระแสทะลุภายในสะพานครึ่งซีกแต่ละข้างอยู่แล้ว
 //      และสองซีกไม่เคยถูกสั่งลอจิกสูงพร้อมกัน actuator.cpp จะลดฝั่งที่ไม่ได้ใช้ให้เป็นศูนย์ก่อนเสมอ
 //      ขาเดียวยังหมายถึงคำสั่งเขียนครั้งเดียว ซึ่งทำให้ขาเปิดใช้งานเป็นการตัดด้วยคำสั่งเดียวในทุกเส้นทางฉุกเฉิน
-#define PIN_MOT_EN 4
+#define PIN_MOT_EN 12
 // PWM for the two BTS7960 inputs, through the ESP32's LEDC peripheral.
 // 20 kHz is above hearing, so a patient hears the gearbox and not the drive; it
 // is also the BTS7960 datasheet's ceiling of 25 kHz with a little margin. Drop
@@ -117,8 +123,6 @@
 
 // The top and bottom limit switches are gone. Travel is timed now: LIFT drives
 // RPWM for liftSec and LOWER drives LPWM for lowerSec, both editable.
-// GPIO 32 was the yellow lamp until both lamps moved onto one relay; 32 and 33
-// are free.
 //
 // There is no firmware-controlled cut in the motor supply, and deliberately so.
 // The machine's hardware cut is the panel emergency stop, which opens the whole
@@ -134,7 +138,6 @@
 // machine must not run unattended with a leg loaded on it.
 // [TH] ลิมิตสวิตช์บนและล่างถูกยกเลิกแล้ว ตอนนี้การเคลื่อนที่ใช้เวลาเป็นตัวกำหนด
 //      สถานะยกขาจ่ายกำลังทาง RPWM เป็นเวลา liftSec และสถานะลดลงจ่ายทาง LPWM เป็นเวลา lowerSec ปรับได้ทั้งคู่
-//      ขา 32 เคยเป็นไฟเหลืองจนไฟทั้งสองย้ายไปอยู่บนรีเลย์ตัวเดียว ตอนนี้ขา 32 และ 33 ว่าง
 //      ไม่มีการตัดไฟเลี้ยงมอเตอร์ที่สั่งด้วยเฟิร์มแวร์ และตั้งใจให้เป็นเช่นนั้น
 //      การตัดระดับฮาร์ดแวร์ของเครื่องคือปุ่มหยุดฉุกเฉินที่หน้าปัด
 //      ซึ่งตัดไฟ 12 โวลต์ทั้งระบบ ทั้งไฟมอเตอร์ ไฟหน้าปัด และไมโครคอนโทรลเลอร์ตัวนี้พร้อมกัน
@@ -156,8 +159,8 @@
 //      START เริ่มรอบ STOP จบรอบ และถ้าเครื่องว่างอยู่แล้วจะล้างจำนวนครั้งและสถานะ FAULT ที่ค้างอยู่
 //      ใช้ขาแยกกันแทนปุ่มสลับปุ่มเดียว การกดจึงมีความหมายเดียวกันในทุกสถานะ
 //      และกลไกจับค้างของอินเทอร์รัปต์กลับไปผูกกับปุ่ม STOP เพียงปุ่มเดียวได้เหมือนเดิม
-#define PIN_BTN_START 25
-#define PIN_BTN_STOP 26
+#define PIN_BTN_START 13
+#define PIN_BTN_STOP 14
 
 // Per-button contact type: 1 = normally-closed, 0 = normally-open.
 // Both are NO on this panel. An NO button that loses its wire is simply dead —
@@ -183,12 +186,12 @@
 #endif
 #define BUTTON_DEBOUNCE_MS 25 // เวลากันเด้งของปุ่ม (มิลลิวินาที)
 
-// Panel lamps — two 12 V lamps on ONE changeover relay, off GPIO 23.
+// Panel lamps — two 12 V lamps on ONE changeover relay, off GPIO 21.
 //   green         a session is in progress and the actuator may move — keep clear
 //   yellow        idle; nothing is going to move on its own
 //   blinking      jog mode, or a latched FAULT (motor cut, leg may be raised)
-// Green on the relay's NO contact, yellow on NC. The second relay channel (the
-// old yellow on GPIO 32) died on the bench machine, so the lamps were moved onto
+// Green on the relay's NO contact, yellow on NC. The second relay channel died
+// on the old bench machine, so the lamps were moved onto
 // one channel; with a changeover contact exactly one lamp is lit at any moment
 // and "both lit" can no longer be a fault signal, so a fault blinks instead.
 //
@@ -199,11 +202,11 @@
 //
 // Keep green on NO. A relay that is off — controller unpowered, mid-reset,
 // browned out — then shows yellow, never green.
-// [TH] ไฟหน้าปัด 12 โวลต์สองดวงบนรีเลย์แบบสองทางตัวเดียว สั่งจากขา 23
+// [TH] ไฟหน้าปัด 12 โวลต์สองดวงบนรีเลย์แบบสองทางตัวเดียว สั่งจากขา 21
 //      เขียว = อยู่ในรอบการทำงาน ชุดขับเคลื่อนอาจเคลื่อนที่ ให้อยู่ห่างไว้
 //      เหลือง = ว่าง จะไม่มีอะไรเคลื่อนที่เอง
 //      กะพริบ = โหมดขยับเอง หรือค้างสถานะผิดพลาด (มอเตอร์ถูกตัดแล้วแต่ขาอาจยังยกอยู่)
-//      ไฟเขียวต่อที่หน้าสัมผัส NO ไฟเหลืองต่อที่ NC รีเลย์ช่องที่สอง (ไฟเหลืองเดิมที่ขา 32)
+//      ไฟเขียวต่อที่หน้าสัมผัส NO ไฟเหลืองต่อที่ NC รีเลย์ช่องที่สอง
 //      เสียไปแล้วบนเครื่องทดสอบ จึงย้ายไฟทั้งสองมาไว้ช่องเดียว หน้าสัมผัสสองทางทำให้ติดได้ทีละดวงเสมอ
 //      "ติดทั้งสองดวง" จึงใช้บอกความผิดพลาดไม่ได้อีก ความผิดพลาดจึงใช้การกะพริบแทน
 //      การกะพริบกินอายุรีเลย์ ทุกครั้งที่สลับคือการตัดต่อหน้าสัมผัสหนึ่งครั้ง ที่ 500 มิลลิวินาทีคือ 7,200 ครั้งต่อชั่วโมง
@@ -211,9 +214,7 @@
 //      ถ้าค้างไว้ทั้งคืนจะราว 5 หมื่นครั้ง คือครึ่งหนึ่งของอายุรีเลย์ราวแสนครั้ง ซึ่งเป็นสิ่งที่เจ้าของเครื่องเลือกแล้ว
 //      ให้ต่อไฟเขียวที่ NO เสมอ รีเลย์ที่ดับอยู่ (ไม่มีไฟ กำลังรีเซ็ต หรือไฟตก) จะได้แสดงไฟเหลือง ไม่ใช่ไฟเขียว
 //
-// 23 was already the status lamp; 32 is free again.
-// [TH] ขา 23 เคยเป็นไฟแสดงสถานะอยู่แล้ว ส่วนขา 32 กลับมาว่าง
-#define PIN_LAMP_RELAY 23
+#define PIN_LAMP_RELAY 21
 // Half a blink period: lamp swaps every this many ms. 500 = one full blink a second.
 // [TH] ครึ่งรอบการกะพริบ สลับไฟทุกเท่านี้มิลลิวินาที 500 = กะพริบหนึ่งรอบต่อวินาที
 #define LAMP_BLINK_HALF_MS 500
@@ -224,20 +225,18 @@
 //      ถ้ากลับด้าน ไฟเขียวจะติดตอนเครื่องว่าง ซึ่งเป็นด้านที่อันตราย
 #define LED_ACTIVE_LOW
 
-// DS3231 real-time clock on the controller I2C bus. Not the ESP32 default pair
-// (21/22): 22 drives the motor, and 25 is now START. 21 and 19 are what is left
-// free after motor 22/27, UART 16/17, the START/STOP buttons on 25/26, and the
-// yellow lamp on 32 — 4 is now the motor enable and 33 is free. Left as they
-// are: moving a working I2C bus buys nothing and invalidates every wiring
-// photo.
-// [TH] นาฬิกา DS3231 ต่อผ่าน I2C ของบอร์ดคอนโทรลเลอร์
-//      ใช้ขา 21/19 เพราะขา 22 เป็นขาขับมอเตอร์ และขา 25 เป็นปุ่ม START ไปแล้ว
-//      ขาที่เหลือว่างหลังหักขาขับมอเตอร์ 22/27, UART 16/17, ปุ่ม START/STOP 25/26 และไฟเหลืองที่ขา 32
-//      คือขา 4 ซึ่งตอนนี้เป็นขาเปิดใช้งานตัวขับมอเตอร์ ส่วนขา 33 ยังว่างอยู่
-//      ไม่ย้ายบัสนี้ เพราะบัส I2C ที่ใช้งานได้อยู่แล้วย้ายไปก็ไม่ได้อะไรเพิ่ม
-//      มีแต่จะทำให้รูปการต่อสายทั้งหมดใช้ไม่ได้
-#define PIN_RTC_SDA 21
-#define PIN_RTC_SCL 19
+// DS3231 real-time clock on the controller I2C bus, on the S3's default I2C
+// pair (8/9).
+// [TH] นาฬิกา DS3231 ต่อผ่าน I2C ของบอร์ดควบคุม ใช้คู่ขา I2C ตั้งต้นของ S3 (8/9)
+#define PIN_RTC_SDA 8
+#define PIN_RTC_SCL 9
+
+// UART link to the CYD display board (link.cpp). Cross the signals: S3 TX to
+// the CYD's RX (GPIO 22), S3 RX from the CYD's TX (GPIO 27), and join the grounds.
+// [TH] สาย UART ไปบอร์ดจอ CYD ต่อไขว้: TX ของ S3 ไป RX ของ CYD (ขา 22)
+//      RX ของ S3 รับจาก TX ของ CYD (ขา 27) และต่อกราวด์ร่วมกัน
+#define PIN_LINK_TX 1
+#define PIN_LINK_RX 2
 
 // Pairing code a machine answers to before anyone configures one. Matches the
 // phone app's zero-setup default, so a fresh machine and a fresh app find each
