@@ -23,7 +23,7 @@ from .service import SessionService
 from .voice import gemini_connect, load_env
 from .voice import router as voice_router
 
-VERSION = "0.1.0"
+VERSION = "1.1.0"
 WEBSITE_DIR = Path(__file__).resolve().parents[2] / "website"
 log = logging.getLogger("uvicorn.error")
 

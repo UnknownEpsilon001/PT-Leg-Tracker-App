@@ -15,7 +15,7 @@
 #endif
 
 #ifndef FW_VERSION
-#define FW_VERSION "0.1.0"
+#define FW_VERSION "1.1.0"
 #endif
 
 #define BUILD_STR_(x) #x
