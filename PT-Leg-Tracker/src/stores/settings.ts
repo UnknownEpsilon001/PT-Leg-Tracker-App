@@ -15,6 +15,7 @@ export const DEFAULTS: Settings = {
   serverUrl: 'https://med-flex-server-audio-room.tail325fc2.ts.net',
   deviceCode: 'default',
   apiToken: '',
+  adminKey: '',
   lastSync: null,
   alarmEnabled: false,
   alarmTime: '09:00',

@@ -55,6 +55,7 @@ describe('syncAlarmFromSettings', () => {
     serverUrl: '',
     deviceCode: '',
     apiToken: '',
+    adminKey: '',
     lastSync: null,
     alarmEnabled: true,
     alarmTime: '09:00',

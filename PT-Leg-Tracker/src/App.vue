@@ -1,11 +1,12 @@
 <script setup lang="ts">
 // คอมโพเนนต์ราก: แถบหัวเรื่องพร้อมปุ่มย้อนกลับ, สลับโหมดตัวอักษรใหญ่, และแสดงหน้าตาม router
 // Root component: top bar with back button, large-font toggle, and the router outlet.
-import { watchEffect } from 'vue'
+import { onMounted, ref, watchEffect } from 'vue'
 import { RouterView, useRoute, useRouter } from 'vue-router'
 import { useSettingsStore } from '@/stores/settings'
 import AppIcon from '@/components/AppIcon.vue'
 import VoiceAssistant from '@/components/VoiceAssistant.vue'
+import { APK_URL, checkAppUpdate } from '@/lib/update'
 
 const route = useRoute()
 const router = useRouter()
@@ -15,6 +16,23 @@ const settings = useSettingsStore()
 watchEffect(() => {
   document.documentElement.classList.toggle('font-large', settings.settings.fontLarge)
 })
+
+// Once per launch: offer the newer APK from GitHub Releases. "Later" hides it
+// until the next launch. Android still asks the user before installing.
+// [TH] ตรวจครั้งเดียวต่อการเปิดแอป ถ้ามีรุ่นใหม่ใน GitHub Releases ให้เสนอดาวน์โหลด APK
+//      "ภายหลัง" ซ่อนจนเปิดแอปครั้งถัดไป Android ยังถามผู้ใช้ก่อนติดตั้งเสมอ
+const newVersion = ref<string | null>(null)
+onMounted(async () => {
+  newVersion.value = await checkAppUpdate()
+})
+
+function downloadApk() {
+  // An outside URL leaves the WebView: Capacitor hands it to the browser,
+  // which downloads the APK.
+  // [TH] ลิงก์ภายนอกจะถูกส่งให้เบราว์เซอร์ของเครื่องเปิด ซึ่งจะดาวน์โหลด APK ให้
+  window.location.href = APK_URL
+  newVersion.value = null
+}
 </script>
 
 <template>
@@ -25,6 +43,11 @@ watchEffect(() => {
       </button>
       <h1>{{ route.meta.title ?? '' }}</h1>
     </header>
+    <div v-if="newVersion" class="update card" role="status">
+      <p>มีแอปรุ่นใหม่ {{ newVersion }}</p>
+      <button class="primary" @click="downloadApk"><AppIcon name="refresh" /> ดาวน์โหลด</button>
+      <button @click="newVersion = null">ภายหลัง</button>
+    </div>
     <RouterView v-slot="{ Component }">
       <Transition name="page" mode="out-in">
         <component :is="Component" />
@@ -35,6 +58,20 @@ watchEffect(() => {
 </template>
 
 <style scoped>
+.update {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin: 0.75rem 1rem 0;
+  background: var(--c-primary-wash);
+}
+
+.update p {
+  flex: 1 1 100%;
+  font-weight: 600;
+}
+
 .topbar {
   position: sticky;
   top: 0;

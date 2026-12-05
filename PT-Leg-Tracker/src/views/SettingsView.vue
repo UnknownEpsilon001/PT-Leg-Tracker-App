@@ -8,6 +8,7 @@ import { enableDailyAlarm, cancelDailyAlarm } from '@/lib/alarm'
 import { buildExport, shareExport } from '@/lib/exporter'
 import { syncNow } from '@/lib/api'
 import { setTimings, type DeviceTimings } from '@/lib/device'
+import { getServerVersion, requestServerUpdate, type ServerVersion } from '@/lib/update'
 import { usePainLogStore } from '@/stores/painlog'
 import { useProfileStore } from '@/stores/profile'
 import { useQuizStore } from '@/stores/quiz'
@@ -41,6 +42,41 @@ const timingRest = ref('')
 const timingMaxTravel = ref('')
 const savingTimings = ref(false)
 const timingsMessage = ref('')
+
+const adminKey = ref(settings.settings.adminKey)
+const serverInfo = ref<ServerVersion | null>(null)
+const checkingServer = ref(false)
+const updatingServer = ref(false)
+const updateMessage = ref('')
+
+// The key is saved on first use, so staff type it once per phone.
+// [TH] บันทึกกุญแจเมื่อใช้ครั้งแรก เจ้าหน้าที่จึงพิมพ์แค่ครั้งเดียวต่อเครื่อง
+async function checkServer() {
+  updateMessage.value = ''
+  checkingServer.value = true
+  try {
+    await settings.update({ adminKey: adminKey.value.trim() })
+    serverInfo.value = await getServerVersion(settings.settings.serverUrl, adminKey.value)
+  } catch (err) {
+    updateMessage.value = (err as Error).message
+  } finally {
+    checkingServer.value = false
+  }
+}
+
+async function updateServer() {
+  updateMessage.value = ''
+  updatingServer.value = true
+  try {
+    await settings.update({ adminKey: adminKey.value.trim() })
+    await requestServerUpdate(settings.settings.serverUrl, adminKey.value)
+    updateMessage.value = 'ส่งคำขอแล้ว เซิร์ฟเวอร์จะอัปเดตและเปิดใหม่ภายในไม่กี่นาที'
+  } catch (err) {
+    updateMessage.value = (err as Error).message
+  } finally {
+    updatingServer.value = false
+  }
+}
 
 async function toggleFont() {
   await settings.update({ fontLarge: !settings.settings.fontLarge })
@@ -311,6 +347,34 @@ async function saveTimings() {
           {{ savingTimings ? 'กำลังบันทึก...' : 'บันทึกค่าเครื่อง' }}
         </button>
         <p v-if="timingsMessage">{{ timingsMessage }}</p>
+      </div>
+
+      <div class="card">
+        <h2>อัปเดตเซิร์ฟเวอร์</h2>
+        <label
+          >กุญแจแอดมิน<input
+            v-model="adminKey"
+            type="password"
+            autocomplete="off"
+            placeholder="ADMIN_TOKEN จาก server/.env"
+        /></label>
+        <button class="wide" :disabled="checkingServer || !adminKey" @click="checkServer">
+          <AppIcon name="refresh" />
+          {{ checkingServer ? 'กำลังตรวจ (อาจนานถึง 1 นาที)...' : 'ตรวจเวอร์ชันเซิร์ฟเวอร์' }}
+        </button>
+        <p v-if="serverInfo">
+          รุ่นที่รันอยู่ {{ serverInfo.running.version }} ({{ serverInfo.running.commit }})<br />
+          รีลีสล่าสุด {{ serverInfo.latestRelease ?? 'ยังไม่มี' }}
+          <template v-if="serverInfo.pending"><br />มีคำขออัปเดตรออยู่</template>
+          <template v-if="serverInfo.lastFailed"
+            ><br />อัปเดตครั้งก่อนล้มเหลว ({{ serverInfo.lastFailed.ref }})</template
+          >
+        </p>
+        <button class="wide" :disabled="updatingServer || !adminKey" @click="updateServer">
+          <AppIcon name="save" />
+          {{ updatingServer ? 'กำลังส่งคำขอ...' : 'อัปเดตเซิร์ฟเวอร์เป็น main ล่าสุด' }}
+        </button>
+        <p v-if="updateMessage">{{ updateMessage }}</p>
       </div>
     </details>
 
