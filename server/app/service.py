@@ -265,8 +265,10 @@ class SessionService:
         reps: int,
         target: int | None = None,
         device_id: str = DEFAULT_DEVICE_ID,
+        start_block: str | None = None,
     ) -> None:
         dev = self._device(device_id)
+        dev.start_block = start_block
         prev_elapsed = dev.live_elapsed_sec
         prev_reps = dev.live_reps
         dev.heartbeat(state, elapsed_sec, reps, target=target)
@@ -308,6 +310,16 @@ class SessionService:
         if target_reps is not None:
             dev.set_desired_target(target_reps)
         dev.queue_command(command)
+
+    @_locked
+    def start_block(self, device_id: str = DEFAULT_DEVICE_ID) -> str | None:
+        """Why the device last said it cannot start, or None. Only while it is
+        online: an old reason from a machine that went quiet means nothing.
+
+        [TH] เหตุผลล่าสุดที่อุปกรณ์บอกว่าเริ่มไม่ได้ ใช้เฉพาะตอนออนไลน์อยู่
+        """
+        dev = self._device(device_id)
+        return dev.start_block if dev.device_online() else None
 
     @_locked
     def queue_stop(self, device_id: str = DEFAULT_DEVICE_ID) -> None:

@@ -7,6 +7,9 @@ import pytest
 def isolated_db(tmp_path, monkeypatch):
     # [TH] บังคับทุกเทสให้ใช้ไฟล์ sqlite ชั่วคราวแยกต่างหาก ป้องกันชนกับ DB จริง
     monkeypatch.setenv("PTLT_DB", str(tmp_path / "test.sqlite3"))
+    # Audio relay tests compare exact bytes; the noise filter tests turn it on themselves.
+    # [TH] เทสส่งต่อเสียงเทียบไบต์ตรงตัว จึงปิดตัวตัดเสียงรบกวนไว้ เทสของตัวกรองเปิดเอง
+    monkeypatch.setenv("NOISE_FILTER", "off")
 
 
 class FakeClock:

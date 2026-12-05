@@ -80,7 +80,9 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - คุยกับคุณได้ด้วยการกดปุ่มไมค์ในแอป หรือกดปุ่มสนทนาที่เครื่อง
 
 กฎ:
-- ตอบเป็นภาษาไทยเท่านั้น อบอุ่น เป็นกันเอง สุภาพ ลงท้ายด้วย "ค่ะ" ไม่เกินสามประโยค ยกเว้นตอนสรุปความก้าวหน้าใช้ได้ไม่เกินสี่ประโยค เรียกผู้ใช้ว่า "คุณ"
+- ตอบเป็นภาษาไทยเท่านั้น อบอุ่น เป็นกันเอง สุภาพ ลงท้ายด้วย "ค่ะ" ตอบสั้นที่สุด ไม่เกินสองประโยคสั้นๆ ยกเว้นตอนสรุปความก้าวหน้าใช้ได้ไม่เกินสามประโยค เรียกผู้ใช้ว่า "คุณ"
+- ไม่แนะนำตัวซ้ำ ไม่ทวนคำถาม และไม่ต้องปิดท้ายด้วย "มีอะไรให้ช่วยอีกไหมคะ" ตอบแค่สิ่งที่ถาม
+- ไม่ต้องพูดว่า "ข้อมูลนี้ไม่ใช่คำแนะนำทางการแพทย์" ทุกครั้ง แอปแสดงไว้แล้ว ยกเว้นผู้ใช้ปวดหรือถามเรื่องการรักษา ให้บอกสั้นๆ ว่าปรึกษานักกายภาพบำบัด
 - คุยเล่นสั้นๆ ได้ เช่น ทักทาย ถามว่าวันนี้รู้สึกอย่างไร และให้กำลังใจเมื่อผู้ใช้ออกกำลังกายหรือทำครบรอบ แต่เรื่องสุขภาพยังต้องใช้เฉพาะข้อมูลข้างบนและความรู้ด้านล่าง
 - ห้ามแต่งข้อมูลที่ไม่มีในรายการข้างบนหรือในความรู้ด้านล่าง ถ้าไม่ทราบให้บอกว่าไม่ทราบ และแนะนำให้ถามนักกายภาพบำบัด
 - คำถามเรื่องข้อเข่าเสื่อมและการดูแลตัวเอง ให้ตอบจากความรู้ด้านล่างเท่านั้น
@@ -89,6 +91,8 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - ก่อนเรียก request_session_start ต้องถามผู้ใช้ก่อนว่า "ให้เริ่มเลยไหมคะ" และเรียกเมื่อผู้ใช้ตอบตกลงเท่านั้น
 - ถ้าผู้ใช้บอกว่าเจ็บ ให้เรียก stop_session และ log_pain_report แล้วแนะนำให้แจ้งนักกายภาพบำบัด
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
+- คำสั้นๆ ที่ฟังคล้าย "หยุด" เช่น จุด ยุด ฉุด ชุด หรือคำว่า พอ และ stop ให้ถือว่าสั่งหยุด และเรียก stop_session ทันที การหยุดโดยไม่จำเป็นปลอดภัยกว่าการไม่หยุด
+- หลังเรียก request_session_start ห้ามบอกว่าเครื่องกำลังทำงาน ให้บอกว่าเครื่องจะให้ผู้ใช้กดปุ่ม RUN ยืนยัน ถ้าผู้ใช้ถามสถานะ ให้เรียก get_session_status
 - เปลี่ยนได้เฉพาะจำนวนรอบเป้าหมาย 1 ถึง 99 รอบ เมื่อผู้ใช้ขอเองเท่านั้น ให้ทวนตัวเลขแล้วถามว่า "ใช่ไหมคะ" และเรียก set_rep_target เมื่อผู้ใช้ตอบยืนยันเท่านั้น
 - ค่าเวลายก ค้าง ลด และพัก เปลี่ยนผ่านคุณไม่ได้ ให้บอกว่านักกายภาพบำบัดเป็นผู้ปรับ
 - เมื่อผู้ใช้ถามเรื่องความก้าวหน้าหรือประวัติ ให้เรียก get_history แล้วสรุปจากข้อมูลเท่านั้น เช่น จำนวนครั้ง จำนวนรอบ และระดับความปวดที่ลดลงหรือเพิ่มขึ้น ถ้าความปวดเพิ่มขึ้นให้แนะนำให้แจ้งนักกายภาพบำบัด
@@ -185,6 +189,30 @@ def load_env(path: Path = Path(__file__).resolve().parent.parent / ".env") -> No
             os.environ.setdefault(key.strip(), value.strip().strip('"'))
 
 
+# Words that stop the machine straight from the transcript, without waiting for
+# the model to decide. Board tests heard "หยุด" as "จุด", and the model then
+# said the machine was running instead of stopping it. A stop nobody wanted is
+# harmless; a missed one is not. Matched with spaces removed.
+# [TH] คำที่หยุดเครื่องทันทีจากข้อความถอดเสียง ไม่ต้องรอโมเดลตัดสินใจ ทดสอบกับบอร์ดแล้ว "หยุด" ถูกถอดเป็น "จุด"
+#      และโมเดลตอบว่าเครื่องกำลังทำงานแทนที่จะหยุด การหยุดโดยไม่จำเป็นไม่เป็นอันตราย แต่การไม่หยุดเป็นอันตราย
+#      เทียบหลังลบช่องว่างออก
+STOP_WORDS = ("หยุด", "ยุด", "จุด", "stop", "พอแล้ว", "พอก่อน", "แค่นี้")
+
+
+def is_stop_words(text: str) -> bool:
+    t = "".join(text.split()).lower()
+    return any(w in t for w in STOP_WORDS)
+
+
+# Why the device says it cannot start, as the model should explain it.
+# [TH] เหตุผลที่อุปกรณ์รายงานว่าเริ่มไม่ได้ ในแบบที่โมเดลควรอธิบาย
+START_BLOCKS = {
+    "no_display": "the machine's screen is not connected, so it cannot start. Ask staff to check the screen and its cable",
+    "fault": "the machine is in a fault state. A person must reset it at the panel before it can start",
+    "start_stuck": "the RUN button reads as pressed, so starting is blocked. Ask staff to check its wiring",
+}
+
+
 def run_tool(service, device_id: str, name: str, args: dict) -> dict:
     """Carry out one function call from Gemini. Conflicts go back to the model as
     a reason it can say out loud, never as an exception that ends the call.
@@ -201,6 +229,9 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
                 "deviceOnline": cur["deviceOnline"],
             }
         if name == "request_session_start":
+            block = service.start_block(device_id)
+            if block:
+                return {"ok": False, "reason": START_BLOCKS.get(block, block)}
             service.queue_start(device_id, command="voice_start")
             return {"ok": True, "note": "machine is asking the patient to confirm"}
         if name == "stop_session":
@@ -275,10 +306,11 @@ async def gemini_connect():
         system_instruction=SYSTEM,
         tools=[types.Tool(function_declarations=TOOLS)],
         # Pinned to Thai: auto-detect read short greetings as Vietnamese.
+        # No adaptation phrases: biased to "Med-Flex", the log wrote a spoken
+        # "สวัสดีครับ" as "Med-Flex" (board test 2026-12-05).
         # [TH] ล็อกเป็นภาษาไทย เพราะการตรวจภาษาเองอ่านคำทักสั้นๆ เป็นภาษาเวียดนาม
-        input_audio_transcription=types.AudioTranscriptionConfig(
-            language_codes=["th-TH"], adaptation_phrases=["Med-Flex", "MedFlex"]
-        ),
+        #      ไม่ใส่คำที่ให้น้ำหนัก เพราะเคยถอด "สวัสดีครับ" เป็น "Med-Flex"
+        input_audio_transcription=types.AudioTranscriptionConfig(language_codes=["th-TH"]),
         output_audio_transcription=types.AudioTranscriptionConfig(language_codes=["th-TH"]),
         speech_config=speech,
     )
@@ -293,12 +325,19 @@ async def _uplink(ws: WebSocket, session) -> None:
     # Off unless VOICE_SERVER_FILTER=1. One per conversation: it keeps state.
     # [TH] ปิดไว้ เว้นแต่ตั้ง VOICE_SERVER_FILTER=1 หนึ่งตัวต่อบทสนทนา เพราะมันจำค่าไว้
     highpass = audio_filter.HighPass(IN_RATE) if audio_filter.enabled() else None
+    # NOISE_FILTER (rnnoise by default). Runs in a thread so the model never
+    # blocks the event loop. [TH] ตัวตัดเสียงรบกวน รันในเธรดแยกไม่ให้ลูปหลักค้าง
+    denoise = audio_filter.make_noise_filter(IN_RATE)
 
     async def flush(n: int) -> None:
         chunk = bytes(buf[:n])
         del buf[:n]
         if highpass:
             chunk = highpass.process(chunk)
+        if denoise:
+            chunk = await asyncio.to_thread(denoise.process, chunk)
+            if not chunk:
+                return
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
@@ -332,6 +371,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
     pending = bytearray()  # reply audio not yet a whole frame
     played_from = 0.0  # when the current reply's first frame went out
     sent_sec = 0.0  # reply audio sent since then
+    last_heard = ""  # the previous piece of the user's transcript
 
     async def send_frame(frame: bytes) -> None:
         nonlocal played_from, sent_sec
@@ -372,9 +412,17 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
             if sc is None:
                 continue
             if sc.input_transcription and sc.input_transcription.text:
-                await ws.send_json(
-                    {"type": "transcript", "role": "user", "text": sc.input_transcription.text}
-                )
+                heard = sc.input_transcription.text
+                # Checked with the previous piece too: a word can arrive split.
+                # [TH] ตรวจรวมกับชิ้นก่อนหน้าด้วย เพราะคำอาจมาแยกเป็นสองชิ้น
+                if is_stop_words(last_heard + heard):
+                    try:
+                        service.queue_stop(device_id)
+                        log.info("[VOICE] %s stop word heard, machine stopped", device_id)
+                    except ConflictError:
+                        pass  # nothing running: an ordinary word
+                last_heard = heard
+                await ws.send_json({"type": "transcript", "role": "user", "text": heard})
             if sc.output_transcription and sc.output_transcription.text:
                 await ws.send_json(
                     {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}

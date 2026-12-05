@@ -74,3 +74,62 @@ def test_highpass_carries_state_across_chunks():
     whole = audio_filter.HighPass().process(data)
     hp = audio_filter.HighPass()
     assert hp.process(data[:1000]) + hp.process(data[1000:]) == whole
+
+
+# --- Noise suppression (NOISE_FILTER) ---
+# [TH] ตัวตัดเสียงรบกวน: rnnoise เป็นค่าเริ่มต้น ตัวที่โหลดไม่ได้ต้องส่งเสียงผ่านไปตามเดิม
+
+
+def noisy_speech(seconds: float = 2.0) -> bytes:
+    """Half a second of hiss, then a voiced-like tone burst under the same hiss."""
+    import random
+
+    rnd = random.Random(0)
+    n = int(16000 * seconds)
+    hiss = [rnd.gauss(0, 600) for _ in range(n)]
+    voiced = tone(220, n - 8000, amp=6000)
+    v = array("h", bytes(16000) + voiced)
+    return array("h", (max(-32768, min(32767, int(h + s))) for h, s in zip(hiss, v))).tobytes()
+
+
+def rms(pcm: bytes) -> float:
+    s = array("h", pcm)
+    return math.sqrt(sum(x * x for x in s) / max(len(s), 1))
+
+
+def test_noise_filter_defaults_to_rnnoise(monkeypatch):
+    monkeypatch.delenv("NOISE_FILTER")
+    assert audio_filter.noise_filter_name() == "rnnoise"
+
+
+def test_noise_filter_off_and_unknown_give_none(monkeypatch):
+    for name in ("off", "", "bogus"):
+        monkeypatch.setenv("NOISE_FILTER", name)
+        assert audio_filter.make_noise_filter() is None
+
+
+def test_missing_library_falls_back_to_none(monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+
+    def broken(rate):
+        raise ImportError("no rnnoise here")
+
+    monkeypatch.setattr(audio_filter, "RNNoiseFilter", broken)
+    assert audio_filter.make_noise_filter() is None
+
+
+def test_rnnoise_cuts_hiss_and_never_grows_the_stream(monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    f = audio_filter.make_noise_filter()
+    data = noisy_speech()
+    out = b"".join(f.process(data[i : i + 3200]) for i in range(0, len(data), 3200))
+    assert len(out) <= len(data) and len(out) % 2 == 0
+    assert len(out) > len(data) - 3200  # lag stays under one 100 ms chunk
+    assert rms(out[2000:14000]) < rms(data[2000:14000]) * 0.3  # hiss-only lead-in
+
+
+def test_relay_with_rnnoise_sends_filtered_audio(clock, monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    data = noisy_speech()
+    sent = relay(clock, [data])
+    assert sent and sent != data

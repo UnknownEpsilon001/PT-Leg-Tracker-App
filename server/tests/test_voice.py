@@ -202,6 +202,31 @@ def test_start_tool_queues_voice_start_and_reports_conflict(clock):
     assert again == {"ok": False, "reason": "start already queued"}
 
 
+def test_start_tool_refuses_when_device_reports_a_block(clock):
+    svc = SessionService(now=clock)
+    svc.handle_heartbeat("idle", 0, 0, 10, "d1", start_block="no_display")
+    res = voice.run_tool(svc, "d1", "request_session_start", {})
+    assert res["ok"] is False and "screen" in res["reason"]
+    assert svc.poll_command("d1")["command"] is None
+    svc.handle_heartbeat("idle", 0, 0, 10, "d1", start_block="")
+    assert voice.run_tool(svc, "d1", "request_session_start", {})["ok"] is True
+
+
+def test_heartbeat_endpoint_carries_start_block(clock):
+    svc = SessionService(now=clock)
+    client = TestClient(create_app(service=svc))
+    body = {"state": "idle", "deviceId": "d1", "startBlock": "fault"}
+    assert client.post("/api/device/heartbeat", json=body).status_code == 200
+    assert svc.start_block("d1") == "fault"
+
+
+def test_stop_words_match_sound_alikes_and_spaced_text():
+    for heard in ("หยุด ๆ", "จุด ๆ", "Stop", "พอ แค่ นี้", "พอแล้วครับ"):
+        assert voice.is_stop_words(heard), heard
+    for heard in ("สวัสดีครับ", "พอดีเลย", "ทำอะไรอยู่"):
+        assert not voice.is_stop_words(heard), heard
+
+
 def test_stop_tool_cancels_unfetched_voice_start(clock):
     svc = SessionService(now=clock)
     svc.queue_start("d1", command="voice_start")

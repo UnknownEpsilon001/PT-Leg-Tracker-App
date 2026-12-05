@@ -39,6 +39,9 @@ class DeviceState:
         self._target_queued_at = 0.0
         self._desired_timings: dict | None = None
         self._timings_queued_at = 0.0
+        # Why the device cannot start right now ("" = it can, None = never said).
+        # [TH] เหตุผลที่อุปกรณ์เริ่มไม่ได้ตอนนี้ ("" = เริ่มได้, None = อุปกรณ์ไม่ได้บอก)
+        self.start_block: str | None = None
 
     def queue_command(self, command: str) -> None:
         self._pending_command = command

@@ -48,6 +48,9 @@ class HeartbeatBody(BaseModel):
     # [TH] เป็น None ไม่ใช่ 0 สัญญาณชีพที่ไม่มีฟิลด์นี้ (ESP32 รุ่นเก่าก่อนมีการยืนยันเป้าหมายกลับ)
     #      ต้องไม่ถูกตีความว่ายืนยันเป้าหมาย 0 พอดี ดู DeviceState.heartbeat
     target: int | None = None
+    # Why a start would be refused: "no_display", "fault", "start_stuck", or "".
+    # [TH] เหตุผลที่การเริ่มจะถูกปฏิเสธ หรือ "" ถ้าเริ่มได้
+    startBlock: str | None = Field(default=None, max_length=32)
     deviceId: str = "default"
 
 
@@ -81,6 +84,6 @@ def post_session(body: SessionUploadBody, request: Request):
 @router.post("/heartbeat")
 def post_heartbeat(body: HeartbeatBody, request: Request):
     request.app.state.service.handle_heartbeat(
-        body.state, body.elapsedSec, body.reps, body.target, body.deviceId
+        body.state, body.elapsedSec, body.reps, body.target, body.deviceId, body.startBlock
     )
     return {"ok": True}

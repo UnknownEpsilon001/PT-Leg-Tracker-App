@@ -2,19 +2,20 @@
 
 A second-order Butterworth high-pass cuts the low rumble a running motor puts
 into the mic, below the range speech needs. It is not noise suppression: hiss
-and voices pass through. The S3 does the real noise suppression; this is here
-to compare against it. VOICE_SERVER_FILTER=1 in server/.env turns it on.
+and voices pass through; the noise filters further down handle those.
+VOICE_SERVER_FILTER=1 in server/.env turns it on.
 
 Each conversation gets its own HighPass, because the filter carries state from
 one chunk to the next.
 
 [TH] ตัวกรองความถี่สูงผ่าน (high-pass) แบบเลือกเปิดได้ สำหรับเสียงไมค์ก่อนส่งให้ Gemini
      ตัดเสียงหึ่งความถี่ต่ำจากมอเตอร์ซึ่งต่ำกว่าช่วงที่เสียงพูดใช้ ไม่ใช่การตัดเสียงรบกวน
-     เสียงซ่าและเสียงคนอื่นยังผ่านได้ S3 เป็นตัวตัดเสียงรบกวนจริง ตัวนี้มีไว้เทียบ
+     เสียงซ่าและเสียงคนอื่นยังผ่านได้ ส่วนนั้นเป็นหน้าที่ของตัวตัดเสียงรบกวนด้านล่าง
      เปิดด้วย VOICE_SERVER_FILTER=1 ใน server/.env แต่ละบทสนทนาใช้ตัวกรองของตัวเอง
      เพราะตัวกรองจำค่าจากก้อนก่อนหน้า
 """
 
+import logging
 import math
 import os
 import sys
@@ -58,3 +59,128 @@ class HighPass:
         if sys.byteorder == "big":
             samples.byteswap()
         return samples.tobytes()
+
+
+# --- Noise suppression ---------------------------------------------------------
+# NOISE_FILTER in server/.env picks one: "rnnoise" (default), "deepfilter", or
+# "off". Both models run at 48 kHz, so the 16 kHz mic audio is resampled up and
+# back. A filter whose library is missing logs once and passes audio through:
+# a broken install must never stop the assistant.
+# [TH] เลือกตัวตัดเสียงรบกวนด้วย NOISE_FILTER ใน server/.env: "rnnoise" (ค่าเริ่มต้น), "deepfilter" หรือ "off"
+#      ทั้งสองแบบทำงานที่ 48 kHz จึงแปลงเสียงไมค์ 16 kHz ขึ้นแล้วแปลงกลับ
+#      ถ้าไลบรารีไม่ได้ติดตั้ง จะบันทึก log ครั้งเดียวแล้วส่งเสียงผ่านไปตามเดิม ไม่ให้ผู้ช่วยเสียงใช้งานไม่ได้
+
+log = logging.getLogger("uvicorn.error")
+NOISE_RATE = 48000
+
+
+def noise_filter_name() -> str:
+    return os.environ.get("NOISE_FILTER", "rnnoise").strip().lower()
+
+
+def make_noise_filter(rate: int = 16000):
+    """A fresh noise filter for one conversation, or None when off or unavailable."""
+    name = noise_filter_name()
+    try:
+        if name == "rnnoise":
+            return RNNoiseFilter(rate)
+        if name == "deepfilter":
+            return DeepFilter(rate)
+    except Exception as exc:  # ImportError, a missing DLL or model download
+        log.warning("[VOICE] noise filter %s unavailable, sending audio as is: %s", name, exc)
+        return None
+    if name not in ("off", ""):
+        log.warning("[VOICE] unknown NOISE_FILTER %r, sending audio as is", name)
+    return None
+
+
+class _Resampled:
+    """16-bit mono PCM at `rate` in, same out, through a 48 kHz `_process`.
+    Streaming resamplers keep their state between chunks, so output may lag
+    input by a few ms; it is never longer than what came in.
+    """
+
+    def __init__(self, rate: int):
+        import numpy as np
+        import soxr
+
+        self._np = np
+        self._up = soxr.ResampleStream(rate, NOISE_RATE, 1, dtype="int16")
+        self._down = soxr.ResampleStream(NOISE_RATE, rate, 1, dtype="int16")
+
+    def process(self, pcm: bytes) -> bytes:
+        np = self._np
+        x = np.frombuffer(pcm, dtype="<i2").astype(np.int16)
+        hi = self._process(self._up.resample_chunk(x))
+        return self._down.resample_chunk(hi).astype("<i2").tobytes()
+
+
+class RNNoiseFilter(_Resampled):
+    """RNNoise: small and fast, good on steady noise (fans, hum, hiss)."""
+
+    def __init__(self, rate: int = 16000):
+        super().__init__(rate)
+        from pyrnnoise import rnnoise
+
+        self._rn = rnnoise
+        self._state = rnnoise.create()
+        self._pending = self._np.zeros(0, dtype=self._np.int16)
+
+    def _process(self, x):
+        np = self._np
+        buf = np.concatenate([self._pending, x])
+        n = len(buf) - len(buf) % self._rn.FRAME_SIZE
+        out = [
+            self._rn.process_mono_frame(self._state, buf[i : i + self._rn.FRAME_SIZE])[0]
+            for i in range(0, n, self._rn.FRAME_SIZE)
+        ]
+        self._pending = buf[n:]
+        return np.concatenate(out) if out else np.zeros(0, dtype=np.int16)
+
+    def __del__(self):
+        state = getattr(self, "_state", None)
+        if state:
+            self._rn.destroy(state)
+
+
+_df_model = None  # one DeepFilterNet model per process: loading takes seconds
+
+
+class DeepFilter(_Resampled):
+    """DeepFilterNet3: heavier, better on changing noise (chatter, a TV).
+
+    The model runs on a sliding window: each chunk is enhanced together with
+    the last DF_CONTEXT_SEC before it, and only the new part is kept. That gives
+    its recurrent layers context without sharing state between conversations.
+    """
+
+    DF_CONTEXT_SEC = 0.5
+
+    def __init__(self, rate: int = 16000):
+        super().__init__(rate)
+        global _df_model
+        import torch
+        from df.enhance import ModelParams, enhance, init_df
+        from libdf import DF
+
+        if _df_model is None:
+            _df_model = init_df(log_level="WARNING")[0]
+        p = ModelParams()
+        self._torch, self._enhance, self._p, self._DF = torch, enhance, p, DF
+        self._history = self._np.zeros(0, dtype=self._np.float32)
+
+    def _process(self, x):
+        np = self._np
+        if len(x) == 0:
+            return x
+        p = self._p
+        new = x.astype(np.float32) / 32768
+        win = np.concatenate([self._history, new])
+        state = self._DF(
+            sr=p.sr, fft_size=p.fft_size, hop_size=p.hop_size,
+            nb_bands=p.nb_erb, min_nb_erb_freqs=p.min_nb_freqs,
+        )
+        with self._torch.no_grad():
+            out = self._enhance(_df_model, state, self._torch.from_numpy(win)[None]).numpy()[0]
+        self._history = win[-int(self.DF_CONTEXT_SEC * NOISE_RATE) :]
+        return np.clip(out[-len(new) :] * 32768, -32768, 32767).astype(np.int16)
