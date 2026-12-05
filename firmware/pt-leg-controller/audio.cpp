@@ -18,10 +18,11 @@ static constexpr uint32_t MIC_RATE = 16000;  // what Gemini Live takes
 // [TH] ค่าปรับเทียบ ชิ้นส่วนจริงต่างกัน ให้ปรับที่หน้าโต๊ะทดลอง
 // INMP441 sends 24-bit samples in 32-bit slots; the I2S driver keeps the top 16
 // bits, which is quiet for a voice at arm's length, so samples are multiplied
-// by micGain (4 = +12 dB). The g key steps it down if the AI hears clipping.
-// [TH] INMP441 ส่งตัวอย่าง 24 บิตในช่อง 32 บิต ไดรเวอร์ I2S เก็บไว้ 16 บิตบน เสียงจึงเบา
-//      ตัวอย่างจึงคูณด้วย micGain (4 = +12 dB) ถ้าเสียงแตกให้กด g เพื่อลดลง
-static int micGain = 4;
+// by micGain. The bench (2026-12-04) chose 1: speech peaked at 4k-18k with no
+// clipping, while gain 4 clipped 42% of samples. The g key steps 4/2/1.
+// [TH] INMP441 ส่งตัวอย่าง 24 บิตในช่อง 32 บิต ไดรเวอร์ I2S เก็บไว้ 16 บิตบน
+//      ตัวอย่างคูณด้วย micGain ที่หน้าโต๊ะเลือก 1 เพราะเสียงพูดสูงสุด 4k-18k ไม่แตก ส่วนเกน 4 แตก 42% ปุ่ม g สลับ 4/2/1
+static int micGain = 1;
 // Output volume, 0-256 (256 = full scale). Half was too quiet on the bench
 // speaker; the + and - keys step it by 32.
 // [TH] ความดังขาออก 0-256 (256 = เต็ม) ครึ่งเดียวเบาเกินไปกับลำโพงที่ทดสอบ ปุ่ม + และ - ปรับทีละ 32
@@ -112,15 +113,21 @@ void playWav(const char *path) {
   ampWrite(out, 1024);
 }
 
-void beep() {
+// 120 ms of f1, then blocks2 x 10 ms of f2 (0 = f1 alone).
+// [TH] f1 นาน 120 ms แล้วตามด้วย f2 นาน blocks2 x 10 ms (0 = มีแค่ f1)
+static void chirp(float f1, float f2, int blocks2) {
   ampRate(16000);
   static int16_t buf[160];
-  for (int block = 0; block < 25; block++) {
-    float f = block < 12 ? 880 : 1320;
+  for (int block = 0; block < 12 + blocks2; block++) {
+    float f = block < 12 ? f1 : f2;
     for (int i = 0; i < 160; i++) buf[i] = (int16_t)(8000 * sinf(2 * PI * f * (block * 160 + i) / 16000));
     ampWrite(buf, 160);
   }
 }
+
+void beep() { chirp(880, 1320, 13); }
+void beepDown() { chirp(1320, 660, 13); }
+void blip() { chirp(660, 0, 0); }
 
 static void tone() {
   say("1 kHz tone, 1 s\n");
@@ -174,16 +181,17 @@ void micApplyGain(int16_t *s, size_t n) { micGainAndCount(s, n); }
 
 // Noise suppression: ESP-SR's WebRTC suppressor, on the raw samples before
 // micGain so a loud noise peak cannot clip first. It only takes 10 ms frames
-// (160 samples). Off until the bench has chosen a gain; n steps it.
+// (160 samples). Starts at NS_DEFAULT; n steps it.
 // [TH] ตัดเสียงรบกวนด้วย WebRTC ของ ESP-SR กับตัวอย่างดิบก่อนคูณ micGain รับเฉพาะเฟรม 10 ms
-//      ปิดไว้ก่อนจนกว่าจะเลือกค่าเกนที่หน้าโต๊ะได้ ปุ่ม n สลับระดับ
+//      เริ่มที่ NS_DEFAULT ปุ่ม n สลับระดับ
 static constexpr size_t NS_FRAME = 160;
 static int nsMode = 0;  // 0 off, 1 mild, 2 medium, 3 aggressive
 static ns_handle_t ns = nullptr;
 static const char *const NS_NAMES[] = {"off", "mild", "medium", "aggressive"};
+static constexpr int NS_DEFAULT = 2;  // calibration knob: medium
 
-static void nextNs() {
-  nsMode = (nsMode + 1) % 4;
+static void setNs(int mode) {
+  nsMode = mode;
   if (ns) ns_destroy(ns);
   ns = nsMode ? ns_pro_create(10, nsMode - 1, MIC_RATE) : nullptr;
   if (nsMode && !ns) {
@@ -193,6 +201,8 @@ static void nextNs() {
   }
   say("noise suppression %s, %lu bytes heap free\n", NS_NAMES[nsMode], (unsigned long)ESP.getFreeHeap());
 }
+
+static void nextNs() { setNs((nsMode + 1) % 4); }
 
 // What the AI hears. n is rounded down to whole frames, and a read that times
 // out mid-frame drops the partial frame, so callers stay frame-aligned.
@@ -243,6 +253,10 @@ void audioBegin() {
   if (!ampI2s.begin(I2S_MODE_STD, 22050, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO))
     say("audio: amp I2S failed to start\n");
   if (!LittleFS.begin(true)) say("audio: LittleFS mount failed\n");
+  // On from boot: in a home with a TV or a fan, speech was buried under noise
+  // (2026-12-05). n still steps it.
+  // [TH] เปิดตั้งแต่บูต เพราะในบ้านที่มีทีวีหรือพัดลม เสียงพูดจมอยู่ในเสียงรบกวน ปุ่ม n ยังสลับระดับได้
+  setNs(NS_DEFAULT);
 }
 
 static void meterTick() {
@@ -268,6 +282,17 @@ bool audioKey(int c) {
   } else if (c == '+' || c == '-') {
     volume = constrain(volume + (c == '+' ? 32 : -32), 0, 256);
     say("volume %d / 256\n", volume);
+  } else if (c == 'c') {
+    // Every spoken cue in flash, in turn: a speaker test with real speech.
+    // [TH] เล่นเสียงพูดทุกไฟล์ในแฟลชทีละไฟล์ ใช้ทดสอบลำโพงด้วยเสียงพูดจริง
+    File dir = LittleFS.open("/");
+    for (File f = dir.openNextFile(); f; f = dir.openNextFile()) {
+      String name = String("/") + f.name();
+      f.close();
+      if (!name.endsWith(".wav")) continue;
+      say("cue %s\n", name.c_str());
+      playWav(name.c_str());
+    }
   } else if (c == 'm') {
     meterOn = !meterOn;
   } else if (c == 't') {

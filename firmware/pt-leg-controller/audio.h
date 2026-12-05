@@ -11,7 +11,9 @@ void say(const char *fmt, ...);  // printf to the serial monitor — พิม�
 void ampRate(uint32_t rate);
 void ampWrite(int16_t *samples, size_t n);  // scales by the volume in place
 void playWav(const char *path);
-void beep();  // short rising beep: "I heard you, talk now"
+void beep();      // short rising beep: "the AI is ready, talk now"
+void beepDown();  // falling beep: "the conversation closed"
+void blip();      // one low note: "heard you, connecting"
 
 size_t micRead(int16_t *out, size_t n);       // amplified, no noise suppression
 size_t micReadRaw(int16_t *out, size_t n);    // as captured, no gain: the echo canceller's input

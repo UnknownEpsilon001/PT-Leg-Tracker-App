@@ -1372,8 +1372,14 @@ void loop() {
 #if LOOP_DEBUG
     LD_START(hb);
 #endif
+    // The same checks voiceStart() refuses on, so the AI can say why up front.
+    // [TH] เงื่อนไขเดียวกับที่ voiceStart() ปฏิเสธ เพื่อให้ AI บอกเหตุผลได้ทันที
+    const char* startBlock = buttonStartStuck() ? "start_stuck"
+                             : !linkUp           ? "no_display"
+                             : gSession.faulted() ? "fault"
+                                                  : "";
     netHeartbeat(gSession.running() ? "running" : "idle", gSession.elapsedSec(now),
-                 gSession.reps(), gSession.target());
+                 gSession.reps(), gSession.target(), startBlock);
 #if LOOP_DEBUG
     LD_END(hb, dSeg_hb);
 #endif

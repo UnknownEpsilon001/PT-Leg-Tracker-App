@@ -398,13 +398,15 @@ void netQueueEvent(const char* type, uint32_t elapsedSec, uint16_t reps, const S
   give();
 }
 
-void netHeartbeat(const char* state, uint32_t elapsedSec, uint16_t reps, uint16_t target) {
+void netHeartbeat(const char* state, uint32_t elapsedSec, uint16_t reps, uint16_t target,
+                  const char* startBlock) {
   if (!lock) return;
   JsonDocument d;
   d["state"] = state;
   d["elapsedSec"] = elapsedSec;
   d["reps"] = reps;
   d["target"] = target;
+  d["startBlock"] = startBlock;
   take();
   d["deviceId"] = devCode;
   hbBody = "";  // replace an unsent one, never append to it — แทนที่อันที่ยังไม่ได้ส่ง ไม่ต่อท้าย

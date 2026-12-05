@@ -6,7 +6,10 @@
 #include <WebSocketsClient.h>
 #include <WiFi.h>
 #include <esp_aec.h>
+#include <mbedtls/base64.h>
+#include <esp_afe_sr_models.h>
 #include <esp_heap_caps.h>
+#include <model_path.h>
 #include <freertos/semphr.h>
 #include <freertos/stream_buffer.h>
 
@@ -28,6 +31,35 @@ static constexpr uint32_t PLAY_RATE = 24000;
 static constexpr size_t PLAY_BUF_BYTES = PLAY_RATE * 2 * 2;
 static constexpr size_t SEND_SAMPLES = 800;  // 50 ms of 16 kHz mic audio per message
 static constexpr uint32_t SILENCE_CLOSE_MS = 5000;
+// Before anyone has spoken (user or AI), the patient gets this long to start.
+// [TH] ก่อนมีใครพูด (ผู้ใช้หรือ AI) ให้เวลาผู้ป่วยเริ่มพูดได้นานเท่านี้
+static constexpr uint32_t START_GRACE_MS = 10000;
+// Calibration knob: closes this long after the last words either side said
+// (a user transcript or AI audio), however loud the room is. The noise gate
+// alone kept a session open for good in a home with a TV or people talking
+// (2026-12-05: room RMS 300-2100 between words).
+// [TH] ค่าปรับเทียบ: ปิดเมื่อพ้นเวลานี้นับจากคำพูดล่าสุดของทั้งสองฝ่าย (ข้อความผู้ใช้หรือเสียง AI)
+//      ไม่ว่าห้องจะดังแค่ไหน ประตูเสียงอย่างเดียวทำให้บทสนทนาเปิดค้างในบ้านที่มีทีวีหรือคนคุยกัน
+static constexpr uint32_t TALK_IDLE_MS = 8000;  // longer if a slow speaker gets cut off
+static bool engaged = false;
+// Send boost for the AI; see sendBoost(). [TH] ค่าขยายเสียงที่ส่งให้ AI ดู sendBoost()
+static const float SEND_BOOST = 4.0f;
+static const float SEND_CEILING = 24000.0f;  // about -2.7 dBFS
+static float sendGain = SEND_BOOST;
+// Noise gate on the unboosted mic level; see tick(). Bench room hiss read
+// RMS 250-800, laptop speech at 1 m 500-1000.
+// [TH] ประตูตัดเสียงรบกวน วัดก่อนขยาย ดู tick() เสียงซ่าในห้องทดสอบ RMS 250-800 เสียงลำโพงโน้ตบุ๊กที่ 1 ม. 500-1000
+// Values tuned offline on the board's own recording (2026-12-05).
+// [TH] ค่าที่ปรับจากเสียงที่บอร์ดอัดเอง (2026-12-05)
+static const float GATE_RATIO = 2.0f;
+static const float GATE_MIN_RMS = 100.0f;  // a quiet home room read RMS ~50, speech 100-580
+static const uint32_t GATE_HANG_MS = 600;
+static constexpr uint8_t GATE_PRE = 4;  // 4 x 50 ms of pre-roll
+static float noiseFloor = 400.0f;
+static uint32_t gateOpenUntil = 0;
+static int16_t* gateRing = nullptr;  // (GATE_PRE + 1) blocks, in PSRAM
+static bool gateOpen[GATE_PRE + 1];
+static uint32_t gateCount = 0;
 static constexpr uint32_t CONNECT_TIMEOUT_MS = 10000;
 static constexpr uint32_t MAX_TALK_MS = 120000;  // 2 min per conversation
 // Keep the mic shut this long after the speaker stops, so its tail is not sent
@@ -40,7 +72,7 @@ static constexpr uint32_t ECHO_TAIL_MS = 300;
 // [TH] ค่าปรับเทียบ: ระดับเสียงไมค์ที่ถือว่ามีคนพูด ใช้กับตัวจับเวลาความเงียบเท่านั้น
 //      ห้องที่เสียงดังต้องตั้งสูงขึ้น ปุ่ม l สลับค่า และค่าที่เลือกถูกบันทึกไว้
 static constexpr int16_t VOICE_LEVELS[] = {800, 1300, 2000, 3000, 5000, 8000};
-static int16_t voiceLevel = 1300;
+static int16_t voiceLevel = 3000;  // bench room noise read 1000-1800 at gain 1
 
 // Barge-in: while the reply plays, the mic keeps streaming through ESP-SR's echo
 // canceller, which subtracts a 16 kHz copy of what the speaker is playing. The
@@ -50,7 +82,10 @@ static int16_t voiceLevel = 1300;
 // [TH] พูดแทรกได้: ระหว่างเล่นเสียงตอบ ไมค์ยังส่งต่อผ่านตัวตัดเสียงสะท้อนของ ESP-SR ซึ่งลบสำเนา 16 kHz
 //      ของเสียงที่ลำโพงเล่นอยู่ออก เสียงผู้ใช้จึงเหลืออยู่ Gemini ได้ยินแล้วหยุดพูดเอง
 //      ข้อความ "interrupted" จะล้างบัฟเฟอร์เสียงตอบ ปุ่ม e ปิดฟีเจอร์นี้ กลับไปปิดไมค์ระหว่างเล่นแบบเดิม
-static bool aecOn = true;
+// Off by default: when on, leftover echo (boosted x4) reached Gemini as
+// the user's own words and it answered itself (2026-12-05). e turns it on.
+// [TH] ปิดไว้เป็นค่าเริ่มต้น: ถ้าเปิด เสียงสะท้อนที่เหลือ (ขยาย x4) ถูกส่งไปเหมือนผู้ใช้พูด AI จึงตอบตัวเอง กด e เพื่อเปิด
+static bool aecOn = false;
 static aec_handle_t* aec = nullptr;
 static int aecChunk = 0;
 static int16_t *aecMic, *aecRef, *aecOut;
@@ -60,6 +95,19 @@ static constexpr size_t REF_BUF_BYTES = 16000;  // 0.5 s of 16 kHz speaker copy
 // More than the echo canceller's filter covers and it can no longer line up.
 // [TH] ค่าปรับเทียบ: สำเนาเสียงลำโพงที่ยอมให้ค้างนำหน้าไมค์มากที่สุด เกินช่วงที่ตัวกรองครอบคลุมจะจับคู่ไม่ได้
 static constexpr size_t REF_MAX_LEAD = 1600;  // samples, 100 ms
+
+// Wake word: ESP-SR's audio front end with WakeNet only ("Hi ESP" from the
+// model partition). ESP_SR.begin() also builds MultiNet's command list, which
+// crashes on core 3.3.11, and the controller has no use for spoken commands.
+// While idle the voice task feeds it mic audio; a detect task fetches results.
+// [TH] คำปลุก: ใช้ส่วนประมวลผลเสียงของ ESP-SR กับ WakeNet อย่างเดียว ("Hi ESP" จากพาร์ทิชันโมเดล)
+//      ESP_SR.begin() สร้างรายการคำสั่ง MultiNet ด้วย ซึ่งแครชบนคอร์ 3.3.11 และคอนโทรลเลอร์ไม่ต้องใช้คำสั่งเสียง
+//      ตอนว่างงานเสียงจะป้อนเสียงไมค์ให้ งานตรวจจับดึงผลออกมา
+static const esp_afe_sr_iface_t* afe = nullptr;
+static esp_afe_sr_data_t* afeData = nullptr;
+static int16_t* wakeBuf = nullptr;
+static int wakeChunk = 0;
+static volatile bool wakeHeard = false;
 
 enum class State { Idle, Connecting, Listening };
 static State state = State::Idle;
@@ -77,6 +125,7 @@ static volatile uint32_t playDropped = 0, playGaps = 0;
 static constexpr uint32_t PREBUF_MS = 200;
 static constexpr size_t PREBUF_BYTES = PLAY_RATE * 2 * PREBUF_MS / 1000;
 static uint32_t lastActivityMs = 0;
+static uint32_t lastTalkMs = 0;  // last user transcript or AI audio
 static uint32_t startedMs = 0;
 static bool gotReady = false;
 static int16_t micBuf[SEND_SAMPLES];
@@ -193,11 +242,14 @@ static void playOfflineCue() {
 
 static void finish(bool offline) {
   if (state == State::Idle) return;
+  // Idle first: disconnect() fires the DISCONNECTED callback, which calls
+  // finish() again, and that second pass printed the stats twice.
+  // [TH] ตั้งเป็นว่างก่อน เพราะ disconnect() เรียกกลับ DISCONNECTED ซึ่งเรียก finish() ซ้ำ ทำให้พิมพ์สถิติสองครั้ง
+  setState(State::Idle);
   if (ws.isConnected()) {
     ws.sendTXT("{\"type\":\"end\"}");
     ws.disconnect();
   }
-  setState(State::Idle);
   micStatsReport("[VOICE] mic sent");
   say("[VOICE] speaker: %lu gaps (replies included), %lu bytes dropped\n", (unsigned long)playGaps,
       (unsigned long)playDropped);
@@ -205,6 +257,7 @@ static void finish(bool offline) {
   // [TH] ให้เสียงตอบที่ค้างในบัฟเฟอร์เล่นจบก่อน แล้วค่อยเปลี่ยนอัตราสุ่มสำหรับเสียงแจ้ง
   while (playing()) delay(20);
   if (offline) playOfflineCue();
+  else beepDown();  // "the conversation closed" — เสียงลงแจ้งว่าจบบทสนทนา
 }
 
 static void onText(const uint8_t* payload, size_t len) {
@@ -213,12 +266,25 @@ static void onText(const uint8_t* payload, size_t len) {
   const char* type = doc["type"] | "";
   if (!strcmp(type, "ready")) {
     gotReady = true;
+    engaged = false;
+    sendGain = SEND_BOOST;
+    noiseFloor = 400.0f;
+    gateOpenUntil = 0;
+    gateCount = 0;
+    memset(gateOpen, 0, sizeof gateOpen);
+    // "Talk now". The mic hears the beep, so playing() is held on through
+    // the echo tail and those samples are drained, not sent.
+    // [TH] "พูดได้เลย" ไมค์ได้ยินเสียงบี๊บด้วย จึงให้ playing() เป็นจริงต่ออีกช่วงหางเสียง แล้วทิ้งเสียงช่วงนั้นไม่ส่ง
+    beep();
+    lastPlayMs = millis();
     lastActivityMs = millis();
+    lastTalkMs = millis();
     ampRate(PLAY_RATE);
     setState(State::Listening);
     micStatsReset();
     playGaps = playDropped = 0;
   } else if (!strcmp(type, "transcript")) {
+    lastTalkMs = millis();
     say("[VOICE] %s: %s\n", (const char*)(doc["role"] | "?"), (const char*)(doc["text"] | ""));
   } else if (!strcmp(type, "interrupted")) {
     xStreamBufferReset(playBuf);
@@ -270,6 +336,8 @@ static void voiceLevelNext() {
   say("voiceLevel %d (saved): the mic meter's \"out\" value must stay below it when nobody talks\n", voiceLevel);
 }
 
+static void wakeRelease();
+
 static void start(bool checkin) {
   xSemaphoreTake(cfgLock, portMAX_DELAY);
   String host = cfgHost, device = cfgDevice;
@@ -281,6 +349,7 @@ static void start(bool checkin) {
     playOfflineCue();
     return;
   }
+  wakeRelease();  // frees internal RAM for the TLS handshake
   gotReady = false;
   micFill = 0;
   xStreamBufferReset(playBuf);
@@ -305,6 +374,29 @@ static void toggle() {
   else start(false);
 }
 
+// Boost for what goes to the AI. Bench 2026-12-04: the board's own recording
+// at gain 1 got no response from Gemini at all, and the same audio x4 got a
+// transcript and a reply. A plain x4 clipped close speech (42%), so this
+// limiter turns loud samples down instead (instant attack, about 1 s back to
+// full boost). The silence timer still reads the unboosted level.
+// [TH] ขยายเฉพาะเสียงที่ส่งให้ AI ทดสอบ 2026-12-04: เสียงที่บอร์ดอัดเองที่เกน 1 Gemini ไม่ตอบเลย
+//      แต่เสียงเดียวกันคูณ 4 ได้ทั้งข้อความและคำตอบ การคูณ 4 ตรง ๆ ทำให้เสียงพูดใกล้ล้น (42%)
+//      ตัวจำกัดนี้จึงลดเสียงดังลงแทน (ลดทันที คืนเต็มในราว 1 วินาที) ตัวจับเวลาความเงียบยังวัดระดับก่อนขยาย
+
+static void sendBoost(int16_t* s, size_t n) {
+  for (size_t i = 0; i < n; i++) {
+    float v = s[i] * sendGain;
+    float a = fabsf(v);
+    if (a > SEND_CEILING) {
+      sendGain *= SEND_CEILING / a;
+      v = copysignf(SEND_CEILING, v);
+    } else {
+      sendGain = min(SEND_BOOST, sendGain * 1.00005f);
+    }
+    s[i] = (int16_t)v;
+  }
+}
+
 // One echo-cancelled chunk of mic audio to the server while the reply plays.
 // [TH] ส่งเสียงไมค์ที่ตัดเสียงสะท้อนแล้วหนึ่งช่วงไปเซิร์ฟเวอร์ ระหว่างเล่นเสียงตอบ
 static void aecTick() {
@@ -319,6 +411,7 @@ static void aecTick() {
   memset(aecRef + r, 0, (aecChunk - r) * 2);  // before playback starts the speaker is silent
   aec_process(aec, aecMic, aecRef, aecOut);
   micApplyGain(aecOut, aecChunk);
+  sendBoost(aecOut, aecChunk);
   ws.sendBIN((uint8_t*)aecOut, aecChunk * 2);
 }
 
@@ -347,6 +440,8 @@ static void tick() {
   //      ดึงข้อมูลไมค์ทิ้ง เสียงสะท้อนไม่ได้ส่งออก จึงไม่นับในสถิติ
   if (playing()) {
     lastActivityMs = millis();
+    lastTalkMs = millis();
+    engaged = true;
     micFill = 0;
     if (aecOn && aec) {
       aecTick();
@@ -359,16 +454,66 @@ static void tick() {
     return;
   }
   if (refBuf && xStreamBufferBytesAvailable(refBuf)) xStreamBufferReset(refBuf);
-  size_t got = micReadClean(micBuf + micFill, SEND_SAMPLES - micFill);
-  for (size_t i = 0; i < got; i++)
-    if (abs(micBuf[micFill + i]) > voiceLevel) lastActivityMs = millis();
-  micFill += got;
+  micFill += micReadClean(micBuf + micFill, SEND_SAMPLES - micFill);
   if (micFill == SEND_SAMPLES) {
-    ws.sendBIN((uint8_t*)micBuf, SEND_SAMPLES * 2);
+    // Noise gate. Boosted, the board's hiss sounded like ongoing speech, so
+    // Gemini never saw the user stop (bench 2026-12-04: it answered ~65 s
+    // late), and clicks above a fixed peak level kept the silence timer from
+    // firing. A block is speech when its RMS is well above the tracked noise
+    // floor; outside speech (plus a short hangover) true silence is sent.
+    // [TH] ประตูตัดเสียงรบกวน เสียงซ่าที่ถูกขยายทำให้ Gemini คิดว่ายังพูดอยู่ (ทดสอบ 2026-12-04 ตอบช้าราว 65 วินาที)
+    //      และเสียงคลิกที่เกินระดับพีคคงที่ทำให้ตัวจับเวลาความเงียบไม่ทำงาน ช่วงที่ RMS สูงกว่าระดับเสียงรบกวน
+    //      มากพอจึงนับเป็นเสียงพูด นอกนั้น (บวกช่วงค้างสั้น ๆ) ส่งความเงียบจริงแทน
+    // Blocks wait GATE_PRE blocks (200 ms) before they go out, so a word's
+    // quiet start is sent too: a gate without it chopped the onsets and
+    // Gemini understood nothing (offline test on the board's own recording).
+    // [TH] หน่วงไว้ GATE_PRE ช่วง (200 ms) ก่อนส่ง เพื่อให้ต้นคำที่เบาถูกส่งไปด้วย
+    //      ถ้าไม่หน่วง ต้นคำถูกตัดและ Gemini ฟังไม่ออกเลย (ทดสอบกับเสียงที่บอร์ดอัดเอง)
+    double sq = 0;
+    for (size_t i = 0; i < SEND_SAMPLES; i++) sq += (double)micBuf[i] * micBuf[i];
+    float rms = sqrtf(sq / SEND_SAMPLES);
+    bool speech = rms > noiseFloor * GATE_RATIO && rms > GATE_MIN_RMS;
+    if (!speech) noiseFloor = 0.9f * noiseFloor + 0.1f * rms;  // average of the quiet blocks
+    else {
+      // The floor also creeps up during "speech", so a noise that starts
+      // mid-session (a fan, amp hiss) is learned within ~2 s instead of
+      // holding the gate, and the silence timer, open for good.
+      // [TH] ระดับเสียงรบกวนค่อยๆ ขยับขึ้นระหว่าง "เสียงพูด" ด้วย เสียงรบกวนที่เพิ่งเริ่ม (พัดลม เสียงซ่าแอมป์)
+      //      จึงถูกเรียนรู้ภายในราว 2 วินาที ไม่ค้างประตูและตัวจับเวลาความเงียบไว้ตลอด
+      noiseFloor = 0.99f * noiseFloor + 0.01f * rms;
+      gateOpenUntil = millis() + GATE_HANG_MS;
+      lastActivityMs = millis();
+      engaged = true;
+      static uint32_t lastGateLog = 0;
+      if (millis() - lastGateLog > 1000) {  // what keeps the session open, once a second
+        lastGateLog = millis();
+        say("[VOICE] gate open: RMS %.0f, floor %.0f\n", rms, noiseFloor);
+      }
+    }
+    uint8_t slot = gateCount % (GATE_PRE + 1);
+    memcpy(gateRing + slot * SEND_SAMPLES, micBuf, sizeof micBuf);
+    gateOpen[slot] = (int32_t)(gateOpenUntil - millis()) > 0;
+    gateCount++;
     micFill = 0;
+    if (gateCount > GATE_PRE) {
+      // The oldest block goes out if it or any newer block is open.
+      // [TH] ส่งช่วงที่เก่าที่สุด ถ้าตัวมันหรือช่วงใหม่กว่าเปิดอยู่
+      int16_t* out = gateRing + (gateCount % (GATE_PRE + 1)) * SEND_SAMPLES;
+      bool on = false;
+      for (uint8_t i = 0; i <= GATE_PRE; i++) on |= gateOpen[i];
+      if (on) sendBoost(out, SEND_SAMPLES);
+      else memset(out, 0, SEND_SAMPLES * 2);
+      ws.sendBIN((uint8_t*)out, SEND_SAMPLES * 2);
+    }
   }
-  if (millis() - lastActivityMs > SILENCE_CLOSE_MS) {
-    say("[VOICE] 5 s of silence, closing\n");
+  uint32_t quietLimit = engaged ? SILENCE_CLOSE_MS : START_GRACE_MS;
+  if (millis() - lastActivityMs > quietLimit) {
+    say("[VOICE] %lu s of silence, closing (noise floor RMS %.0f)\n", (unsigned long)(quietLimit / 1000),
+        noiseFloor);
+    finish(false);
+  } else if (millis() - lastTalkMs > TALK_IDLE_MS) {
+    say("[VOICE] %lu s with no words, closing (noise floor RMS %.0f)\n",
+        (unsigned long)(TALK_IDLE_MS / 1000), noiseFloor);
     finish(false);
   }
 }
@@ -390,7 +535,7 @@ static bool talkPressed() {
 
 static void help() {
   say("voice keys: v talk to the AI, l silence level, m mic meter, g mic gain 4/2/1,\n"
-      "n noise suppression off/mild/medium/aggressive, t tone, +/- volume, e barge-in on/off, i info, w Wi-Fi check, h help\n");
+      "n noise suppression off/mild/medium/aggressive, t tone, c cues, +/- volume, e barge-in on/off, i info, w Wi-Fi check, h help\n");
 }
 
 // Wi-Fi state plus a scan, so "no Wi-Fi" can be told apart: network not
@@ -406,6 +551,184 @@ static void wifiCheck() {
   WiFi.scanDelete();
 }
 
+// Bench numbers for the k key: is audio reaching the detector, and how loud.
+// [TH] ตัวเลขสำหรับปุ่ม k: เสียงถึงตัวจับคำปลุกไหม และดังเท่าไร
+static volatile uint32_t wakeFeeds = 0, wakeFetches = 0, wakeFails = 0;
+static volatile float wakeVolume = -99;
+static int wakePeak = 0;  // loudest fed sample since the last k
+// Per k window: raw mic mean/RMS before the boost, clipped samples after it,
+// and the RMS/peak of what the front end hands WakeNet.
+// [TH] ต่อหนึ่งช่วง k: ค่าเฉลี่ยและ RMS ของไมค์ก่อนขยาย จำนวนที่ล้นหลังขยาย และ RMS/พีคของเสียงที่ส่งให้ WakeNet
+static int64_t wakeRawSum = 0;
+static double wakeRawSq = 0;
+static uint32_t wakeRawN = 0, wakeClipped = 0;
+static volatile double wakeOutSq = 0;
+static volatile uint32_t wakeOutN = 0;
+static volatile int wakeOutPeak = 0;
+static const int WAKE_GAIN = 4;
+static const float WAKE_THRESHOLD = 0.5f;  // model default ~0.63; range 0.4-0.9999
+
+// The wake engine lives only while idle. It holds about 36 KB of internal
+// RAM, and with it loaded the AI's TLS handshake found no large enough block
+// and never connected. wakeLock keeps the detect task out of fetch() while
+// the engine is destroyed.
+// [TH] ตัวจับคำปลุกมีอยู่เฉพาะตอนว่าง มันใช้ RAM ภายในราว 36 KB ถ้าค้างไว้ การเชื่อมต่อ TLS ของ AI
+//      หาก้อนหน่วยความจำใหญ่พอไม่ได้และเชื่อมต่อไม่ติด wakeLock กันไม่ให้งานตรวจจับเรียก fetch() ขณะทำลายตัวจับ
+static afe_config_t* wakeCfg = nullptr;
+static SemaphoreHandle_t wakeLock = nullptr;
+
+static void wakeDetectTask(void*) {
+  for (;;) {
+    xSemaphoreTake(wakeLock, portMAX_DELAY);
+    // Short wait, so wakeRelease() never waits long for the lock.
+    // [TH] รอสั้น ๆ เพื่อให้ wakeRelease() ไม่ต้องรอล็อกนาน
+    afe_fetch_result_t* res = afeData ? afe->fetch_with_delay(afeData, pdMS_TO_TICKS(100)) : nullptr;
+    if (!res || res->ret_value == ESP_FAIL) {
+      if (afeData) wakeFails++;
+      xSemaphoreGive(wakeLock);
+      vTaskDelay(pdMS_TO_TICKS(20));
+      continue;
+    }
+    wakeFetches++;
+    wakeVolume = res->data_volume;
+    if (res->data) {
+      int n = res->data_size / 2;
+      double sq = 0;
+      int pk = wakeOutPeak;
+      for (int i = 0; i < n; i++) {
+        int v = res->data[i];
+        sq += (double)v * v;
+        pk = max(pk, abs(v));
+      }
+      wakeOutSq = wakeOutSq + sq;
+      wakeOutN = wakeOutN + n;
+      wakeOutPeak = pk;
+    }
+    if (res->wakeup_state == WAKENET_DETECTED) wakeHeard = true;
+    xSemaphoreGive(wakeLock);
+    vTaskDelay(1);  // let wakeRelease() take the lock
+  }
+}
+
+static void wakeLoad() {
+  if (afeData || !wakeCfg) return;
+  xSemaphoreTake(wakeLock, portMAX_DELAY);
+  afeData = afe->create_from_config(wakeCfg);
+  if (afeData) afe->set_wakenet_threshold(afeData, 1, WAKE_THRESHOLD);
+  wakeHeard = false;
+  xSemaphoreGive(wakeLock);
+}
+
+static void wakeRelease() {
+  if (!afeData) return;
+  xSemaphoreTake(wakeLock, portMAX_DELAY);
+  afe->destroy(afeData);
+  afeData = nullptr;
+  wakeHeard = false;
+  xSemaphoreGive(wakeLock);
+}
+
+// Bench aid: record 4 s of exactly what a conversation would send (micRead,
+// same gain) and print it as base64 lines, so a PC can rebuild the WAV.
+// [TH] เครื่องมือทดสอบ: อัดเสียง 4 วินาทีแบบเดียวกับที่ส่งให้ AI แล้วพิมพ์เป็น base64 ให้ PC ประกอบเป็น WAV
+static void recordDump() {
+  const size_t n = 16000 * 4;
+  int16_t* buf = (int16_t*)ps_malloc(n * 2);
+  if (!buf) return;
+  say("[REC] start\n");
+  for (size_t got = 0; got < n;) got += micRead(buf + got, min((size_t)512, n - got));
+  say("[REC] data\n");
+  const uint8_t* bytes = (const uint8_t*)buf;
+  unsigned char line[80];
+  for (size_t i = 0; i < n * 2; i += 57) {
+    size_t olen = 0;
+    mbedtls_base64_encode(line, sizeof(line), &olen, bytes + i, min((size_t)57, n * 2 - i));
+    line[olen] = 0;
+    Serial.printf("[REC] %s\n", line);
+  }
+  say("[REC] end\n");
+  free(buf);
+}
+
+static void wakeStats() {
+  say("[WAKE] %s, fed %lu chunks, fetched %lu, failed %lu, input volume %.1f dB, peak %d\n", afeData ? "on" : "off",
+      (unsigned long)wakeFeeds, (unsigned long)wakeFetches, (unsigned long)wakeFails, wakeVolume, wakePeak);
+  uint32_t n = wakeRawN ? wakeRawN : 1, on = wakeOutN ? wakeOutN : 1;
+  say("[WAKE] raw mean %ld rms %.0f | fed peak %d clipped %lu | out rms %.0f peak %d\n", (long)(wakeRawSum / n),
+      sqrt(wakeRawSq / n), wakePeak, (unsigned long)wakeClipped, sqrt(wakeOutSq / on), wakeOutPeak);
+  wakePeak = 0;
+  wakeRawSum = 0;
+  wakeRawSq = 0;
+  wakeRawN = wakeClipped = 0;
+  wakeOutSq = 0;
+  wakeOutN = 0;
+  wakeOutPeak = 0;
+}
+
+static void wakeBegin() {
+  srmodel_list_t* models = esp_srmodel_init("model");
+  afe_config_t* cfg = models ? afe_config_init("M", models, AFE_TYPE_SR, AFE_MODE_LOW_COST) : nullptr;
+  if (cfg) {
+    // One mic, no reference channel: only WakeNet is wanted.
+    // [TH] ไมค์ตัวเดียว ไม่มีช่องอ้างอิง ต้องการแค่ WakeNet
+    cfg->aec_init = false;
+    cfg->se_init = false;
+    cfg->vad_init = false;
+    // The model and its buffers go to PSRAM. In internal RAM they left the
+    // AI's TLS handshake without a large enough block, so it never connected.
+    // [TH] โมเดลและบัฟเฟอร์ไปอยู่ใน PSRAM ถ้าอยู่ใน RAM ภายใน การเชื่อมต่อ TLS ของ AI จะหาก้อนหน่วยความจำใหญ่พอไม่ได้
+    cfg->memory_alloc_mode = AFE_MEMORY_ALLOC_MORE_PSRAM;
+    afe = esp_afe_handle_from_config(cfg);
+    wakeCfg = cfg;  // kept: the engine is rebuilt from it after each conversation
+    say("[VOICE] wake word model %s\n", cfg->wakenet_model_name ? cfg->wakenet_model_name : "none");
+  }
+  wakeLock = xSemaphoreCreateMutex();
+  if (afe && wakeLock) wakeLoad();
+  if (afeData) {
+    wakeChunk = afe->get_feed_chunksize(afeData);
+    wakeBuf = (int16_t*)heap_caps_malloc(wakeChunk * 2, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+  }
+  if (!afeData || !wakeBuf ||
+      xTaskCreatePinnedToCore(wakeDetectTask, "wake", 8192, nullptr, 2, nullptr, 0) != pdPASS) {
+    wakeRelease();
+    wakeCfg = nullptr;
+    say("[VOICE] wake word could not start: flash with PartitionScheme=esp_sr_16; use the talk button\n");
+    return;
+  }
+  say("[VOICE] wake word on: say \"Hi ESP\" (%d-sample chunks, heap %lu B free)\n", wakeChunk,
+      (unsigned long)ESP.getFreeHeap());
+}
+
+// One chunk of idle mic audio to the wake word, rebuilding the engine first
+// when a conversation just ended.
+// [TH] ป้อนเสียงไมค์ตอนว่างหนึ่งช่วงให้ตัวจับคำปลุก ถ้าเพิ่งจบบทสนทนาให้สร้างตัวจับใหม่ก่อน
+static void wakeFeed() {
+  if (!wakeCfg) return;
+  if (state != State::Idle) {
+    wakeRelease();
+    return;
+  }
+  wakeLoad();  // a fresh engine after a conversation, with no stale audio in it
+  if (!afeData) return;
+  if (micReadRaw(wakeBuf, wakeChunk) == (size_t)wakeChunk) {
+    // Gain 1 suits the AI but leaves speech too quiet for WakeNet, so the
+    // wake path gets its own boost, clamped so loud bursts don't wrap.
+    // [TH] เกน 1 เหมาะกับ AI แต่เสียงเบาเกินสำหรับ WakeNet จึงขยายเฉพาะทางคำปลุก และตัดไม่ให้ล้นตอนเสียงดัง
+    for (int i = 0; i < wakeChunk; i++) {
+      int raw = wakeBuf[i];
+      wakeRawSum += raw;
+      wakeRawSq += (double)raw * raw;
+      int boosted = raw * WAKE_GAIN;
+      if (boosted > 32767 || boosted < -32768) wakeClipped++;
+      wakeBuf[i] = (int16_t)constrain(boosted, -32768, 32767);
+      wakePeak = max(wakePeak, abs((int)wakeBuf[i]));
+      wakeRawN++;
+    }
+    afe->feed(afeData, wakeBuf);
+    wakeFeeds++;
+  }
+}
+
 static void voiceTask(void*) {
   for (;;) {
     int c = Serial.available() ? Serial.read() : -1;
@@ -413,15 +736,22 @@ static void voiceTask(void*) {
     // session would only be noise.
     // [TH] ถ้าออฟไลน์จะข้ามการถามอาการ เสียงแจ้งว่า AI ไม่พร้อมหลังทุกรอบมีแต่จะรบกวน
     if (checkinWanted && WiFi.status() != WL_CONNECTED) checkinWanted = false;
+    bool woke = wakeHeard && state == State::Idle;
+    if (woke) {
+      wakeHeard = false;
+      say("[VOICE] wake word heard\n");
+    }
     if (c < 0 && state == State::Idle && checkinWanted) {
       checkinWanted = false;
       say("[VOICE] session finished, starting check-in\n");
       audioMeterOff();
-      beep();
+      blip();
       start(true);
-    } else if (c == 'v' || talkPressed()) {
+    } else if (c == 'v' || talkPressed() || woke) {
       audioMeterOff();  // the conversation owns the mic
-      if (state == State::Idle) beep();
+      // A low blip now ("heard you"), the rising beep once the AI is ready.
+      // [TH] เสียงต่ำสั้นๆ ตอนนี้ ("ได้ยินแล้ว") และเสียงขึ้นเมื่อ AI พร้อมฟัง
+      if (state == State::Idle) blip();
       toggle();
     } else if (state != State::Idle) {
       // other keys wait until the conversation ends
@@ -431,6 +761,10 @@ static void voiceTask(void*) {
       help();
     } else if (c == 'w') {
       wifiCheck();
+    } else if (c == 'k') {
+      wakeStats();
+    } else if (c == 'r') {
+      recordDump();
     } else if (c == 'e') {
       aecOn = !aecOn;
       say("[VOICE] barge-in (echo canceller) %s\n", aecOn && aec ? "on" : "off");
@@ -439,6 +773,7 @@ static void voiceTask(void*) {
     }
     tick();
     if (state == State::Idle) audioTick();
+    wakeFeed();
     vTaskDelay(1);  // let the core-0 idle task feed the watchdog
   }
 }
@@ -455,7 +790,12 @@ void voiceBegin(const DeviceSettings& s) {
   uint8_t* storage = (uint8_t*)ps_malloc(PLAY_BUF_BYTES + 1);
   static StaticStreamBuffer_t sb;
   playBuf = xStreamBufferCreateStatic(PLAY_BUF_BYTES, 2, storage, &sb);
-  refBuf = xStreamBufferCreate(REF_BUF_BYTES, 2);
+  // PSRAM too: the TLS handshake needs a large block of internal RAM.
+  // [TH] ใช้ PSRAM เช่นกัน เพราะการเชื่อมต่อ TLS ต้องการหน่วยความจำภายในก้อนใหญ่
+  gateRing = (int16_t*)ps_malloc((GATE_PRE + 1) * SEND_SAMPLES * 2);
+  if (!gateRing) gateRing = (int16_t*)malloc((GATE_PRE + 1) * SEND_SAMPLES * 2);
+  static StaticStreamBuffer_t refSb;
+  refBuf = xStreamBufferCreateStatic(REF_BUF_BYTES, 2, (uint8_t*)ps_malloc(REF_BUF_BYTES + 1), &refSb);
   // filter_length 4 is Espressif's recommended size; FD = full duplex.
   // [TH] filter_length 4 เป็นค่าที่ Espressif แนะนำ FD คือคุยสองทางพร้อมกัน
   aec = aec_create(16000, 4, 1, AEC_MODE_FD_LOW_COST);
@@ -469,8 +809,8 @@ void voiceBegin(const DeviceSettings& s) {
     aec = nullptr;
     say("[VOICE] echo canceller could not start, barge-in off\n");
   } else {
-    say("[VOICE] echo canceller on, %d-sample chunks, heap %lu B free\n", aecChunk,
-        (unsigned long)ESP.getFreeHeap());
+    say("[VOICE] echo canceller ready (barge-in %s, e toggles), %d-sample chunks, heap %lu B free\n",
+        aecOn ? "on" : "off", aecChunk, (unsigned long)ESP.getFreeHeap());
   }
   ws.onEvent(onEvent);
   // No long reconnect interval: begin() zeroes the last-failure time, so a 60 s
@@ -480,6 +820,7 @@ void voiceBegin(const DeviceSettings& s) {
   // [TH] ไม่ตั้งช่วงรอเชื่อมต่อใหม่ยาว ๆ เพราะ begin() ตั้งเวลาล้มเหลวล่าสุดเป็น 0
   //      ช่วง 60 วินาทีจึงบล็อกการเชื่อมต่อทุกครั้งในนาทีแรกหลังเปิดเครื่อง และหนึ่งนาทีหลังทุกบทสนทนา
   //      และไม่มีการต่อใหม่เองอยู่แล้ว เพราะเรียก ws.loop() เฉพาะตอนมีบทสนทนาเปิดอยู่
+  wakeBegin();
   xTaskCreatePinnedToCore(playTask, "voicePlay", 4096, nullptr, 5, nullptr, 1);
   // 16 KB: the TLS handshake runs on this stack.
   // [TH] 16 KB เพราะการจับมือ TLS ทำงานบนสแตกนี้
