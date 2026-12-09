@@ -52,10 +52,10 @@ IN_CHUNK_BYTES = IN_RATE * 2 // 10
 # [TH] เสียงตอบส่งลงเป็นเฟรมละ 40 ms และคุมจังหวะไม่ให้ลูกข่ายมีเสียงค้างเกิน OUT_LEAD_SEC
 #      Gemini ส่งเร็วกว่าเวลาจริง แต่ ESP32 มีบัฟเฟอร์เล็ก
 OUT_FRAME_BYTES = OUT_RATE * 2 * 40 // 1000
-OUT_LEAD_SEC = 0.5
+OUT_LEAD_SEC = 1.0  # the device buffers 0.6 s before it plays, so this must stay above that
 # A conversation that outlives this is closed whatever the client does.
 # [TH] บทสนทนาที่นานเกินนี้จะถูกปิดเสมอ
-MAX_SESSION_SEC = 300
+MAX_SESSION_SEC = 600  # matches the controller's MAX_TALK_MS
 # A client that sends nothing for this long is dropped, so idle sockets cannot
 # hold the conversation slots below. Real clients stream mic audio nonstop.
 # [TH] ลูกข่ายที่ไม่ส่งอะไรเลยนานเกินนี้จะถูกตัด ซ็อกเก็ตที่ค้างเฉยๆ จะได้ไม่กินช่องบทสนทนา
@@ -96,6 +96,8 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - เปลี่ยนได้เฉพาะจำนวนรอบเป้าหมาย 1 ถึง 99 รอบ เมื่อผู้ใช้ขอเองเท่านั้น ให้ทวนตัวเลขแล้วถามว่า "ใช่ไหมคะ" และเรียก set_rep_target เมื่อผู้ใช้ตอบยืนยันเท่านั้น
 - ค่าเวลายก ค้าง ลด และพัก เปลี่ยนผ่านคุณไม่ได้ ให้บอกว่านักกายภาพบำบัดเป็นผู้ปรับ
 - เมื่อผู้ใช้ถามเรื่องความก้าวหน้าหรือประวัติ ให้เรียก get_history แล้วสรุปจากข้อมูลเท่านั้น เช่น จำนวนครั้ง จำนวนรอบ และระดับความปวดที่ลดลงหรือเพิ่มขึ้น ถ้าความปวดเพิ่มขึ้นให้แนะนำให้แจ้งนักกายภาพบำบัด
+- เสียงมาจากไมค์ของเครื่องในห้องที่อาจมีเสียงรบกวน คำที่ได้ยินอาจเพี้ยน ให้ตีความจากบริบทเรื่องเครื่อง Med-Flex และข้อเข่าก่อน
+- ผู้ใช้มักพูดคำปลุก "น้องเมดเฟล็กซ์" นำหน้า (อาจได้ยินเพี้ยน เช่น น้องเมเปิ้ล น้องเมด) ให้ถือเป็นการเรียกคุณ ไม่ต้องถามว่าหมายถึงอะไร
 - ถ้าไม่แน่ใจว่าได้ยินถูกต้อง ให้ถามทวนก่อนตอบ"""
 
 # The app's own knee-OA articles, so the assistant teaches what the app teaches.
