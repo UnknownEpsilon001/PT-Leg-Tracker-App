@@ -336,7 +336,8 @@ def test_checkin_opens_with_a_system_message_about_the_session(clock):
     assert "12 รอบ" in opening and "10 นาที" in opening
 
 
-def test_plain_conversation_sends_no_opening(clock):
+def test_plain_conversation_sends_no_opening(clock, monkeypatch):
+    monkeypatch.setenv("VOICE_GREETING", "")  # the greeting has its own tests
     session = FakeSession([])
     client = make_client(clock, session)
     with client.websocket_connect("/api/voice?deviceId=d1") as ws:
@@ -556,3 +557,24 @@ def test_noise_mix_env_is_clamped(monkeypatch):
     assert audio_filter.noise_mix() == 1.0
     monkeypatch.setenv("NOISE_MIX", "junk")
     assert audio_filter.noise_mix() == 0.5
+
+
+def test_assistant_greets_when_the_conversation_opens(clock, monkeypatch):
+    monkeypatch.delenv("VOICE_GREETING", raising=False)
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=g1") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_text('{"type": "end"}')
+    assert len(session.texts) == 1 and "น้องเมดเฟล็กซ์มาแล้วค่ะ" in session.texts[0]
+    assert "ข้อความจากระบบ" in session.texts[0]
+
+
+def test_empty_greeting_setting_turns_it_off(clock, monkeypatch):
+    monkeypatch.setenv("VOICE_GREETING", "")
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=g2") as ws:
+        ws.receive_json()
+        ws.send_text('{"type": "end"}')
+    assert session.texts == []

@@ -593,6 +593,25 @@ def checkin_message(summary: dict | None) -> str:
     )
 
 
+# What the assistant says when a conversation opens, so the user hears it is there.
+# Set VOICE_GREETING in server/.env to change it, or to an empty value to turn it off.
+# It is told to skip the greeting if the user is already talking, because the board
+# records from the wake word and the user may have started their question.
+# [TH] สิ่งที่ผู้ช่วยพูดเมื่อเปิดบทสนทนา เพื่อให้ผู้ใช้รู้ว่าผู้ช่วยมาแล้ว ตั้งค่าได้ด้วย VOICE_GREETING
+#      ถ้าตั้งว่างจะปิด และบอกให้ข้ามคำทักทายถ้าผู้ใช้กำลังพูดอยู่ เพราะบอร์ดอัดเสียงตั้งแต่คำปลุก
+DEFAULT_GREETING = "น้องเมดเฟล็กซ์มาแล้วค่ะ"
+
+
+def greeting_message() -> str | None:
+    text = os.environ.get("VOICE_GREETING", DEFAULT_GREETING).strip()
+    if not text:
+        return None
+    return (
+        f"[ข้อความจากระบบ ไม่ใช่ผู้ป่วยพูด] ผู้ใช้เพิ่งเรียกผู้ช่วยให้ตื่น ให้พูดทักทายสั้นๆ ว่า \"{text}\" "
+        "แล้วรอฟัง ห้ามพูดต่อ ถ้าผู้ใช้กำลังพูดหรือถามอยู่แล้ว ให้ข้ามคำทักทายแล้วตอบผู้ใช้เลย"
+    )
+
+
 async def _start_checkin(session, service, device_id: str) -> None:
     await session.send_realtime_input(text=checkin_message(service.last_session_summary(device_id)))
 
@@ -661,6 +680,8 @@ async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None
             )
             if checkin:
                 await _start_checkin(session, service, deviceId)
+            elif greeting_message():
+                await session.send_realtime_input(text=greeting_message())
             tasks = [
                 asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),
