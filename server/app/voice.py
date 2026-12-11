@@ -34,7 +34,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import audio_filter, livetap, recorder
+from . import audio_filter, livetap, music, recorder
 from .auth import authorized
 from .service import ConflictError
 
@@ -94,6 +94,7 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
 - การหยุดของเครื่องจะลดขาลงถึงพื้นก่อนแล้วจึงหยุด เพราะขาที่ลงอยู่ปลอดภัยกว่าขาที่ค้างอยู่กลางอากาศ หลังเรียก stop_session ให้บอกสั้นๆ ว่ากำลังลดขาลงก่อนหยุดค่ะ ห้ามบอกว่าหยุดแล้วจนกว่าผู้ใช้จะบอกเอง
 - เมื่อได้รับข้อความ "(ผู้ใช้เพิ่งปลุกคุณ)" ให้พูดประโยคที่ตามหลังวงเล็บนั้นประโยคเดียวเท่านั้น แล้วเงียบรอฟัง ข้อความนี้ไม่ใช่คำพูดของผู้ใช้ ห้ามพูดถึงข้อความนี้ ห้ามพูดเรื่องระบบ เซิร์ฟเวอร์ หรือโทเคน
+- ถ้าผู้ใช้ขอฟังเพลงหรืออยากให้เปิดเพลง ให้เรียก play_music แล้วพูดสั้นๆ ว่าจะเปิดเพลงให้ค่ะ ห้ามเอ่ยชื่อเพลง เพราะระบบสุ่มเลือกให้ ถ้าผู้ใช้ขอให้หยุดเพลงให้เรียก stop_music
 - ถ้าผู้ใช้ถามเวลา วันที่ หรือวันนี้วันอะไร ให้เรียก get_current_time เท่านั้น ห้ามเดา
 - คำสั้นๆ ที่ฟังคล้าย "หยุด" เช่น จุด ยุด ฉุด ชุด หรือคำว่า พอ และ stop ให้ถือว่าสั่งหยุด และเรียก stop_session ทันที การหยุดโดยไม่จำเป็นปลอดภัยกว่าการไม่หยุด
 - หลังเรียก request_session_start ห้ามบอกว่าเครื่องกำลังทำงาน ให้บอกว่าเครื่องจะให้ผู้ใช้กดปุ่ม RUN ยืนยัน ถ้าผู้ใช้ถามสถานะ ให้เรียก get_session_status
@@ -181,6 +182,14 @@ TOOLS = [
         "name": "request_session_start",
         "description": "Ask the machine to start a session. The machine asks the patient"
         " to confirm on its panel or counts down first. Only after the patient agreed.",
+    },
+    {
+        "name": "play_music",
+        "description": "Play a random song from the machine's music folder through its speaker. Use when the user asks for music.",
+    },
+    {
+        "name": "stop_music",
+        "description": "Stop the song that is playing. Use when the user asks to stop the music.",
     },
     {
         "name": "get_current_time",
@@ -458,6 +467,8 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
         if rec_sent:
             rec_sent.write(chunk)
         livetap.publish(device_id, "sent", chunk)
+        if device_id in music.active:
+            return  # a song is playing: its echo is not the user talking
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
@@ -491,6 +502,11 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str) -> 
             try:
                 kind = json.loads(msg["text"]).get("type")
             except (ValueError, AttributeError):
+                continue
+            if kind == "stop_audio":
+                # The board heard its stop word while a song played.
+                # [TH] บอร์ดได้ยินคำว่าหยุดระหว่างเล่นเพลง
+                music.stop(device_id)
                 continue
             if kind == "end":
                 if len(buf) >= 2:
@@ -543,6 +559,38 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
             outq.get_nowait()
         pace["sent"] = 0.0
 
+    song = {"task": None, "next": None}  # the feeder task, and a song waiting for turn_complete
+
+    def stop_song() -> None:
+        """End the song now: stop feeding it, empty what is queued, and tell the
+        board to drop what it already holds.
+        [TH] หยุดเพลงทันที เลิกป้อนเสียง ล้างคิว และบอกบอร์ดให้ทิ้งเสียงที่ถืออยู่"""
+        task = song["task"]
+        song["task"] = song["next"] = None
+        music.active.pop(device_id, None)
+        if task and not task.done():
+            task.cancel()
+            reset_reply()
+            outq.put_nowait({"type": "interrupted"})
+
+    async def feed_song(path) -> None:
+        try:
+            pcm = await asyncio.to_thread(music.load_pcm, path)
+        except Exception as exc:
+            log.warning("[VOICE] %s song %s could not be read: %s", device_id, path.name, exc)
+            return
+        log.info("[VOICE] %s playing a song, %.0f s", device_id, len(pcm) / (OUT_RATE * 2))
+        music.active[device_id] = stop_song
+        try:
+            for i in range(0, len(pcm), OUT_FRAME_BYTES):
+                while outq.qsize() > 6:  # keep the queue short so a stop acts at once
+                    await asyncio.sleep(0.1)
+                outq.put_nowait(pcm[i : i + OUT_FRAME_BYTES])
+            outq.put_nowait({"type": "turn_complete"})
+        finally:
+            if music.active.get(device_id) == stop_song:
+                music.active.pop(device_id, None)
+
     send_task = asyncio.create_task(sender())
     try:
         while True:  # receive() ends after each turn, so loop it
@@ -556,6 +604,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     # [TH] ตรวจรวมกับชิ้นก่อนหน้าด้วย เพราะคำอาจมาแยกเป็นสองชิ้น
                     if not stop_sent and is_stop_words(last_heard + heard):
                         stop_sent = True
+                        stop_song()
                         try:
                             service.queue_stop(device_id)
                             log.info("[VOICE] %s stop word heard, stop queued", device_id)
@@ -566,13 +615,27 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 if msg.tool_call:
                     replies = []
                     for call in msg.tool_call.function_calls:
-                        result = run_tool(service, device_id, call.name, call.args or {})
+                        if call.name == "play_music":
+                            chosen = music.pick()
+                            if chosen is None:
+                                result = {"ok": False, "reason": "no songs are loaded on the server"}
+                            else:
+                                stop_song()
+                                song["next"] = chosen
+                                result = {"ok": True, "note": "a song will start after you answer"}
+                        elif call.name == "stop_music":
+                            stop_song()
+                            result = {"ok": True}
+                        else:
+                            if call.name == "stop_session":
+                                stop_song()
+                            result = run_tool(service, device_id, call.name, call.args or {})
                         log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
                         replies.append(
                             types.FunctionResponse(id=call.id, name=call.name, response=result)
                         )
                     await session.send_tool_response(function_responses=replies)
-                if msg.data:
+                if msg.data and device_id not in music.active:
                     pending += msg.data
                     while len(pending) >= OUT_FRAME_BYTES:
                         outq.put_nowait(bytes(pending[:OUT_FRAME_BYTES]))
@@ -593,9 +656,15 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     outq.put_nowait({"type": "turn_complete"})
                     last_heard = ""
                     stop_sent = False
+                    if song["next"] is not None:
+                        song["task"] = asyncio.create_task(feed_song(song["next"]))
+                        song["next"] = None
             if send_task.done():
                 send_task.result()  # a failed send ends the conversation
     finally:
+        stop_song()
+        if song["task"]:
+            song["task"].cancel()
         send_task.cancel()
         await asyncio.gather(send_task, return_exceptions=True)
 

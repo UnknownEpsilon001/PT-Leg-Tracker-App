@@ -123,6 +123,10 @@ enum class State { Idle, Connecting, Listening };
 // Set when the board's own stop-word model fires; see voiceTakeStop().
 // [TH] ตั้งเมื่อโมเดลคำหยุดบนบอร์ดตรวจพบ ดู voiceTakeStop()
 static volatile bool stopHeard = false;
+// Also set by that model: the speaker drops what it holds and the server is told
+// to stop any song it is still sending.
+// [TH] ตั้งพร้อมกันด้วย ลำโพงทิ้งเสียงที่ค้างและบอกเซิร์ฟเวอร์ให้หยุดส่งเพลง
+static volatile bool stopAudio = false;
 static State state = State::Idle;
 static WebSocketsClient ws;
 static StreamBufferHandle_t playBuf;
@@ -490,6 +494,7 @@ static void stopFeed(const int16_t* s, size_t n) {
     for (size_t i = 0; i < m; i++) b[i] = (int16_t)constrain((int)s[i] * WAKE_GAIN, -32768, 32767);
     if (mwwFeed(b, m, MWW_STOP) & MWW_STOP) {
       stopHeard = true;
+      stopAudio = true;
       say("[VOICE] stop word heard on the board\n");
     }
     s += m;
@@ -573,6 +578,11 @@ static void gateSend() {
 static void tick() {
   if (state == State::Idle) return;
   ws.loop();
+  if (stopAudio) {
+    stopAudio = false;
+    xStreamBufferReset(playBuf);
+    if (ws.isConnected()) ws.sendTXT("{\"type\":\"stop_audio\"}");
+  }
   if (state == State::Connecting) {
     if (millis() - startedMs > CONNECT_TIMEOUT_MS) {
       say("[VOICE] server did not answer\n");
