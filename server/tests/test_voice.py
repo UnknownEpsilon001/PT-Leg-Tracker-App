@@ -721,3 +721,30 @@ def test_converse_uses_the_warm_session_and_falls_back_when_it_fails():
 
     pool = asyncio.run(run(Bad()))
     assert pool.released and opened == ["cold", "cold-closed"]
+
+
+
+def test_standby_socket_takes_no_slot_and_serves_two_conversations(clock):
+    session = FakeSession([[], []])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=sb&standby=1") as ws:
+        assert "sb" not in voice._open  # waiting costs no conversation slot
+        for _ in range(2):
+            ws.send_text('{"type": "begin"}')
+            assert ws.receive_json() == {"type": "ready"}
+            assert "sb" in voice._open
+            ws.send_text('{"type": "end"}')
+            for _ in range(50):  # the slot frees once the conversation ends
+                if "sb" not in voice._open:
+                    break
+                time.sleep(0.02)
+            assert "sb" not in voice._open
+    assert "sb" not in voice._standby_ws
+
+
+def test_plain_connection_still_closes_after_the_conversation(clock):
+    client = make_client(clock, FakeSession([[]]))
+    with client.websocket_connect("/api/voice?deviceId=pl") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_text('{"type": "end"}')
+        assert ws.receive()["type"] == "websocket.close"

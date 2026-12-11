@@ -760,7 +760,9 @@ async def _start_checkin(session, service, device_id: str) -> None:
 
 
 @router.websocket("/api/voice")
-async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False):
+async def voice(
+    ws: WebSocket, deviceId: str = "default", checkin: bool = False, standby: bool = False
+):
     # HTTP middleware never sees a WebSocket, so the tunnel check runs here,
     # before accept(): a refused socket costs no Gemini session.
     # [TH] มิดเดิลแวร์ HTTP ไม่เห็น WebSocket จึงตรวจโทเคนตรงนี้ก่อน accept()
@@ -768,6 +770,50 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
         await ws.close(code=1008)
         return
     await ws.accept()
+    if standby:
+        await _standby(ws, deviceId)
+    else:
+        await _serve(ws, deviceId, checkin, keep_open=False)
+
+
+# Standby: a board keeps this socket open while idle, so a wake word only has to
+# send "begin" instead of paying for the TLS handshake. It takes no conversation
+# slot until it begins; the socket outlives each conversation. Old clients (the
+# app, boards without it) do not send standby=1 and behave as before.
+# [TH] โหมดรอ: บอร์ดเปิดซ็อกเก็ตนี้ค้างไว้ตอนว่าง คำปลุกจึงแค่ส่ง "begin" ไม่ต้องจับมือ TLS ใหม่
+#      ยังไม่กินช่องบทสนทนาจนกว่าจะเริ่ม และซ็อกเก็ตอยู่ต่อหลังจบแต่ละบทสนทนา
+#      ลูกข่ายเก่า (แอป บอร์ดรุ่นเก่า) ไม่ส่ง standby=1 จึงทำงานเหมือนเดิม
+_standby_ws: dict[str, WebSocket] = {}
+
+
+async def _standby(ws: WebSocket, device_id: str) -> None:
+    old = _standby_ws.get(device_id)
+    _standby_ws[device_id] = ws
+    if old is not None:
+        try:
+            await old.close()
+        except Exception:
+            pass
+    try:
+        while True:
+            try:
+                msg = await ws.receive()
+            except (RuntimeError, WebSocketDisconnect):
+                return
+            if msg["type"] == "websocket.disconnect":
+                return
+            try:
+                m = json.loads(msg.get("text") or "")
+            except ValueError:
+                continue
+            if isinstance(m, dict) and m.get("type") == "begin":
+                await _serve(ws, device_id, bool(m.get("checkin")), keep_open=True)
+    finally:
+        if _standby_ws.get(device_id) is ws:
+            _standby_ws.pop(device_id, None)
+
+
+async def _serve(ws: WebSocket, deviceId: str, checkin: bool, keep_open: bool) -> None:
     closing = getattr(ws.app.state.service, "closing", False)
     old = _holder.get(deviceId)
     if (
@@ -783,13 +829,14 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
             pass
     if closing or deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
         await ws.send_json({"type": "error", "code": "busy"})
-        await ws.close()
+        if not keep_open:
+            await ws.close()
         return
     _open.add(deviceId)
     _holder[deviceId] = ws
     _last_rx[deviceId] = time.monotonic()
     try:
-        await _converse(ws, deviceId, checkin)
+        await _converse(ws, deviceId, checkin, keep_open)
     finally:
         # Only the current holder frees the slot: a taken-over conversation ending
         # later must not discard the new one's. [TH] เฉพาะผู้ถือช่องปัจจุบันเท่านั้นที่คืนช่อง
@@ -807,7 +854,9 @@ async def _begin(session, service, deviceId: str, checkin: bool) -> None:
         await session.send_realtime_input(text=greeting_message())
 
 
-async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:
+async def _converse(
+    ws: WebSocket, deviceId: str, checkin: bool = False, keep_open: bool = False
+) -> None:
     service = ws.app.state.service
     try:
         # "ready" goes out before Gemini is reached. The board is already recording
@@ -877,6 +926,8 @@ async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None
         except Exception:
             pass
     log.info("[VOICE] %s conversation closed", deviceId)
+    if keep_open:
+        return  # standby: the board keeps the socket for the next wake word
     try:
         await ws.close()
     except Exception:
