@@ -495,3 +495,32 @@ def test_vad_config_is_valid_and_tuned():
     assert cfg.silence_duration_ms == voice.VAD_SILENCE_MS
     assert "HIGH" in str(cfg.end_of_speech_sensitivity)
     assert "LOW" in str(cfg.start_of_speech_sensitivity)
+
+
+def test_admin_can_listen_live_and_others_cannot(clock, monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "admin-s3cret")
+    client = make_client(clock, FakeSession([]))
+    with client.websocket_connect("/api/voice?deviceId=d1") as board:
+        assert board.receive_json() == {"type": "ready"}
+        with client.websocket_connect(
+            "/api/admin/listen?deviceId=d1&stream=in", headers={"x-admin-key": "admin-s3cret"}
+        ) as tap:
+            assert tap.receive_json() == {"type": "format", "rate": 16000, "stream": "in"}
+            board.send_bytes(b"\x07\x00" * 1700)  # one 100 ms chunk plus change
+            assert tap.receive_bytes() == b"\x07\x00" * 1600
+        board.send_text('{"type": "end"}')
+
+
+def test_live_listen_refuses_a_wrong_key_and_a_bad_stream(clock, monkeypatch):
+    from starlette.websockets import WebSocketDisconnect
+
+    monkeypatch.setenv("ADMIN_TOKEN", "admin-s3cret")
+    client = make_client(clock, FakeSession([]))
+    for url, headers in (
+        ("/api/admin/listen?deviceId=d1", {"x-admin-key": "nope"}),
+        ("/api/admin/listen?deviceId=d1&stream=bogus", {"x-admin-key": "admin-s3cret"}),
+        ("/api/admin/listen?deviceId=d1", {}),
+    ):
+        with pytest.raises(WebSocketDisconnect):
+            with client.websocket_connect(url, headers=headers):
+                pass

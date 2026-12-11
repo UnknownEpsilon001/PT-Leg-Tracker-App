@@ -21,6 +21,7 @@ Authorization token.
      เพราะการอัปเดตคือการรันโค้ดใหม่บนเครื่องเซิร์ฟเวอร์
 """
 
+import asyncio
 import json
 import logging
 import os
@@ -30,12 +31,13 @@ import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
 
-from . import logring, recorder, voice
+from . import livetap, logring, recorder, voice
+from .auth import authorized
 
 router = APIRouter(prefix="/api/admin")
 log = logging.getLogger("uvicorn.error")
@@ -147,6 +149,45 @@ def require_admin(request: Request) -> None:
     given = request.headers.get("x-admin-key", "")
     if not secrets.compare_digest(given.encode(), expected.encode()):
         raise HTTPException(401, "admin key required")
+
+
+@router.websocket("/listen")
+async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
+    """Live audio of a device's voice conversation, for an admin.
+
+    Sends {"type":"format","rate":N} then raw 16-bit mono PCM frames. The admin
+    key goes in the X-Admin-Key header or ?key= (query strings are stripped from
+    the server log).
+    """
+    expected = os.environ.get("ADMIN_TOKEN", "")
+    given = ws.headers.get("x-admin-key") or ws.query_params.get("key", "")
+    if (
+        not authorized(ws.headers, ws.query_params)
+        or not expected
+        or not secrets.compare_digest(given.encode(), expected.encode())
+        or stream not in livetap.RATES
+    ):
+        await ws.close(code=1008)
+        return
+    await ws.accept()
+    q = livetap.subscribe(deviceId, stream)
+    await ws.send_json({"type": "format", "rate": livetap.RATES[stream], "stream": stream})
+    try:
+        while True:
+            get = asyncio.create_task(q.get())
+            gone = asyncio.create_task(ws.receive())
+            done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
+            if gone in done:
+                get.cancel()
+                if gone.result()["type"] == "websocket.disconnect":
+                    return
+                continue
+            gone.cancel()
+            await ws.send_bytes(get.result())
+    except WebSocketDisconnect:
+        pass
+    finally:
+        livetap.unsubscribe(deviceId, stream, q)
 
 
 @router.get("/logs")

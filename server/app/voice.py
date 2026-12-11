@@ -33,7 +33,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import audio_filter, recorder
+from . import audio_filter, livetap, recorder
 from .auth import authorized
 from .service import ConflictError
 
@@ -368,6 +368,7 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
         del buf[:n]
         if rec_in:
             rec_in.write(chunk)
+        livetap.publish(device_id, "in", chunk)
         if highpass:
             chunk = highpass.process(chunk)
         if denoise:
@@ -376,6 +377,7 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
                 return
         if rec_sent:
             rec_sent.write(chunk)
+        livetap.publish(device_id, "sent", chunk)
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
@@ -450,6 +452,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 await asyncio.sleep(ahead - OUT_LEAD_SEC)
             await ws.send_bytes(item)
             pace["sent"] += len(item) / (OUT_RATE * 2)
+            livetap.publish(device_id, "out", item)
 
     def reset_reply() -> None:
         pending.clear()
