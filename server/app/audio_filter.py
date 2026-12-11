@@ -102,17 +102,24 @@ def noise_makeup_db() -> float:
 def make_noise_filter(rate: int = 16000):
     """A fresh noise filter for one conversation, or None when off or unavailable."""
     name = noise_filter_name()
-    try:
-        if name in ("rnnoise", "deepfilter"):
-            inner = RNNoiseFilter(rate) if name == "rnnoise" else DeepFilter(rate)
-            mix, makeup = noise_mix(), noise_makeup_db()
-            log.info("[VOICE] noise filter %s on, mix %.2f, makeup %.0f dB", name, mix, makeup)
-            if mix >= 1.0 and makeup == 0.0:
-                return inner
-            return Blend(inner, mix, makeup, inner.lag)
-    except Exception as exc:  # ImportError, a missing DLL or model download
-        log.warning("[VOICE] noise filter %s unavailable, sending audio as is: %s", name, exc)
-        return None
+    # deepfilter that cannot load (no Windows wheel for Python 3.13, no model) falls
+    # back to rnnoise, so a broken install never means no filtering at all.
+    # [TH] ถ้า deepfilter โหลดไม่ได้ จะถอยไปใช้ rnnoise แทน ไม่ปล่อยให้ไม่มีการกรองเลย
+    for candidate in ("deepfilter", "rnnoise") if name == "deepfilter" else (name,):
+        try:
+            if candidate in ("rnnoise", "deepfilter"):
+                inner = RNNoiseFilter(rate) if candidate == "rnnoise" else DeepFilter(rate)
+                mix, makeup = noise_mix(), noise_makeup_db()
+                log.info("[VOICE] noise filter %s on, mix %.2f, makeup %.0f dB", candidate, mix, makeup)
+                if mix >= 1.0 and makeup == 0.0:
+                    return inner
+                return Blend(inner, mix, makeup, inner.lag)
+        except Exception as exc:  # ImportError, a missing DLL or model download
+            if candidate == "deepfilter":
+                log.warning("[VOICE] noise filter deepfilter unavailable, using rnnoise: %s", exc)
+                continue
+            log.warning("[VOICE] noise filter %s unavailable, sending audio as is: %s", candidate, exc)
+            return None
     if name not in ("off", ""):
         log.warning("[VOICE] unknown NOISE_FILTER %r, sending audio as is", name)
     return None

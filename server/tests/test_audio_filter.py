@@ -147,3 +147,15 @@ def test_relay_with_rnnoise_sends_filtered_audio(clock, monkeypatch):
     data = noisy_speech()
     sent = relay(clock, [data])
     assert sent and sent != data
+
+
+def test_deepfilter_that_cannot_load_falls_back_to_rnnoise(monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "deepfilter")
+
+    def broken(self, rate=16000):
+        raise ImportError("No module named 'df'")
+
+    monkeypatch.setattr(audio_filter.DeepFilter, "__init__", broken)
+    f = audio_filter.make_noise_filter()
+    inner = getattr(f, "_inner", f)
+    assert isinstance(inner, audio_filter.RNNoiseFilter)

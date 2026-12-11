@@ -7,6 +7,13 @@ $py = Join-Path (Split-Path $PSScriptRoot -Parent) '.venv\Scripts\python.exe'
 if (-not (Test-Path $py)) { Write-Host "No .venv found at $py. Run update-server.cmd once first."; exit 1 }
 Write-Host "Installing into: $py"
 & $py --version
+$ver = (& $py -c "import sys; print(sys.version_info.major, sys.version_info.minor)").Split(' ')
+if ([int]$ver[0] -ne 3 -or [int]$ver[1] -gt 11) {
+    Write-Host "`nStop: DeepFilterLib has Windows wheels only for Python 3.8-3.11, and this venv is Python $($ver -join '.')." -ForegroundColor Red
+    Write-Host 'Pip would try to build it from Rust source, which needs Rust and Visual Studio Build Tools.' -ForegroundColor Red
+    Write-Host 'The server keeps working: NOISE_FILTER=deepfilter falls back to rnnoise on its own.' -ForegroundColor Yellow
+    exit 1
+}
 
 function Step($name, [scriptblock]$cmd) {
     Write-Host "`n== $name" -ForegroundColor Cyan
