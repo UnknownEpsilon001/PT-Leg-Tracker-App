@@ -36,7 +36,7 @@ from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
 
-from . import livetap, logring, recorder, voice
+from . import audio_filter, livetap, logring, recorder, voice
 from .auth import authorized
 
 router = APIRouter(prefix="/api/admin")
@@ -208,6 +208,12 @@ def status(request: Request):
         "closing": getattr(service, "closing", False),
         "busy": busy(service),
         "voiceRecord": recorder.enabled(),
+        "noiseFilter": {
+            "configured": audio_filter.noise_filter_name(),
+            "mix": audio_filter.noise_mix(),
+            "makeupDb": audio_filter.noise_makeup_db(),
+            "deepfilterLoaded": audio_filter._df_model is not None,
+        },
         "recordings": len(recorder.listing()),
         "pending": pending_request(),
         "lastFailed": failed_update(),

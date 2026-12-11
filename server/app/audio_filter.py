@@ -106,6 +106,7 @@ def make_noise_filter(rate: int = 16000):
         if name in ("rnnoise", "deepfilter"):
             inner = RNNoiseFilter(rate) if name == "rnnoise" else DeepFilter(rate)
             mix, makeup = noise_mix(), noise_makeup_db()
+            log.info("[VOICE] noise filter %s on, mix %.2f, makeup %.0f dB", name, mix, makeup)
             if mix >= 1.0 and makeup == 0.0:
                 return inner
             return Blend(inner, mix, makeup, inner.lag)
