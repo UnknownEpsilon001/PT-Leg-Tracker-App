@@ -175,3 +175,16 @@ def test_logs_returns_recent_lines_and_status_reports_the_server(env, client):
     body = client.get("/api/admin/status", headers=KEY).json()
     assert body["running"]["name"] == "server"
     assert body["voiceOpen"] == [] and body["closing"] is False and body["busy"] is False
+
+
+def test_status_shows_where_public_settings_come_from(env, client, tmp_path, monkeypatch):
+    from app import voice
+
+    f = tmp_path / ".env"
+    f.write_text("NOISE_FILTER=deepfilter\nGEMINI_API_KEY=secret-do-not-show\n# VOICE_RECORD=1\n")
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")  # a real variable beats the file
+    rep = voice.env_report(f)
+    assert rep["settings"]["NOISE_FILTER"] == {"inFile": "deepfilter", "inProcess": "rnnoise"}
+    assert "GEMINI_API_KEY" not in str(rep) and "secret-do-not-show" not in str(rep)
+    assert "VOICE_RECORD" not in rep["settings"] or rep["settings"]["VOICE_RECORD"]["inFile"] is None
+    assert "env" in client.get("/api/admin/status", headers=KEY).json()

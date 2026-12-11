@@ -208,6 +208,7 @@ def status(request: Request):
         "closing": getattr(service, "closing", False),
         "busy": busy(service),
         "voiceRecord": recorder.enabled(),
+        "env": voice.env_report(),
         "noiseFilter": {
             "configured": audio_filter.noise_filter_name(),
             "mix": audio_filter.noise_mix(),

@@ -191,6 +191,38 @@ def load_env(path: Path = Path(__file__).resolve().parent.parent / ".env") -> No
             os.environ.setdefault(key.strip(), value.strip().strip('"'))
 
 
+# Settings that are safe to show in the admin status (never a key or token).
+# [TH] ค่าตั้งที่แสดงในสถานะแอดมินได้ ไม่มีกุญแจหรือโทเคน
+PUBLIC_SETTINGS = (
+    "NOISE_FILTER", "NOISE_MIX", "NOISE_MAKEUP_DB", "VOICE_RECORD",
+    "VOICE_SERVER_FILTER", "VAD_SILENCE_MS", "VAD_PREFIX_MS", "GEMINI_LIVE_MODEL",
+)
+
+
+def env_report(path: Path = Path(__file__).resolve().parent.parent / ".env") -> dict:
+    """Where each public setting comes from: the .env file, the process, or neither.
+
+    load_env() never overrides a real environment variable, so a value set in
+    Windows itself silently beats the .env file. This shows both side by side.
+    [TH] ค่าแต่ละตัวมาจากไฟล์ .env หรือจากตัวแปรของระบบ ตัวแปรของระบบจะชนะไฟล์ .env เสมอ
+    """
+    in_file: dict[str, str] = {}
+    if path.exists():
+        for line in path.read_text(encoding="utf-8-sig").splitlines():
+            key, sep, value = line.partition("=")
+            if sep and not key.strip().startswith("#"):
+                in_file[key.strip()] = value.strip().strip('"')
+    return {
+        "file": str(path),
+        "fileExists": path.exists(),
+        "settings": {
+            k: {"inFile": in_file.get(k), "inProcess": os.environ.get(k)}
+            for k in PUBLIC_SETTINGS
+            if k in in_file or k in os.environ
+        },
+    }
+
+
 # Words that stop the machine straight from the transcript, without waiting for
 # the model to decide. Board tests heard "หยุด" as "จุด", and the model then
 # said the machine was running instead of stopping it. A stop nobody wanted is
