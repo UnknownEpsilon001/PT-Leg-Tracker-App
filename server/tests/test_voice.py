@@ -147,6 +147,7 @@ def test_interrupted_is_forwarded(clock):
 def test_gemini_unavailable_tells_client(clock):
     client = make_client(clock, fail=True)
     with client.websocket_connect("/api/voice") as ws:
+        assert ws.receive_json() == {"type": "ready"}  # sent before Gemini is reached
         assert ws.receive_json() == {"type": "error", "code": "ai_unavailable"}
 
 
@@ -189,6 +190,7 @@ def test_hung_gemini_connect_times_out(clock, monkeypatch):
 
     client = TestClient(create_app(service=SessionService(now=clock), voice_connect=hang))
     with client.websocket_connect("/api/voice") as ws:
+        assert ws.receive_json() == {"type": "ready"}  # sent before Gemini is reached
         assert ws.receive_json() == {"type": "error", "code": "ai_unavailable"}
 
 

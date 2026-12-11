@@ -558,13 +558,25 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
 async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:
     service = ws.app.state.service
     try:
+        # "ready" goes out before Gemini is reached. The board is already recording
+        # and can start streaming at once; its audio waits in the socket until the
+        # Gemini session opens (about 0.8 s), so that connect time no longer sits
+        # between the wake word and the first word being heard. A Gemini failure
+        # still ends with the usual ai_unavailable error below.
+        # [TH] ส่ง "ready" ก่อนต่อ Gemini บอร์ดอัดเสียงอยู่แล้วและเริ่มส่งได้ทันที เสียงจะรออยู่ใน socket
+        #      จนกว่าเซสชัน Gemini จะเปิด (ราว 0.8 วินาที) เวลาต่อ Gemini จึงไม่คั่นอยู่ระหว่างคำปลุกกับการได้ยินคำแรก
+        #      ถ้า Gemini ล้มเหลวก็ยังจบด้วยข้อผิดพลาด ai_unavailable ด้านล่างตามเดิม
+        await ws.send_json({"type": "ready"})
+        t0 = time.monotonic()
         connection = ws.app.state.voice_connect()
         # A hung handshake must not hold the slot either.
         # [TH] การเชื่อมต่อที่ค้างก็ต้องไม่กินช่องบทสนทนาเช่นกัน
         session = await asyncio.wait_for(connection.__aenter__(), CONNECT_TIMEOUT_SEC)
         try:
-            await ws.send_json({"type": "ready"})
-            log.info("[VOICE] %s conversation open%s", deviceId, " (check-in)" if checkin else "")
+            log.info(
+                "[VOICE] %s conversation open%s, Gemini connect %.2f s",
+                deviceId, " (check-in)" if checkin else "", time.monotonic() - t0,
+            )
             if checkin:
                 await _start_checkin(session, service, deviceId)
             tasks = [
