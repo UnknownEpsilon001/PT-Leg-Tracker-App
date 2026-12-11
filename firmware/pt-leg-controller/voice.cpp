@@ -63,6 +63,12 @@ static int16_t* gateRing = nullptr;  // (GATE_PRE + 1) blocks, in PSRAM
 static bool gateOpen[GATE_PRE + 1];
 static uint32_t gateCount = 0;
 static constexpr uint32_t CONNECT_TIMEOUT_MS = 10000;
+// Keep the server socket open while idle, so a wake word sends "begin" instead
+// of paying for the TLS handshake (1-3 s). 0 = connect on each wake, as before.
+// [TH] เปิดซ็อกเก็ตไปเซิร์ฟเวอร์ค้างไว้ตอนว่าง คำปลุกจึงแค่ส่ง "begin" ไม่ต้องจับมือ TLS (1-3 วินาที) 0 = ต่อใหม่ทุกครั้งแบบเดิม
+#define VOICE_STANDBY 1
+static constexpr uint32_t STANDBY_TRY_MS = 12000;    // give up one attempt after this
+static constexpr uint32_t STANDBY_RETRY_MS = 30000;  // wait this long after a failed attempt
 static constexpr uint32_t MAX_TALK_MS = 600000;  // 10 min per conversation
 // Keep the mic shut this long after the speaker stops, so its tail is not sent
 // back as the patient's words.
@@ -154,6 +160,12 @@ static bool gotReady = false;
 // [TH] เงียบหลังคุยกันแล้ว: ขอให้ AI พูดลาก่อน แล้วเซิร์ฟเวอร์ส่ง "close" มา
 //      ถ้าไม่มี "close" ภายในเวลานี้จะปิดเอง ถ้าผู้ใช้พูดอีกจะยกเลิกการลา
 static uint32_t goodbyeAt = 0;
+// Standby link state. standbyTrying: a connect is in progress; standbyUp: the
+// socket is open with no conversation; convOnStandby: this conversation runs
+// on that socket, so finish() leaves it open.
+// [TH] สถานะลิงก์รอ: กำลังต่อ / เปิดอยู่โดยไม่มีบทสนทนา / บทสนทนานี้ใช้ซ็อกเก็ตนั้น finish() จึงไม่ปิด
+static bool standbyTrying = false, standbyUp = false, convOnStandby = false, standbyReset = false;
+static uint32_t standbyStart = 0, standbyRetryAt = 0, standbyLogAt = 0;
 static constexpr uint32_t GOODBYE_WAIT_MS = 9000;
 static int16_t micBuf[SEND_SAMPLES];
 static size_t micFill = 0;
@@ -223,6 +235,7 @@ void voiceConfigure(const DeviceSettings& s) {
   cfgTls = u.tls;
   cfgDevice = s.deviceCode;
   xSemaphoreGive(cfgLock);
+  standbyReset = true;  // a new address: drop the old link and open one there
 }
 
 void voiceSessionEnded() { checkinWanted = true; }
@@ -305,8 +318,9 @@ static void finish(bool offline) {
   recLen = recPos = 0;
   if (ws.isConnected()) {
     ws.sendTXT("{\"type\":\"end\"}");
-    ws.disconnect();
+    if (!convOnStandby) ws.disconnect();  // a standby socket stays for the next wake word
   }
+  convOnStandby = false;
   micStatsReport("[VOICE] mic sent");
   say("[VOICE] speaker: %lu gaps (replies included), %lu bytes dropped\n", (unsigned long)playGaps,
       (unsigned long)playDropped);
@@ -318,6 +332,9 @@ static void finish(bool offline) {
 }
 
 static void onText(const uint8_t* payload, size_t len) {
+  // Nothing on the idle standby link means a conversation: an older server
+  // that does not know standby would send "ready" here. [TH] ตอนว่างไม่มีข้อความใดต้องทำอะไร ถ้าเซิร์ฟเวอร์รุ่นเก่าส่ง "ready" มาก็ข้าม
+  if (state == State::Idle) return;
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) return;
   const char* type = doc["type"] | "";
@@ -379,6 +396,14 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       playDropped += (len & ~1u) - xStreamBufferSend(playBuf, payload, len & ~1u, 0);
       break;
     case WStype_CONNECTED:
+      if (state == State::Idle) {  // the standby link, not a conversation
+        standbyUp = true;
+        standbyTrying = false;
+        say("[VOICE] standby link up after %lu ms, heap %lu B, largest block %lu B\n",
+            (unsigned long)(millis() - standbyStart), (unsigned long)ESP.getFreeHeap(),
+            (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+        break;
+      }
       socketT = millis();
       say("[VOICE] socket open after %lu ms, waiting for the server's ready\n",
           (unsigned long)(socketT - connectT0));
@@ -387,7 +412,12 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       say("[VOICE] socket error: %.*s\n", (int)len, payload ? (const char*)payload : "");
       break;
     case WStype_DISCONNECTED:
-      if (state != State::Idle) {
+      standbyUp = false;
+      if (state == State::Idle) {
+        if (standbyTrying || convOnStandby) say("[VOICE] standby link down\n");
+        standbyTrying = false;
+        standbyRetryAt = millis() + 5000;
+      } else {
         say("[VOICE] disconnected\n");
         finish(!gotReady);
       }
@@ -424,6 +454,19 @@ static void start(bool checkin) {
     return;
   }
   wakeRelease();  // frees internal RAM for the TLS handshake
+#if VOICE_STANDBY
+  // Wake word with the link up: just begin on it. Otherwise drop any half-open
+  // standby attempt first (still Idle, so the event does not end a conversation).
+  // [TH] ถ้าลิงก์พร้อมอยู่แล้วก็แค่ส่ง begin ถ้าไม่พร้อมให้ตัดความพยายามที่ค้างก่อน (ยังเป็นว่างอยู่ เหตุการณ์จึงไม่จบบทสนทนา)
+  bool viaStandby = standbyUp && ws.isConnected();
+  if (!viaStandby && (standbyUp || standbyTrying)) {
+    ws.disconnect();
+    standbyUp = standbyTrying = false;
+  }
+  convOnStandby = viaStandby;
+#else
+  bool viaStandby = false;
+#endif
   gotReady = false;
   goodbyeAt = 0;
   micFill = 0;
@@ -435,6 +478,12 @@ static void start(bool checkin) {
 #endif
   setState(State::Connecting);
   recStart(!checkin);
+  if (viaStandby) {
+    socketT = millis();
+    say("[VOICE] standby link is up, sending begin\n");
+    ws.sendTXT(checkin ? "{\"type\":\"begin\",\"checkin\":true}" : "{\"type\":\"begin\"}");
+    return;
+  }
   say("[VOICE] %s://%s:%u, heap %lu B free, largest block %lu B\n", tls ? "wss" : "ws", host.c_str(), port,
       (unsigned long)ESP.getFreeHeap(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   String path = "/api/voice?deviceId=" + netUrlEncode(device);
@@ -447,6 +496,55 @@ static void start(bool checkin) {
   ws.setExtraHeaders(sendToken ? "Authorization: Bearer " SERVER_TOKEN : "");
   if (tls) ws.beginSslWithCA(host.c_str(), port, path.c_str(), SERVER_ROOT_CA);
   else ws.begin(host.c_str(), port, path.c_str());
+}
+
+// Opens, keeps and re-opens the idle link. Runs only while idle; a failed attempt
+// is dropped after STANDBY_TRY_MS and retried after STANDBY_RETRY_MS, so a down
+// server costs one blocked handshake per half minute at most.
+// [TH] เปิด ถือ และเปิดใหม่ลิงก์ตอนว่าง ทำงานเฉพาะตอนว่าง ถ้าล้มเหลวจะทิ้งแล้วลองใหม่ทุก 30 วินาที
+static void standbyTick() {
+#if VOICE_STANDBY
+  if (standbyReset) {
+    standbyReset = false;
+    if (standbyUp || standbyTrying) ws.disconnect();
+    standbyUp = standbyTrying = false;
+    standbyRetryAt = 0;
+  }
+  if (standbyUp) {
+    ws.loop();
+    if (millis() - standbyLogAt > 60000) {
+      standbyLogAt = millis();
+      say("[VOICE] standby link held, heap %lu B, largest block %lu B\n", (unsigned long)ESP.getFreeHeap(),
+          (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
+    }
+    return;
+  }
+  if (standbyTrying) {
+    ws.loop();
+    if (millis() - standbyStart > STANDBY_TRY_MS) {
+      say("[VOICE] standby link did not open, retrying later\n");
+      ws.disconnect();
+      standbyTrying = false;
+      standbyRetryAt = millis() + STANDBY_RETRY_MS;
+    }
+    return;
+  }
+  if ((int32_t)(millis() - standbyRetryAt) < 0) return;
+  xSemaphoreTake(cfgLock, portMAX_DELAY);
+  String host = cfgHost, device = cfgDevice;
+  uint16_t port = cfgPort;
+  bool tls = cfgTls;
+  xSemaphoreGive(cfgLock);
+  if (WiFi.status() != WL_CONNECTED || !port) return;
+  static const Url home = parseUrl(DEFAULT_SERVER_URL);
+  bool sendToken = tls && SERVER_TOKEN[0] && host == home.host;
+  ws.setExtraHeaders(sendToken ? "Authorization: Bearer " SERVER_TOKEN : "");
+  String path = "/api/voice?deviceId=" + netUrlEncode(device) + "&standby=1";
+  standbyStart = millis();
+  standbyTrying = true;
+  if (tls) ws.beginSslWithCA(host.c_str(), port, path.c_str(), SERVER_ROOT_CA);
+  else ws.begin(host.c_str(), port, path.c_str());
+#endif
 }
 
 static void toggle() {
@@ -1085,7 +1183,10 @@ static void voiceTask(void*) {
       audioKey(c);
     }
     tick();
-    if (state == State::Idle) audioTick();
+    if (state == State::Idle) {
+      audioTick();
+      standbyTick();
+    }
 #if WAKE_ENGINE == 2
     // How close speech came to the wake word, to tune the cutoff from data.
     // [TH] เสียงพูดเข้าใกล้คำปลุกแค่ไหน ใช้ปรับค่าตัดสินจากข้อมูลจริง
@@ -1136,6 +1237,9 @@ void voiceBegin(const DeviceSettings& s) {
         aecOn ? "on" : "off", aecChunk, (unsigned long)ESP.getFreeHeap());
   }
   ws.onEvent(onEvent);
+  // Pings keep the idle socket alive through the tunnel (it drops quiet
+  // connections) and notice a dead one. [TH] ping ให้ซ็อกเก็ตที่ว่างอยู่ไม่ถูกอุโมงค์ตัด และรู้เมื่อมันตาย
+  ws.enableHeartbeat(20000, 8000, 2);
   // No long reconnect interval: begin() zeroes the last-failure time, so a 60 s
   // interval blocked every connect in the first minute after boot and for a
   // minute after each conversation. There is no auto-redial anyway, because
