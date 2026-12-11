@@ -35,7 +35,7 @@ from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
 
-from . import recorder, voice
+from . import logring, recorder, voice
 
 router = APIRouter(prefix="/api/admin")
 log = logging.getLogger("uvicorn.error")
@@ -147,6 +147,30 @@ def require_admin(request: Request) -> None:
     given = request.headers.get("x-admin-key", "")
     if not secrets.compare_digest(given.encode(), expected.encode()):
         raise HTTPException(401, "admin key required")
+
+
+@router.get("/logs")
+def logs(request: Request, lines: int = 200):
+    """The newest server log lines (kept in memory since the server started)."""
+    require_admin(request)
+    return {"lines": logring.RING.tail(lines)}
+
+
+@router.get("/status")
+def status(request: Request):
+    """One look at the running server: build, voice, update state, recordings."""
+    require_admin(request)
+    service = request.app.state.service
+    return {
+        "running": request.app.state.build,
+        "voiceOpen": sorted(voice._open),
+        "closing": getattr(service, "closing", False),
+        "busy": busy(service),
+        "voiceRecord": recorder.enabled(),
+        "recordings": len(recorder.listing()),
+        "pending": pending_request(),
+        "lastFailed": failed_update(),
+    }
 
 
 @router.get("/recordings")

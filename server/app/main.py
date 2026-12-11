@@ -17,6 +17,7 @@ from .admin import router as admin_router
 from .admin import start_auto_update
 from .auth import authorized
 from .routes_app import pain_router
+from . import logring
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
@@ -136,6 +137,7 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         logger = logging.getLogger(name)
         if not any(isinstance(f, QueryRedactor) for f in logger.filters):
             logger.addFilter(QueryRedactor())
+    logring.install()
 
     # Writes and failures only: polls and heartbeats would bury them. The query
     # string stays out of the log because it can carry a patient code.

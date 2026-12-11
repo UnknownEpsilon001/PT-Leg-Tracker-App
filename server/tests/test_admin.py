@@ -159,3 +159,19 @@ def test_a_session_started_during_the_release_lookup_cancels_the_update(
 def test_no_new_start_once_an_update_is_handed_over(env, client, service):
     assert admin.auto_update_once(service) == "v1.2.0"
     assert client.post("/api/sessions/start").status_code == 409
+
+
+def test_logs_and_status_need_the_admin_key(env, client):
+    assert client.get("/api/admin/logs").status_code == 401
+    assert client.get("/api/admin/status").status_code == 401
+
+
+def test_logs_returns_recent_lines_and_status_reports_the_server(env, client):
+    import logging
+
+    logging.getLogger("uvicorn.error").warning("hello from the test")
+    lines = client.get("/api/admin/logs?lines=50", headers=KEY).json()["lines"]
+    assert any("hello from the test" in line for line in lines)
+    body = client.get("/api/admin/status", headers=KEY).json()
+    assert body["running"]["name"] == "server"
+    assert body["voiceOpen"] == [] and body["closing"] is False and body["busy"] is False
