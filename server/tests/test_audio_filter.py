@@ -120,12 +120,26 @@ def test_missing_library_falls_back_to_none(monkeypatch):
 
 def test_rnnoise_cuts_hiss_and_never_grows_the_stream(monkeypatch):
     monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    monkeypatch.setenv("NOISE_MIX", "1")  # full suppression
     f = audio_filter.make_noise_filter()
     data = noisy_speech()
     out = b"".join(f.process(data[i : i + 3200]) for i in range(0, len(data), 3200))
     assert len(out) <= len(data) and len(out) % 2 == 0
     assert len(out) > len(data) - 3200  # lag stays under one 100 ms chunk
     assert rms(out[2000:14000]) < rms(data[2000:14000]) * 0.3  # hiss-only lead-in
+
+
+def test_default_mix_keeps_more_of_the_voice_than_full_suppression(monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    data = noisy_speech()
+
+    def level(mix):
+        monkeypatch.setenv("NOISE_MIX", mix)
+        f = audio_filter.make_noise_filter()
+        out = b"".join(f.process(data[i : i + 3200]) for i in range(0, len(data), 3200))
+        return rms(out[2000:14000])
+
+    assert level("1") < level("0.5") < level("0")
 
 
 def test_relay_with_rnnoise_sends_filtered_audio(clock, monkeypatch):

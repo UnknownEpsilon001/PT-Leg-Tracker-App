@@ -78,20 +78,81 @@ def noise_filter_name() -> str:
     return os.environ.get("NOISE_FILTER", "rnnoise").strip().lower()
 
 
+# Noise suppression also removes some of the speaker's own voice, mostly quiet
+# or distant speech, and a speech recogniser then mishears. NOISE_MIX blends the
+# unfiltered audio back in: 1.0 = filtered only (strongest suppression), 0.0 =
+# unfiltered. NOISE_MAKEUP_DB adds gain after the blend to bring the level back.
+# [TH] การตัดเสียงรบกวนตัดเสียงผู้พูดไปด้วยบางส่วน โดยเฉพาะเสียงเบาหรือไกลไมค์ ทำให้ AI ฟังผิด
+#      NOISE_MIX ผสมเสียงต้นฉบับกลับเข้าไป: 1.0 = เสียงที่กรองแล้วล้วน 0.0 = ไม่กรอง
+#      NOISE_MAKEUP_DB เพิ่มความดังหลังผสม
+def noise_mix() -> float:
+    try:
+        return max(0.0, min(1.0, float(os.environ.get("NOISE_MIX", "0.5"))))
+    except ValueError:
+        return 0.5
+
+
+def noise_makeup_db() -> float:
+    try:
+        return max(0.0, min(12.0, float(os.environ.get("NOISE_MAKEUP_DB", "0"))))
+    except ValueError:
+        return 0.0
+
+
 def make_noise_filter(rate: int = 16000):
     """A fresh noise filter for one conversation, or None when off or unavailable."""
     name = noise_filter_name()
     try:
-        if name == "rnnoise":
-            return RNNoiseFilter(rate)
-        if name == "deepfilter":
-            return DeepFilter(rate)
+        if name in ("rnnoise", "deepfilter"):
+            inner = RNNoiseFilter(rate) if name == "rnnoise" else DeepFilter(rate)
+            mix, makeup = noise_mix(), noise_makeup_db()
+            if mix >= 1.0 and makeup == 0.0:
+                return inner
+            return Blend(inner, mix, makeup, inner.lag)
     except Exception as exc:  # ImportError, a missing DLL or model download
         log.warning("[VOICE] noise filter %s unavailable, sending audio as is: %s", name, exc)
         return None
     if name not in ("off", ""):
         log.warning("[VOICE] unknown NOISE_FILTER %r, sending audio as is", name)
     return None
+
+
+class Blend:
+    """Mixes a filter's output with the original audio, delayed to line up.
+
+    The filter chain delays the audio by `lag` samples (the resamplers), so the
+    original is delayed the same amount before mixing; otherwise the two copies
+    would comb-filter each other. Output length always equals the filter's.
+    """
+
+    def __init__(self, inner, mix: float, makeup_db: float, lag: int):
+        import numpy as np
+
+        self._np, self._inner, self._mix = np, inner, mix
+        self._gain = 10 ** (makeup_db / 20)
+        self._dry = np.zeros(lag, dtype=np.int16)
+
+    def process(self, pcm: bytes) -> bytes:
+        np = self._np
+        wet = np.frombuffer(self._inner.process(pcm), dtype="<i2").astype(np.float32)
+        self._dry = np.concatenate([self._dry, np.frombuffer(pcm, dtype="<i2")])
+        dry = self._dry[: len(wet)].astype(np.float32)
+        self._dry = self._dry[len(wet) :]
+        out = (self._mix * wet + (1 - self._mix) * dry) * self._gain
+        return np.clip(out, -32768, 32767).astype("<i2").tobytes()
+
+
+def _resampler_lag(rate: int) -> int:
+    """Samples at `rate` that an up-and-back resample delays an impulse by."""
+    import numpy as np
+    import soxr
+
+    up = soxr.ResampleStream(rate, NOISE_RATE, 1, dtype="int16")
+    down = soxr.ResampleStream(NOISE_RATE, rate, 1, dtype="int16")
+    x = np.zeros(rate, dtype=np.int16)
+    x[rate // 2] = 20000
+    out = np.concatenate([down.resample_chunk(up.resample_chunk(x[i : i + 1600])) for i in range(0, rate, 1600)])
+    return max(0, int(np.argmax(np.abs(out))) - rate // 2)
 
 
 class _Resampled:
@@ -105,6 +166,7 @@ class _Resampled:
         import soxr
 
         self._np = np
+        self.lag = _resampler_lag(rate)
         self._up = soxr.ResampleStream(rate, NOISE_RATE, 1, dtype="int16")
         self._down = soxr.ResampleStream(NOISE_RATE, rate, 1, dtype="int16")
 

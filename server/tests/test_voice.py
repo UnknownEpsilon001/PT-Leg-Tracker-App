@@ -524,3 +524,35 @@ def test_live_listen_refuses_a_wrong_key_and_a_bad_stream(clock, monkeypatch):
         with pytest.raises(WebSocketDisconnect):
             with client.websocket_connect(url, headers=headers):
                 pass
+
+
+def test_noise_blend_lines_up_and_mixes():
+    import numpy as np
+
+    from app.audio_filter import Blend
+
+    class Delay3:  # a stand-in filter: halves the level and delays by 3 samples
+        def __init__(self):
+            self.mem = np.zeros(3, dtype=np.int16)
+
+        def process(self, pcm):
+            x = np.frombuffer(pcm, dtype="<i2")
+            y = np.concatenate([self.mem, x])
+            self.mem = y[len(x):]
+            return (y[: len(x)] // 2).astype("<i2").tobytes()
+
+    sig = (np.arange(1, 9) * 1000).astype("<i2")
+    only_wet = Blend(Delay3(), 1.0, 0.0, 3).process(sig.tobytes())
+    half = Blend(Delay3(), 0.5, 0.0, 3).process(sig.tobytes())
+    assert np.frombuffer(only_wet, dtype="<i2").tolist() == [0, 0, 0, 500, 1000, 1500, 2000, 2500]
+    # delayed original is [0,0,0,1000,...,5000]; half-way between it and the wet copy
+    assert np.frombuffer(half, dtype="<i2").tolist() == [0, 0, 0, 750, 1500, 2250, 3000, 3750]
+
+
+def test_noise_mix_env_is_clamped(monkeypatch):
+    from app import audio_filter
+
+    monkeypatch.setenv("NOISE_MIX", "7")
+    assert audio_filter.noise_mix() == 1.0
+    monkeypatch.setenv("NOISE_MIX", "junk")
+    assert audio_filter.noise_mix() == 0.5
