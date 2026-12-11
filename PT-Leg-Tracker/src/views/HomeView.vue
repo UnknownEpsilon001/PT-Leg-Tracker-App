@@ -55,7 +55,7 @@ onMounted(async () => {
         alt="ตราสิ่งประดิษฐ์ของคนรุ่นใหม่ สำนักงานคณะกรรมการการอาชีวศึกษา"
         class="badge"
       />
-      <span class="name">Med-Flex</span>
+      <span class="name" translate="no">Med-Flex <span class="model-name">Auto Smart</span></span>
       <button class="settings" aria-label="ตั้งค่า" @click="$router.push({ name: 'settings' })">
         <AppIcon name="settings" />
       </button>
@@ -101,6 +101,7 @@ onMounted(async () => {
 
 .logo,
 .badge {
+  flex-shrink: 0;
   width: 2.5rem;
   height: 2.5rem;
   object-fit: contain;
@@ -108,12 +109,18 @@ onMounted(async () => {
 
 .name {
   flex: 1;
+  min-width: 0;
   font-weight: 600;
   font-size: 1.1rem;
   color: var(--c-primary-dark);
 }
 
+.model-name {
+  white-space: nowrap;
+}
+
 .settings {
+  flex-shrink: 0;
   width: 3rem;
   padding: 0;
   border-radius: 50%;

@@ -61,6 +61,7 @@ onUnmounted(() => {
       โหลดเนื้อหาไม่สำเร็จ กรุณาตรวจสอบ public/editable-content/README.md
     </p>
     <template v-else-if="guide && currentStep">
+      <p v-if="guide.overview" class="overview">{{ guide.overview }}</p>
       <div class="step">
         <StepBar :current="stepIndex + 1" :total="guide.steps.length" />
         <img :src="currentStep.image" :alt="currentStep.title" />
@@ -112,6 +113,10 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.overview {
+  margin: 0 0 1rem;
+}
+
 .step img {
   width: 100%;
   border-radius: 0.875rem;

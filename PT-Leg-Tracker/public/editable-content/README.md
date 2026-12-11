@@ -11,7 +11,7 @@ app is installed. Only YouTube videos need internet access.
 | ------------------- | ------------------------------------------------------------ |
 | `app.json`          | Home screen: subtitle and logo                               |
 | `knowledge.json`    | Knowledge list and each knowledge article                    |
-| `device-guide.json` | Device guide steps, guide pictures, and demonstration videos |
+| `device-guide.json` | Device overview, guide steps, pictures, and demonstration videos |
 | `quizzes.json`      | Pre-test, post-test, and satisfaction questionnaire          |
 
 Pictures belong in `images/`; offline videos belong in `videos/`. Do not move
@@ -39,6 +39,8 @@ For example, this safely changes a knowledge article title and picture:
 }
 ```
 
+For a text-only article, omit both `image` and `imageAlt`.
+
 Use only these image paths and extensions for the app logo, knowledge images,
 and guide-step images:
 
@@ -61,6 +63,8 @@ remove, duplicate, or add another quiz ID. These IDs are used by app routes and
 exported research data.
 
 ## Device-guide steps and videos
+
+The optional `overview` field displays a short introduction above the steps.
 
 Each item in `steps` needs a stable `id`, a `title`, a `caption`, and an image.
 For example:

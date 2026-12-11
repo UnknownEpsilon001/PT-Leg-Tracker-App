@@ -94,6 +94,14 @@ describe('editable content loader', () => {
     await expect(loadKnowledgeContent()).resolves.toMatchObject({ sections: [{ id: 'knowledge' }] })
   })
 
+  it('accepts a text-only knowledge article', async () => {
+    const article = { id: 'med-flex-research', title: 'ผลสำรวจ', body: 'ข้อมูลโครงการ' }
+    const sections = [{ id: 'med-flex', title: 'Med-Flex Auto Smart', articles: [article] }]
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({ sections })))
+
+    await expect(loadKnowledgeContent()).resolves.toEqual({ sections })
+  })
+
   it('rejects duplicate article ids', async () => {
     const article = {
       id: 'same',
@@ -122,6 +130,7 @@ describe('editable content loader', () => {
       'fetch',
       vi.fn().mockResolvedValue(
         response({
+          overview: 'ข้อมูลเกี่ยวกับเครื่อง',
           steps: [
             {
               id: 'step-1',
@@ -139,6 +148,7 @@ describe('editable content loader', () => {
     )
 
     await expect(loadDeviceGuide()).resolves.toMatchObject({
+      overview: 'ข้อมูลเกี่ยวกับเครื่อง',
       videos: [{ type: 'youtube' }, { type: 'file' }],
     })
   })

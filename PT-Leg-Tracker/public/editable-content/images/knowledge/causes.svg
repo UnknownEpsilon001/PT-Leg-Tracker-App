@@ -1,4 +1,4 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300" role="img" aria-label="ปัจจัยเสี่ยงข้อเข่าเสื่อม อายุมาก น้ำหนักเกิน และการนั่งยอง">
+<svg xmlns="http://www.w3.org/2000/svg" width="400" height="300" viewBox="0 0 400 300" role="img" aria-label="ปัจจัยเสี่ยงข้อเข่าเสื่อม ได้แก่ อายุ น้ำหนักตัว และการลงแรงที่ข้อเข่าซ้ำ ๆ">
   <!-- [TH] สามปัจจัยเสี่ยงหลัก: อายุ น้ำหนักตัว และท่านั่งที่งอเข่ามาก -->
   <!-- Three main risk factors: age, body weight, deep-flexion sitting. -->
   <rect width="400" height="300" fill="#f7f5f0"/>
@@ -11,7 +11,7 @@
     <path d="M70 130 V106" stroke="#24395e" stroke-width="4" stroke-linecap="round"/>
     <path d="M70 130 L88 142" stroke="#8c2f39" stroke-width="4" stroke-linecap="round"/>
     <text x="70" y="204" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="17" text-anchor="middle" fill="#24395e">อายุมากขึ้น</text>
-    <text x="70" y="228" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="14" text-anchor="middle" fill="#56607a">40 ปีขึ้นไป</text>
+    <text x="70" y="228" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="14" text-anchor="middle" fill="#56607a">ความเสี่ยงเพิ่มขึ้น</text>
   </g>
 
   <!-- น้ำหนักเกิน / overweight -->
@@ -30,8 +30,8 @@
     <path d="M322 118 v26 l-22 18" fill="none" stroke="#24395e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
     <path d="M322 144 l24 6 l-8 22 h-40" fill="none" stroke="#24395e" stroke-width="4" stroke-linecap="round" stroke-linejoin="round"/>
     <circle cx="346" cy="150" r="9" fill="none" stroke="#8c2f39" stroke-width="4"/>
-    <text x="326" y="204" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="17" text-anchor="middle" fill="#24395e">นั่งยอง</text>
-    <text x="326" y="228" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="14" text-anchor="middle" fill="#56607a">พับเพียบ งอเข่ามาก</text>
+    <text x="326" y="204" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="17" text-anchor="middle" fill="#24395e">ลงแรงซ้ำ ๆ</text>
+    <text x="326" y="228" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="14" text-anchor="middle" fill="#56607a">เช่น คุกเข่าหรือย่อตัวบ่อย</text>
   </g>
 
   <text x="200" y="272" font-family="'Noto Sans Thai','Sarabun',sans-serif" font-size="17" text-anchor="middle" fill="#8c2f39">รวมถึงการบาดเจ็บที่ข้อเข่า</text>

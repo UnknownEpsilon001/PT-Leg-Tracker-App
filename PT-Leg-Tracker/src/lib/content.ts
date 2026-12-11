@@ -8,8 +8,8 @@ export interface KnowledgeArticle {
   id: string
   title: string
   body: string
-  image: string
-  imageAlt: string
+  image?: string
+  imageAlt?: string
 }
 
 export interface KnowledgeSection {
@@ -34,6 +34,7 @@ export type GuideVideo =
   | { type: 'file'; src: string; title: string }
 
 export interface DeviceGuideContent {
+  overview?: string
   steps: GuideStep[]
   videos: GuideVideo[]
 }
@@ -146,13 +147,13 @@ function validateKnowledge(value: unknown): KnowledgeContent {
       const id = text(article.id)
       if (articleIds.has(id)) throw new Error()
       articleIds.add(id)
-      return {
+      const content = {
         id,
         title: text(article.title),
         body: text(article.body),
-        image: imagePath(article.image),
-        imageAlt: text(article.imageAlt),
       }
+      if (article.image === undefined && article.imageAlt === undefined) return content
+      return { ...content, image: imagePath(article.image), imageAlt: text(article.imageAlt) }
     })
     return { id: text(section.id), title: text(section.title), articles }
   })
@@ -188,7 +189,8 @@ function validateGuide(value: unknown): DeviceGuideContent {
     }
     throw new Error()
   })
-  return { steps, videos }
+  const overview = item.overview === undefined ? undefined : text(item.overview)
+  return overview === undefined ? { steps, videos } : { overview, steps, videos }
 }
 
 function validateQuizzes(value: unknown): QuizContent {
