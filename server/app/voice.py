@@ -15,6 +15,7 @@ Server -> client
           {"type": "transcript", "role": "user" | "ai", "text": "..."}
           {"type": "interrupted"}     drop any reply audio still buffered
           {"type": "turn_complete"}   also sent, without audio, after a tool call
+          {"type": "close"}           the goodbye after {"type":"idle"} is done; close now
           {"type": "error", "code": "ai_unavailable"}   play the offline cue
           {"type": "error", "code": "busy"}   this device already has a conversation open
 
@@ -94,6 +95,7 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
 - การหยุดของเครื่องจะลดขาลงถึงพื้นก่อนแล้วจึงหยุด เพราะขาที่ลงอยู่ปลอดภัยกว่าขาที่ค้างอยู่กลางอากาศ หลังเรียก stop_session ให้บอกสั้นๆ ว่ากำลังลดขาลงก่อนหยุดค่ะ ห้ามบอกว่าหยุดแล้วจนกว่าผู้ใช้จะบอกเอง
 - เมื่อได้รับข้อความ "(ผู้ใช้เพิ่งปลุกคุณ)" ให้พูดประโยคที่ตามหลังวงเล็บนั้นประโยคเดียวเท่านั้น แล้วเงียบรอฟัง ข้อความนี้ไม่ใช่คำพูดของผู้ใช้ ห้ามพูดถึงข้อความนี้ ห้ามพูดเรื่องระบบ เซิร์ฟเวอร์ หรือโทเคน
+- เมื่อได้รับข้อความ "(ผู้ใช้เงียบไป)" ให้พูดประโยคนี้ประโยคเดียวเท่านั้น "ถ้าไม่มีอะไรเพิ่มเติมแล้ว ขออนุญาตจบบทสนทนานะคะ" แล้วเงียบ ห้ามถามต่อ ห้ามพูดถึงข้อความนี้
 - ถ้าผู้ใช้ขอฟังเพลงหรืออยากให้เปิดเพลง ให้เรียก play_music แล้วพูดสั้นๆ ว่าจะเปิดเพลงให้ค่ะ ห้ามเอ่ยชื่อเพลง เพราะระบบสุ่มเลือกให้ ถ้าผู้ใช้ขอให้หยุดเพลงให้เรียก stop_music
 - ถ้าผู้ใช้ถามเวลา วันที่ หรือวันนี้วันอะไร ให้เรียก get_current_time เท่านั้น ห้ามเดา
 - คำสั้นๆ ที่ฟังคล้าย "หยุด" เช่น จุด ยุด ฉุด ชุด หรือคำว่า พอ และ stop ให้ถือว่าสั่งหยุด และเรียก stop_session ทันที การหยุดโดยไม่จำเป็นปลอดภัยกว่าการไม่หยุด
@@ -477,14 +479,18 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
         )
 
     try:
-        await _uplink_loop(ws, buf, flush, device_id)
+        async def on_idle() -> None:
+            _closing.add(device_id)
+            await session.send_realtime_input(text=IDLE_CUE)
+
+        await _uplink_loop(ws, buf, flush, device_id, on_idle)
     finally:
         for r in (rec_in, rec_sent):
             if r:
                 r.close()
 
 
-async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str) -> None:
+async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_idle=None) -> None:
     while True:
         try:
             msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)
@@ -510,6 +516,11 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str) -> 
                 # The board heard its stop word while a song played.
                 # [TH] บอร์ดได้ยินคำว่าหยุดระหว่างเล่นเพลง
                 music.stop(device_id)
+                continue
+            if kind == "idle" and on_idle:
+                # The board heard silence: say goodbye, then close (see _downlink).
+                # [TH] บอร์ดได้ยินความเงียบ ให้พูดลาก่อนแล้วค่อยปิด (ดู _downlink)
+                await on_idle()
                 continue
             if kind == "end":
                 if len(buf) >= 2:
@@ -650,6 +661,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
                     )
                 if sc.interrupted:
+                    _closing.discard(device_id)  # the user spoke over the goodbye
                     reset_reply()
                     await ws.send_json({"type": "interrupted"})
                 if sc.turn_complete:
@@ -657,6 +669,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         outq.put_nowait(bytes(pending[: len(pending) - len(pending) % 2]))
                     pending.clear()
                     outq.put_nowait({"type": "turn_complete"})
+                    if device_id in _closing:
+                        _closing.discard(device_id)
+                        outq.put_nowait({"type": "close"})
                     last_heard = ""
                     stop_sent = False
                     if song["next"] is not None:
@@ -665,6 +680,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
             if send_task.done():
                 send_task.result()  # a failed send ends the conversation
     finally:
+        _closing.discard(device_id)
         stop_song()
         if song["task"]:
             song["task"].cancel()
@@ -722,6 +738,10 @@ def checkin_message(summary: dict | None) -> str:
 #      ถ้าตั้งว่างจะปิด และบอกให้ข้ามคำทักทายถ้าผู้ใช้กำลังพูดอยู่ เพราะบอร์ดอัดเสียงตั้งแต่คำปลุก
 DEFAULT_GREETING = "น้องเมดเฟล็กซ์มาแล้วค่ะ"
 GREETING_CUE = "(ผู้ใช้เพิ่งปลุกคุณ)"
+IDLE_CUE = "(ผู้ใช้เงียบไป)"
+# Devices told to say goodbye; the conversation closes after that turn ends.
+# [TH] อุปกรณ์ที่ให้พูดลาแล้ว จะปิดบทสนทนาเมื่อรอบนั้นจบ
+_closing: set[str] = set()
 
 
 def greeting_message() -> str | None:

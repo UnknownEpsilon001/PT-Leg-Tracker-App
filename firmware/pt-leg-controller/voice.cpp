@@ -148,6 +148,13 @@ static uint32_t connectT0 = 0, socketT = 0;
 static uint32_t lastTalkMs = 0;  // last user transcript or AI audio
 static uint32_t startedMs = 0;
 static bool gotReady = false;
+// Silence while engaged: the AI is asked to say goodbye first, then the server
+// sends "close". goodbyeAt is when it was asked (0 = not asked); if no "close"
+// comes in GOODBYE_WAIT_MS, or the user talks again, it is dropped or forced.
+// [TH] เงียบหลังคุยกันแล้ว: ขอให้ AI พูดลาก่อน แล้วเซิร์ฟเวอร์ส่ง "close" มา
+//      ถ้าไม่มี "close" ภายในเวลานี้จะปิดเอง ถ้าผู้ใช้พูดอีกจะยกเลิกการลา
+static uint32_t goodbyeAt = 0;
+static constexpr uint32_t GOODBYE_WAIT_MS = 9000;
 static int16_t micBuf[SEND_SAMPLES];
 static size_t micFill = 0;
 
@@ -346,6 +353,9 @@ static void onText(const uint8_t* payload, size_t len) {
   } else if (!strcmp(type, "transcript")) {
     lastTalkMs = millis();
     say("[VOICE] %s: %s\n", (const char*)(doc["role"] | "?"), (const char*)(doc["text"] | ""));
+  } else if (!strcmp(type, "close")) {
+    say("[VOICE] server closed the conversation after the goodbye\n");
+    finish(false);
   } else if (!strcmp(type, "interrupted")) {
     xStreamBufferReset(playBuf);
   } else if (!strcmp(type, "error")) {
@@ -415,6 +425,7 @@ static void start(bool checkin) {
   }
   wakeRelease();  // frees internal RAM for the TLS handshake
   gotReady = false;
+  goodbyeAt = 0;
   micFill = 0;
   xStreamBufferReset(playBuf);
   startedMs = millis();
@@ -655,7 +666,21 @@ static void tick() {
     gateSend();
     micFill = 0;
   }
+  if (goodbyeAt) {
+    if (lastActivityMs > goodbyeAt) goodbyeAt = 0;  // the user spoke again
+    else if (millis() - goodbyeAt > GOODBYE_WAIT_MS) {
+      say("[VOICE] no close after the goodbye, closing\n");
+      finish(false);
+    }
+    return;
+  }
   uint32_t quietLimit = engaged ? SILENCE_CLOSE_MS : START_GRACE_MS;
+  if (engaged && millis() - lastActivityMs > quietLimit && ws.isConnected()) {
+    say("[VOICE] %lu s of silence, asking the AI to say goodbye\n", (unsigned long)(quietLimit / 1000));
+    ws.sendTXT("{\"type\":\"idle\"}");
+    goodbyeAt = millis();
+    return;
+  }
   if (millis() - lastActivityMs > quietLimit) {
     say("[VOICE] %lu s of silence, closing (noise floor RMS %.0f)\n", (unsigned long)(quietLimit / 1000),
         noiseFloor);

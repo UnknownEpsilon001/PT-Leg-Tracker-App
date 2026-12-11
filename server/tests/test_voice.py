@@ -614,3 +614,45 @@ def test_prompt_knows_the_team_and_the_honest_limit():
     # No ID numbers, phones or addresses from the contest forms.
     for private in ("095-0583985", "1508700077848", "khmkvch"):
         assert private not in voice.SYSTEM
+
+
+def test_idle_asks_for_goodbye_then_closes(monkeypatch):
+    """Board says idle -> AI is cued -> after its turn the server sends close."""
+    import asyncio
+
+    from app import voice
+
+    sent = []
+
+    class Session:
+        async def send_realtime_input(self, **kw):
+            sent.append(kw)
+
+    async def run():
+        calls = []
+
+        async def flush(n):
+            pass
+
+        class WS:
+            def __init__(self):
+                self.msgs = [
+                    {"type": "websocket.receive", "text": '{"type":"idle"}'},
+                    {"type": "websocket.disconnect"},
+                ]
+
+            async def receive(self):
+                return self.msgs.pop(0)
+
+        async def on_idle():
+            voice._closing.add("d1")
+            await Session().send_realtime_input(text=voice.IDLE_CUE)
+            calls.append(1)
+
+        await voice._uplink_loop(WS(), bytearray(), flush, "d1", on_idle)
+        return calls
+
+    assert asyncio.run(run()) == [1]
+    assert "d1" in voice._closing
+    voice._closing.discard("d1")
+    assert "ขออนุญาตจบบทสนทนา" in voice.SYSTEM
