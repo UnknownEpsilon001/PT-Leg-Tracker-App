@@ -462,7 +462,7 @@ def test_recorder_saves_what_the_board_sent_when_enabled(clock, monkeypatch, tmp
     from app import recorder
 
     monkeypatch.setattr(recorder, "DIR", tmp_path)
-    monkeypatch.setenv("VOICE_RECORD", "1")
+    monkeypatch.setattr(recorder, "enabled", lambda: True)
     session = FakeSession([])
     client = make_client(clock, session)
     with client.websocket_connect("/api/voice?deviceId=d1") as ws:
@@ -480,7 +480,8 @@ def test_recorder_is_off_by_default(clock, monkeypatch, tmp_path):
     from app import recorder
 
     monkeypatch.setattr(recorder, "DIR", tmp_path)
-    monkeypatch.delenv("VOICE_RECORD", raising=False)
+    # Not the env var: create_app() reloads server/.env, which on a server PC may set it.
+    monkeypatch.setattr(recorder, "enabled", lambda: False)
     client = make_client(clock, FakeSession([]))
     with client.websocket_connect("/api/voice?deviceId=d1") as ws:
         ws.receive_json()
