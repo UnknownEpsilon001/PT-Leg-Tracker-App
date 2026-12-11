@@ -206,7 +206,26 @@ h3 { font-size: 1.45rem; line-height: 1.4; margin-bottom: 0.35rem; }
 }
 .spec th { width: 15rem; padding-right: 1.5rem; font-weight: 600; color: var(--accent); }
 .spec td a { overflow-wrap: anywhere; }
+.team-names { margin: 0; padding-inline-start: 1.2rem; }
 .side { margin-top: 2.5rem; max-width: 46rem; }
+
+/* --- research results --- */
+.research-results {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(11rem, 100%), 1fr));
+  gap: 1rem;
+  max-width: 42rem;
+  margin: 1.25rem 0;
+}
+.research-results div { border-top: 2px solid var(--rule); padding-top: 0.55rem; }
+.research-results dt { color: var(--muted); font-size: 0.95rem; }
+.research-results dd {
+  color: var(--accent);
+  font-size: 1.7rem;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.research-results dd span { font-size: 0.95rem; font-weight: 400; }
 
 /* --- videos --- */
 .videos {
@@ -308,7 +327,7 @@ footer {
 /* --- small screens --- */
 .menu { display: none; }
 
-@media (max-width: 860px) {
+@media (max-width: 960px) {
   .brand { margin-right: auto; font-size: 0.95rem; }
   /* 44 px: the smallest comfortable tap target */
   .tool { height: 2.75rem; min-width: 2.75rem; }
