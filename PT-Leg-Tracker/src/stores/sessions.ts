@@ -24,5 +24,10 @@ export const useSessionsStore = defineStore('sessions', () => {
     await saveJson(KEY, list)
   }
 
-  return { sessions, hydrate, add, replaceAll }
+  async function clear() {
+    sessions.value = []
+    await saveJson(KEY, [])
+  }
+
+  return { sessions, hydrate, add, replaceAll, clear }
 })

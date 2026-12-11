@@ -23,5 +23,10 @@ export const useQuizStore = defineStore('quiz', () => {
     return results.value.some((r) => r.quizId === quizId)
   }
 
-  return { results, hydrate, addResult, hasTaken }
+  async function clear() {
+    results.value = []
+    await saveJson(KEY, [])
+  }
+
+  return { results, hydrate, addResult, hasTaken, clear }
 })

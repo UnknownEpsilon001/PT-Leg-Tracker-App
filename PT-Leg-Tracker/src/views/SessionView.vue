@@ -102,6 +102,12 @@ let pollGen = 0
 let startingFails = 0
 const STARTING_MAX_FAILS = 5 // 5 polls × 2 s = 10 s
 const saving = ref(false)
+// A STOP was sent but the device has not confirmed it yet.
+// [TH] ส่งคำสั่งหยุดแล้วแต่เครื่องยังไม่ยืนยัน
+const stopPending = ref(false)
+// Bumped when the user cancels while queueStart is still in flight.
+// [TH] เพิ่มค่าเมื่อผู้ใช้ยกเลิกระหว่างที่คำขอเริ่มยังค้างอยู่
+let cancelGen = 0
 
 const serverUrl = computed(() => settings.settings.serverUrl.trim())
 const deviceCode = computed(() => settings.settings.deviceCode.trim())
@@ -170,20 +176,29 @@ async function poll(gen = pollGen) {
       // Within one session the clock and the reps only move forward. A reply that
       // carries a slightly older value (a late heartbeat) keeps what is shown.
       // [TH] ในรอบเดียวกัน เวลาและจำนวนครั้งเดินหน้าเท่านั้น ค่าที่เก่ากว่าเล็กน้อยจะไม่ทับค่าที่แสดงอยู่
-      const same = sessionId.value === cur.sessionId
+      const same = sessionId.value === null || sessionId.value === cur.sessionId
       const shownSec = elapsedSec.value
       const back =
         same && shownSec !== null && cur.elapsedSec < shownSec && shownSec - cur.elapsedSec <= 3
       elapsedSec.value = back ? shownSec : cur.elapsedSec
       reps.value = same && cur.reps < reps.value ? reps.value : cur.reps
-      sessionId.value = cur.sessionId
+      // L3: the pain check-in belongs to the run this screen started or joined. A
+      // different id later (A -> B) is a new run; it must not take over A's entry.
+      // [TH] การบันทึกความปวดผูกกับรอบที่หน้านี้เริ่มหรือเข้าร่วม ถ้ามีรหัสอื่นโผล่มาทีหลังจะไม่ทับรอบเดิม
+      if (sessionId.value === null) sessionId.value = cur.sessionId
     } else if (cur.state === 'starting') {
       if (!cur.deviceOnline) failOffline()
     } else if (phase.value === 'starting') {
       // command expired before the device ever confirmed → device offline
       failOffline()
+    } else if (cur.deviceOnline === false && stopPending.value) {
+      // L1: the server says idle only because the device went silent. That is not
+      // proof the leg stopped, so keep the session open and say so.
+      // [TH] เซิร์ฟเวอร์ว่างเพราะเครื่องเงียบ ไม่ใช่หลักฐานว่าเครื่องหยุดจริง จึงคงหน้าไว้และแจ้งผู้ใช้
+      errorMsg.value = 'ยังยืนยันการหยุดเครื่องไม่ได้'
     } else {
       // device finished (by itself or via our stop)
+      stopPending.value = false
       stopPolling()
       phase.value = 'after'
     }
@@ -215,6 +230,7 @@ function failOffline() {
 // [TH] ยกเลิกคำสั่งเริ่มที่เครื่องยังไม่ได้ทำ เซิร์ฟเวอร์ลบคำสั่งที่ค้าง หรือสั่งหยุดถ้าเครื่องรับไปแล้ว
 async function cancelStart() {
   stopPolling()
+  cancelGen++
   try {
     await queueStop(serverUrl.value, deviceCode.value)
     errorMsg.value = ''
@@ -332,9 +348,16 @@ watch(target, () => {
 async function commitStart(targetReps: number | undefined) {
   phase.value = 'starting'
   attachAvailable.value = false
+  const gen = cancelGen
   try {
     await queueStart(serverUrl.value, deviceCode.value, targetReps)
-    if (disposed) return
+    if (gen !== cancelGen || disposed) {
+      // L2: Cancel (or leaving the screen) came first, but the START landed
+      // anyway. Withdraw it now so the leg cannot lift later.
+      // [TH] ผู้ใช้กดยกเลิกก่อน แต่คำสั่งเริ่มไปถึงเซิร์ฟเวอร์แล้ว จึงยกเลิกซ้ำทันที เครื่องจะได้ไม่ยกขาทีหลัง
+      void queueStop(serverUrl.value, deviceCode.value).catch(() => {})
+      return
+    }
     startPolling()
   } catch (e) {
     if (disposed) return
@@ -374,11 +397,24 @@ async function stop() {
   }
   try {
     await queueStop(serverUrl.value, deviceCode.value)
-  } catch {
-    // session already over or server unreachable — flow advances regardless
+  } catch (err) {
+    // A conflict (kind 'idle') means nothing was running (already over). Any other failure
+    // means the stop may not have reached the machine: stay on the running
+    // screen, keep polling, let the user retry.
+    // [TH] ขัดแย้ง = ไม่มีอะไรทำงานอยู่แล้ว ล้มเหลวแบบอื่น = คำสั่งอาจไม่ถึงเครื่อง ให้อยู่หน้าเดิมและลองใหม่ได้
+    if (!(err instanceof DeviceError && err.kind === 'idle')) {
+      stopPending.value = true
+      errorMsg.value = 'ยังยืนยันการหยุดเครื่องไม่ได้ กดหยุดอีกครั้ง'
+      if (phase.value !== 'running') phase.value = 'running'
+      startPolling()
+      return
+    }
   }
-  stopPolling()
-  phase.value = 'after'
+  stopPending.value = true
+  errorMsg.value = ''
+  // The stop is queued; wait for the device to report idle before the finish flow.
+  // [TH] เข้าคิวคำสั่งหยุดแล้ว รอให้เครื่องรายงานว่าว่างก่อนจึงไปหน้าสรุป
+  startPolling()
 }
 
 async function save() {
@@ -438,6 +474,11 @@ onMounted(async () => {
 
 onUnmounted(() => {
   disposed = true
+  // L2: leaving while a START is pending must not leave it queued.
+  // [TH] ออกจากหน้าตอนคำสั่งเริ่มยังค้าง ต้องไม่ปล่อยให้ค้างในคิว
+  if (phase.value === 'starting' && serverUrl.value && deviceCode.value) {
+    void queueStop(serverUrl.value, deviceCode.value).catch(() => {})
+  }
   stopPolling()
 })
 </script>

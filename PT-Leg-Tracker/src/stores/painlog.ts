@@ -19,5 +19,10 @@ export const usePainLogStore = defineStore('painlog', () => {
     await saveJson(KEY, painLogs.value)
   }
 
-  return { painLogs, hydrate, add }
+  async function clear() {
+    painLogs.value = []
+    await saveJson(KEY, [])
+  }
+
+  return { painLogs, hydrate, add, clear }
 })

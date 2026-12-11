@@ -4,6 +4,9 @@
 import { onMounted, ref } from 'vue'
 import { useRouter } from 'vue-router'
 import { useProfileStore } from '@/stores/profile'
+import { useSessionsStore } from '@/stores/sessions'
+import { usePainLogStore } from '@/stores/painlog'
+import { useQuizStore } from '@/stores/quiz'
 import AppIcon from '@/components/AppIcon.vue'
 import { loadAppContent } from '@/lib/content'
 
@@ -31,6 +34,17 @@ async function submit() {
     return
   }
   try {
+    // L4: a different patient code is a different patient. Their local records,
+    // pain logs and quiz answers must not show under the new code (shared phone).
+    // [TH] รหัสผู้ป่วยใหม่ = ผู้ป่วยคนใหม่ ข้อมูลในเครื่องของคนเดิมต้องไม่โผล่ให้คนใหม่เห็น (โทรศัพท์ใช้ร่วมกัน)
+    const prev = store.profile?.patientCode
+    if (prev && prev !== patientCode.value.trim()) {
+      await Promise.all([
+        useSessionsStore().clear(),
+        usePainLogStore().clear(),
+        useQuizStore().clear(),
+      ])
+    }
     await store.save({
       name: name.value.trim(),
       age: age.value,
