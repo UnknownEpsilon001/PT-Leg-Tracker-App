@@ -5,11 +5,21 @@
 #   .\scripts\remote.ps1 recordings  list the saved microphone recordings
 #   .\scripts\remote.ps1 listen       download the newest recording and play it on THIS PC
 #   .\scripts\remote.ps1 listen -Pick 2   the second newest, and so on
-# Keys come from environment variables, never from the command line or this file:
+# Keys come from environment variables or scripts\remote.env (copy remote.env.example),
+# never from the command line or this file:
 #   MEDFLEX_ADMIN_KEY  the server's ADMIN_TOKEN
 #   MEDFLEX_API_TOKEN  the server's API_TOKEN (the Cloudflare tunnel needs it)
 #   MEDFLEX_SERVER     optional, default https://medflex.dpdns.org
 param([Parameter(Mandatory)][ValidateSet('status', 'logs', 'update', 'recordings', 'listen')][string]$Command, [int]$Lines = 200, [int]$Pick = 1)
+# Optional scripts\remote.env (see remote.env.example) fills in any variable not already set.
+$envFile = Join-Path $PSScriptRoot 'remote.env'
+if (Test-Path $envFile) {
+    foreach ($line in Get-Content $envFile) {
+        if ($line -match '^\s*(MEDFLEX_[A-Z_]+)\s*=\s*(.+?)\s*$' -and -not (Get-Item "env:$($Matches[1])" -ErrorAction SilentlyContinue)) {
+            Set-Item "env:$($Matches[1])" $Matches[2]
+        }
+    }
+}
 $base = if ($env:MEDFLEX_SERVER) { $env:MEDFLEX_SERVER.TrimEnd('/') } else { 'https://medflex.dpdns.org' }
 if (-not $env:MEDFLEX_ADMIN_KEY) { Write-Host 'Set MEDFLEX_ADMIN_KEY (and MEDFLEX_API_TOKEN for the tunnel) first.'; exit 1 }
 $h = @{ 'X-Admin-Key' = $env:MEDFLEX_ADMIN_KEY }

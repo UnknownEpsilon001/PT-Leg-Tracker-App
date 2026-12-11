@@ -50,3 +50,6 @@ wakeword/.venv/
 
 # Server microphone recordings (VOICE_RECORD=1): real voices, never committed
 server/recordings/
+
+# Admin keys for server/scripts/remote.ps1
+server/scripts/remote.env
