@@ -8,6 +8,10 @@
 
 void voiceBegin(const DeviceSettings& s);      // once, at boot — เรียกครั้งเดียวตอนเปิดเครื่อง
 void voiceConfigure(const DeviceSettings& s);  // server URL or device code changed — เมื่อค่าตั้งค่าเปลี่ยน
+// True once after the board heard its own stop word ("หยุด") during a conversation or
+// while connecting; loop() then asks the session to stop (the leg comes down first).
+// [TH] เป็นจริงหนึ่งครั้งหลังบอร์ดได้ยินคำหยุดของตัวเอง ขณะคุยหรือขณะเชื่อมต่อ loop() จะสั่งหยุดรอบ (ขาลงก่อน)
+bool voiceTakeStop();
 // A session that did reps just ended: the assistant asks about pain next.
 // [TH] รอบที่มีการทำซ้ำเพิ่งจบ ผู้ช่วยจะถามเรื่องความปวดต่อ
 void voiceSessionEnded();

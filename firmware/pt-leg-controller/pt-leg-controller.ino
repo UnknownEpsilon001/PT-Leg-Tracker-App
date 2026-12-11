@@ -160,6 +160,14 @@ static uint32_t gJogBothSince = 0;  // when START+STOP began being held together
 // [TH] ตั้งค่าทุกครั้งที่ออกจากโหมด ต้องปล่อย STOP ก่อนการกดค้างเพื่อเข้าโหมดครั้งใหม่จะเริ่มนับ
 //      การออกด้วยสองปุ่ม (ซึ่ง STOP ยังกดอยู่) จึงไม่วนกลับเข้าโหมดเองใน 2 วินาทีถัดมา
 static bool gJogEntryBlocked = false;
+// True once this jog has actually driven the motor. A jog that never moved (entered
+// on a STOP held from boot, or one that timed out on a stuck button) leaves without
+// a descent: no movement happened, so nothing is in an unknown position, and a stuck
+// input must not be able to reach a movement request.
+// [TH] เป็นจริงเมื่อโหมดนี้ได้ขับมอเตอร์จริงแล้ว ถ้าไม่เคยขยับ (เข้าโหมดจากปุ่ม STOP ที่กดค้างตั้งแต่เปิดเครื่อง
+//      หรือหมดเวลาเพราะปุ่มค้าง) จะออกโดยไม่ลดขา เพราะไม่มีการเคลื่อนที่ ตำแหน่งจึงไม่ไม่แน่นอน
+//      และปุ่มที่ค้างจะต้องไม่ไปถึงคำสั่งขยับได้
+static bool gJogMoved = false;
 
 // Leaves jog mode and lowers the leg in full: after a jog the position is unknown,
 // and down is the one place a leg can always be left safely.
@@ -171,6 +179,11 @@ static void jogExit(uint32_t nowMs, const char* why) {
   gJogBothSince = 0;
   gJogEntryBlocked = true;
   actuatorSoftOff();
+  if (!gJogMoved) {
+    Serial.printf("jog: mode off - %s, no jog movement so no descent\n", why);
+    return;
+  }
+  gJogMoved = false;
   gSession.lowerFromIdle(nowMs);
   Serial.printf("jog: mode off - %s, lowering the leg\n", why);
 }
@@ -254,6 +267,7 @@ static bool jogLoop(uint32_t nowMs) {
     gJogMode = true;
     gJogHeldSince = 0;
     gJogLastInput = nowMs;
+    gJogMoved = false;
     gJogNeedRelease = true;  // the entry hold is not itself a jog — ไม่ถือว่าการกดค้างเพื่อเข้าโหมดเป็นการสั่งขยับ
     Serial.println("jog: mode on - release STOP, then hold START to raise, STOP to lower, both to leave");
     return true;
@@ -296,6 +310,7 @@ static bool jogLoop(uint32_t nowMs) {
     // [TH] บันทึกตั้งแต่การขยับครั้งแรก ไม่ใช่ตอนปล่อยปุ่ม
     //      การขยับที่ถูกไฟดับขัดจังหวะก็ยังต้องทิ้งสถานะว่าไม่ทราบตำแหน่งไว้
     gSession.markLegMoved();
+    gJogMoved = true;
     actuatorJog(dir);
     return true;
   }
@@ -889,7 +904,6 @@ void loop() {
 #endif
   eventsTick(now);
   buttonsPoll(now);
-  gSession.tick(now);
 #if LOOP_DEBUG
   LD_END(btn, dSeg_btn);
 #endif
@@ -937,6 +951,13 @@ void loop() {
       Serial.println("jog: energize cap reached - release both buttons to jog again");
     }
   }
+
+  // The timed phase advance runs only after the cap trip above is accounted for: a
+  // trip from the stroke that armed it must be charged to that stroke, not to a
+  // Lift that a late tick has just started and never drove.
+  // [TH] การเลื่อนสถานะตามเวลาทำหลังจากคิดการตัดของเพดานเวลาข้างบนแล้ว
+  //      การตัดต้องถูกคิดให้กับจังหวะที่ตั้งเพดานไว้ ไม่ใช่จังหวะยกที่ tick ล่าช้าเพิ่งเริ่มโดยยังไม่เคยขับ
+  gSession.tick(now);
 
   // Whether a display has been heard from recently enough to trust it is there
   // to show a confirmation on. lastRx is captured once here and reused as-is by
@@ -1043,6 +1064,28 @@ void loop() {
     // countdown nobody can see or cancel any more is cancelled, never finished.
     // [TH] ลิงก์จอหลุดให้กลับเป็นโหมดยืนยันด้วยปุ่ม และการนับถอยหลังที่ไม่มีใครเห็นหรือยกเลิกได้แล้วจะถูกยกเลิก ไม่ปล่อยให้นับจบ
     if (!linkUp) gAiDirect = false;
+    // The board's own "หยุด" outranks the countdown: it cancels an open Confirm and
+    // stops a running session, and it is read before the countdown can expire in
+    // this same pass. requestStop() on Idle would clear the rep count, so it is only
+    // called when running.
+    // [TH] คำว่า "หยุด" ที่บอร์ดได้ยินเองสำคัญกว่าการนับถอยหลัง ยกเลิกหน้ายืนยันที่เปิดอยู่และหยุดรอบที่กำลังทำงาน
+    //      อ่านก่อนที่การนับจะหมดเวลาในรอบเดียวกัน requestStop() ตอนว่างจะล้างจำนวนครั้ง จึงเรียกเฉพาะตอนทำงาน
+    if (voiceTakeStop()) {
+      if (gSession.confirming()) {
+        gAutoConfirmAt = 0;
+        gSession.cancelConfirm(now);
+        Serial.println("[VOICE] stop word: confirm cancelled");
+      } else if (gSession.running()) {
+        gSession.requestStop(now);
+        Serial.println("[VOICE] stop word: session stopping");
+      }
+    }
+    // Direct mode switched off on the display: an armed countdown goes with it.
+    // [TH] ปิดโหมดทำงานทันทีบนจอแล้ว การนับถอยหลังที่ตั้งไว้ต้องถูกยกเลิกด้วย
+    if (!gAiDirect && gAutoConfirmAt) {
+      gAutoConfirmAt = 0;
+      Serial.println("voice: direct mode off, countdown cancelled");
+    }
     if (gAutoConfirmAt) {
       if (!gSession.confirming()) {
         gAutoConfirmAt = 0;
@@ -1186,6 +1229,12 @@ void loop() {
   uint32_t rxFresh = gLink.lastRxMs();
   if (gSession.running() && rxFresh != 0 && (int32_t)(millis() - rxFresh) > 2000)
     gSession.requestStop(now);
+
+  // The board heard "หยุด" itself during a conversation: stop like the STOP button
+  // (leg comes down first). Only while running, since requestStop() on Idle clears the rep count.
+  // [TH] บอร์ดได้ยินคำว่า "หยุด" เองระหว่างคุย: สั่งหยุดเหมือนปุ่ม STOP (ขาลงก่อน)
+  //      เฉพาะตอนเครื่องทำงาน เพราะ requestStop() ตอนว่างจะล้างจำนวนครั้ง
+  // (handled above, ahead of the confirm countdown — จัดการไปแล้วด้านบน ก่อนการนับถอยหลัง)
 
   static uint32_t lastPoll = 0, lastHb = 0, lastState = 0;
   if (now - lastPoll >= 1000) {  // [TH] ดึงคำสั่งจากเซิร์ฟเวอร์ทุก 1 วินาที

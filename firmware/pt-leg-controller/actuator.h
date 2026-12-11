@@ -83,5 +83,10 @@ bool actuatorCapTimerReady();
 //      ให้ setup() เป็นคนรายงานด้วยเหตุผลเดียวกับตัวจับเวลาเพดานเวลา คือฟังก์ชันนี้ทำงานก่อนพอร์ตอนุกรมจะเปิด
 bool actuatorPwmReady();
 
+// True once a missing PWM output, a missing cap timer or a timer that would not arm
+// has latched: the actuator then refuses every movement request.
+// [TH] จริงเมื่อ PWM หาย ตัวจับเวลาเพดานหาย หรือตั้งเวลาไม่สำเร็จ ตัวขับจะปฏิเสธคำขอเคลื่อนที่ทุกครั้ง
+bool actuatorUnavailable();
+
 // The commanded duty, for the [MOTOR] serial line — ค่ากำลังขับที่สั่งไว้ สำหรับบรรทัด [MOTOR]
 uint16_t actuatorDutyTarget();

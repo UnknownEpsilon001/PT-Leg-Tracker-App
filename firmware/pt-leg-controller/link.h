@@ -133,7 +133,13 @@ class Link {
   //      และระดับเสียงก็เก่าไปแล้วภายใน 100 ms
   void sendMic(bool on);            // display -> controller
   void sendMicLevel(uint8_t peak);  // controller -> display, 0-100
+  // Last VALID frame (CRC ok and parsed): the display-presence clock the safe-stop
+  // and the confirmation gate use. lastRawRxMs() stamps any line, noise included,
+  // and is for diagnostics only.
+  // [TH] เวลาเฟรมที่ถูกต้องล่าสุด (CRC ผ่านและแปลงได้) ใช้เป็นนาฬิกาตรวจว่าจออยู่
+  //      lastRawRxMs() บันทึกทุกบรรทัดรวมสัญญาณรบกวน ใช้วินิจฉัยเท่านั้น
   uint32_t lastRxMs() const { return _lastRx; }
+  uint32_t lastRawRxMs() const { return _lastRxRaw; }
 
   // Receive tallies. lastRxMs() is stamped for every complete line, before the
   // JSON is parsed, so a corrupted frame keeps the link looking alive while
@@ -220,6 +226,7 @@ class Link {
   Stream* _io = nullptr;
   String _buf;
   uint32_t _lastRx = 0;
+  uint32_t _lastRxRaw = 0;
 
   struct PendingTx {
     String line;      // the framed line, checksum included — บรรทัดที่ประกอบเสร็จแล้วรวมค่าตรวจสอบ

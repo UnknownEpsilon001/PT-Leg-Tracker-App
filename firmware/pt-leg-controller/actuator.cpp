@@ -189,10 +189,17 @@ static void capTimerCb(void*) {
 // [TH] ตั้งเวลาทุกครั้งที่ขับมอเตอร์ และยกเลิกทันทีที่กำลังขับลงถึงศูนย์จริง
 //      ช่วงผ่อนกำลังลงจะตั้งเวลาใหม่แทนการปล่อยให้ทำงานโดยไม่มีอะไรคุม
 //      ดูรายละเอียดที่ actuatorSoftOff()
+// Latched when the PWM outputs or the cap timer are unusable, or the timer refuses
+// to arm: a drive with no independent cutoff is not offered at all.
+// [TH] ล็อกค้างเมื่อ PWM หรือตัวจับเวลาเพดานใช้ไม่ได้ หรือตั้งเวลาไม่สำเร็จ
+//      จะไม่ยอมขับมอเตอร์ที่ไม่มีตัวตัดอิสระคุมอยู่
+static bool unavailable = false;
+
 static void armCapTimer() {
-  if (!capTimer || capMs == 0) return;
+  if (capMs == 0) return;
+  if (!capTimer) { unavailable = true; return; }
   esp_timer_stop(capTimer);  // harmless if it is not running — ถ้ายังไม่ได้เดินอยู่ก็ไม่มีผล
-  esp_timer_start_once(capTimer, (uint64_t)capMs * 1000ULL);
+  if (esp_timer_start_once(capTimer, (uint64_t)capMs * 1000ULL) != ESP_OK) unavailable = true;
 }
 
 static void disarmCapTimer() {
@@ -255,7 +262,10 @@ void actuatorBegin() {
   //      ซึ่งเป็นสิ่งเดียวที่ต้องไม่เกิดกับข้อความนี้ ให้ setup() รายงานหลังเปิดพอร์ตแล้ว
   //      ค่า pwmReady ด้านบนก็ด้วยเหตุผลเดียวกัน
   if (esp_timer_create(&args, &capTimer) != ESP_OK) capTimer = nullptr;
+  unavailable = !pwmReady || capTimer == nullptr;
 }
+
+bool actuatorUnavailable() { return unavailable; }
 
 bool actuatorCapTimerReady() { return capTimer != nullptr; }
 
@@ -273,6 +283,15 @@ uint16_t actuatorDutyTarget() { return dutyTarget; }
 //      ถ้าจับเวลา energizeStart ใหม่ทุกครั้ง ค่าจะเกือบศูนย์ตลอดและเพดานเวลาจะไม่มีวันตัด
 //      จึงจับเวลาเฉพาะตอนเปลี่ยนสถานะจริงเท่านั้น
 static void request(ActState dir, uint16_t target) {
+  // Latched unavailable: no movement is ever commanded. The session's own energize
+  // cap then faults the stroke, so the operator sees a fault instead of a drive
+  // that has no independent cutoff.
+  // [TH] ถ้าล็อกว่าใช้ไม่ได้ จะไม่สั่งให้เคลื่อนที่เลย เพดานเวลาของรอบจะทำให้เกิดความผิดพลาดที่ผู้ใช้เห็นได้
+  //      แทนการขับโดยไม่มีตัวตัดอิสระ
+  if (unavailable) {
+    killPins();
+    return;
+  }
   // Unsigned here, unlike the compares against the loop's captured `now`. offAt
   // is always stamped from millis() and so is never ahead of it,
   // which means the signed form bought nothing — and cost a great deal: for an
@@ -348,6 +367,12 @@ static void request(ActState dir, uint16_t target) {
   energizeStart = millis();
   capTripped = false;
   armCapTimer();
+  if (unavailable) {  // the timer refused to arm: take the drive straight back down
+    killPins();
+    driveDir = ACT_OFF;
+    state = ACT_OFF;
+    duty = dutyTarget = 0;
+  }
 }
 
 void actuatorUp() { request(ACT_UP, MOTOR_DUTY_MAX); }

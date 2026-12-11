@@ -216,15 +216,20 @@ size_t micReadClean(int16_t *out, size_t n) {
     got += r;
   }
   got -= got % NS_FRAME;
+  micClean(out, got);
+  return got;
+}
+
+void micClean(int16_t *s, size_t n) {
+  n -= n % NS_FRAME;
   if (ns) {
     static int16_t clean[NS_FRAME];
-    for (size_t f = 0; f < got; f += NS_FRAME) {
-      ns_process(ns, out + f, clean);
-      memcpy(out + f, clean, sizeof(clean));
+    for (size_t f = 0; f < n; f += NS_FRAME) {
+      ns_process(ns, s + f, clean);
+      memcpy(s + f, clean, sizeof(clean));
     }
   }
-  micGainAndCount(out, got);
-  return got;
+  micGainAndCount(s, n);
 }
 
 void micStatsCount(bool on) { micCounting = on; }

@@ -19,6 +19,7 @@ size_t micRead(int16_t *out, size_t n);       // amplified, no noise suppression
 size_t micReadRaw(int16_t *out, size_t n);    // as captured, no gain: the echo canceller's input
 void micApplyGain(int16_t *s, size_t n);      // micGain plus the clipping stats
 size_t micReadClean(int16_t *out, size_t n);  // whole 10 ms frames, noise-suppressed, amplified
+void micClean(int16_t *s, size_t n);           // micReadClean's processing on samples already read (whole frames)
 void micStatsCount(bool on);  // off: reads are left out of the clipping stats
 void micStatsReset();
 void micStatsReport(const char *what);
