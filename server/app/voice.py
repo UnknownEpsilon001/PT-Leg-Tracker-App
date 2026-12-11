@@ -277,6 +277,30 @@ def _log_summary(result: dict) -> str:
     return "ok"
 
 
+# Gemini's own speech detection, tuned for a quiet-ish room and a mic that hears
+# some noise. A shorter silence ends the user's turn sooner, so the answer starts
+# sooner; a LOW start sensitivity keeps fan and room noise from opening a turn
+# (the cause of answers to words nobody said); the prefix keeps the first
+# syllable. All overridable without a code change.
+# [TH] ตัวตรวจจับเสียงพูดของ Gemini ปรับให้ตอบเร็วขึ้น: เงียบสั้นลงเพื่อจบเทิร์นไวขึ้น
+#      เริ่มฟังช้าลงเล็กน้อยเพื่อไม่ให้เสียงพัดลมหรือเสียงห้องเปิดเทิร์นเอง และเก็บเสียงก่อนพูดไว้ให้พยางค์แรกไม่ขาด
+VAD_SILENCE_MS = int(os.environ.get("VAD_SILENCE_MS", "600"))
+VAD_PREFIX_MS = int(os.environ.get("VAD_PREFIX_MS", "300"))
+
+
+def vad_config():
+    from google.genai import types
+
+    return types.RealtimeInputConfig(
+        automatic_activity_detection=types.AutomaticActivityDetection(
+            start_of_speech_sensitivity=types.StartSensitivity.START_SENSITIVITY_LOW,
+            end_of_speech_sensitivity=types.EndSensitivity.END_SENSITIVITY_HIGH,
+            prefix_padding_ms=VAD_PREFIX_MS,
+            silence_duration_ms=VAD_SILENCE_MS,
+        )
+    )
+
+
 _client = None  # one genai client per process: a temporary one gets closed under us
 
 
@@ -315,6 +339,7 @@ async def gemini_connect():
         input_audio_transcription=types.AudioTranscriptionConfig(language_codes=["th-TH"]),
         output_audio_transcription=types.AudioTranscriptionConfig(language_codes=["th-TH"]),
         speech_config=speech,
+        realtime_input_config=vad_config(),
     )
     async with _client.aio.live.connect(model=MODEL, config=config) as session:
         yield session

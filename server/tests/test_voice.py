@@ -487,3 +487,10 @@ def test_recorder_is_off_by_default(clock, monkeypatch, tmp_path):
         ws.send_bytes(b"\x01\x00" * 1700)
         ws.send_text('{"type": "end"}')
     assert list(tmp_path.glob("*.wav")) == []
+
+
+def test_vad_config_is_valid_and_tuned():
+    cfg = voice.vad_config().automatic_activity_detection
+    assert cfg.silence_duration_ms == voice.VAD_SILENCE_MS
+    assert "HIGH" in str(cfg.end_of_speech_sensitivity)
+    assert "LOW" in str(cfg.start_of_speech_sensitivity)
