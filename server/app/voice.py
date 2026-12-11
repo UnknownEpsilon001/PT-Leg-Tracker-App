@@ -33,7 +33,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import audio_filter
+from . import audio_filter, recorder
 from .auth import authorized
 from .service import ConflictError
 
@@ -331,19 +331,39 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
     # blocks the event loop. [TH] ตัวตัดเสียงรบกวน รันในเธรดแยกไม่ให้ลูปหลักค้าง
     denoise = audio_filter.make_noise_filter(IN_RATE)
 
+    # VOICE_RECORD=1: "in" is the board's audio as received, "sent" is what goes to
+    # Gemini after the server filter. [TH] "in" คือเสียงจากบอร์ดตามที่รับ "sent" คือเสียงที่ส่งให้ Gemini หลังตัวกรอง
+    rec_in = rec_sent = None
+    if recorder.enabled():
+        rec_in = recorder.WavRecorder(device_id, "in", IN_RATE)
+        rec_sent = recorder.WavRecorder(device_id, "sent", IN_RATE)
+
     async def flush(n: int) -> None:
         chunk = bytes(buf[:n])
         del buf[:n]
+        if rec_in:
+            rec_in.write(chunk)
         if highpass:
             chunk = highpass.process(chunk)
         if denoise:
             chunk = await asyncio.to_thread(denoise.process, chunk)
             if not chunk:
                 return
+        if rec_sent:
+            rec_sent.write(chunk)
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
 
+    try:
+        await _uplink_loop(ws, buf, flush, device_id)
+    finally:
+        for r in (rec_in, rec_sent):
+            if r:
+                r.close()
+
+
+async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str) -> None:
     while True:
         try:
             msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)

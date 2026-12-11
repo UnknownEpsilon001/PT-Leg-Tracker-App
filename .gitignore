@@ -43,3 +43,10 @@ website/media/*.apk
 *.jks
 *.keystore
 ota-signing-key.pem
+
+# Wake word recordings and generated clips: voices of real people, never committed
+wakeword/data/
+wakeword/.venv/
+
+# Server microphone recordings (VOICE_RECORD=1): real voices, never committed
+server/recordings/

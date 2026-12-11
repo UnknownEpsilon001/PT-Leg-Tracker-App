@@ -33,7 +33,9 @@ from pathlib import Path
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel
 
-from . import voice
+from fastapi.responses import FileResponse
+
+from . import recorder, voice
 
 router = APIRouter(prefix="/api/admin")
 log = logging.getLogger("uvicorn.error")
@@ -145,6 +147,22 @@ def require_admin(request: Request) -> None:
     given = request.headers.get("x-admin-key", "")
     if not secrets.compare_digest(given.encode(), expected.encode()):
         raise HTTPException(401, "admin key required")
+
+
+@router.get("/recordings")
+def recordings(request: Request):
+    """Microphone recordings saved while VOICE_RECORD=1 (newest first)."""
+    require_admin(request)
+    return {"enabled": recorder.enabled(), "files": recorder.listing()}
+
+
+@router.get("/recordings/{name}")
+def recording(name: str, request: Request):
+    require_admin(request)
+    path = recorder.path_for(name)
+    if path is None:
+        raise HTTPException(404, "no such recording")
+    return FileResponse(path, media_type="audio/wav")
 
 
 class UpdateBody(BaseModel):
