@@ -1,7 +1,7 @@
-"""Songs for the voice assistant: a random file from server/music, sent to the
+"""Songs for the voice assistant: a random file from server/songlist, sent to the
 board as the same 24 kHz audio the AI's voice uses.
 
-[TH] เพลงสำหรับผู้ช่วยเสียง สุ่มไฟล์จาก server/music แล้วส่งให้บอร์ดเป็นเสียง 24 kHz แบบเดียวกับเสียง AI
+[TH] เพลงสำหรับผู้ช่วยเสียง สุ่มไฟล์จาก server/songlist แล้วส่งให้บอร์ดเป็นเสียง 24 kHz แบบเดียวกับเสียง AI
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from pathlib import Path
 
 import numpy as np
 
-MUSIC_DIR = Path(__file__).resolve().parent.parent / "music"
+MUSIC_DIR = Path(__file__).resolve().parent.parent / "songlist"
 EXTENSIONS = (".wav", ".mp3", ".flac", ".ogg", ".m4a")
 OUT_RATE = 24000
 

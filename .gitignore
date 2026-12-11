@@ -54,6 +54,3 @@ server/recordings/
 # Admin keys for server/scripts/remote.ps1
 server/scripts/remote.env
 
-# Songs for the voice assistant to play: your own recordings, never committed
-server/music/*
-!server/music/README.txt
