@@ -10,6 +10,10 @@ static const char* BAD = "/settings.bad.json";
 
 static bool filePresent = false;
 
+// The project's server: the Cloudflare tunnel. A card with no serverUrl uses it.
+// [TH] เซิร์ฟเวอร์ของโครงการ คือทันเนล Cloudflare การ์ดที่ไม่มี serverUrl จะใช้ค่านี้
+static const char* DEFAULT_SERVER = "https://medflex.dpdns.org";
+
 void settingsFileDefaults(DeviceSettings& s) {
   // Blank network fields, because there is no sensible guess for someone else's
   // clinic Wi-Fi. The pairing code is not blank: "default" is what the phone app
@@ -18,14 +22,14 @@ void settingsFileDefaults(DeviceSettings& s) {
   //      ส่วนรหัสจับคู่ไม่เว้นว่าง ใช้ "default" ซึ่งเป็นค่าที่แอปบนมือถือมองหา
   s.wifiSsid = "";
   s.wifiPass = "";
-  s.serverUrl = "";
+  s.serverUrl = DEFAULT_SERVER;
   s.deviceCode = "default";
-  s.maxTravelSec = 8;
-  s.liftSec = 7;
-  s.lowerSec = 7;
-  s.holdSec = 10;
-  s.restSec = 10;
-  s.targetReps = 10;
+  s.maxTravelSec = 16;
+  s.liftSec = 10;
+  s.lowerSec = 10;
+  s.holdSec = 5;
+  s.restSec = 3;
+  s.targetReps = 5;
   s.soundOn = true;
 }
 
@@ -93,16 +97,16 @@ static bool loadFrom(const char* path, DeviceSettings& s, bool quarantine) {
   settingsFileDefaults(out);
   out.wifiSsid = d["wifiSsid"] | "";
   out.wifiPass = d["wifiPass"] | "";
-  out.serverUrl = d["serverUrl"] | "";
+  out.serverUrl = d["serverUrl"] | DEFAULT_SERVER;
   out.deviceCode = d["deviceCode"] | "default";
   // The ranges are the settings screen's spinbox limits, kept in step by hand.
   // [TH] ช่วงตัวเลขตรงกับที่หน้าตั้งค่ากำหนดไว้ ต้องแก้ให้ตรงกันเองถ้ามีการเปลี่ยน
-  out.maxTravelSec = clampU16(d["maxTravelSec"] | (uint16_t)8, 1, 20, "maxTravelSec");
-  out.liftSec = clampU16(d["liftSec"] | (uint16_t)7, 1, out.maxTravelSec, "liftSec");
-  out.lowerSec = clampU16(d["lowerSec"] | (uint16_t)7, 1, out.maxTravelSec, "lowerSec");
-  out.holdSec = clampU16(d["holdSec"] | (uint16_t)10, 1, 60, "holdSec");
-  out.restSec = clampU16(d["restSec"] | (uint16_t)10, 1, 60, "restSec");
-  out.targetReps = clampU16(d["targetReps"] | (uint16_t)10, 0, 99, "targetReps");
+  out.maxTravelSec = clampU16(d["maxTravelSec"] | (uint16_t)16, 1, 20, "maxTravelSec");
+  out.liftSec = clampU16(d["liftSec"] | (uint16_t)10, 1, out.maxTravelSec, "liftSec");
+  out.lowerSec = clampU16(d["lowerSec"] | (uint16_t)10, 1, out.maxTravelSec, "lowerSec");
+  out.holdSec = clampU16(d["holdSec"] | (uint16_t)5, 1, 60, "holdSec");
+  out.restSec = clampU16(d["restSec"] | (uint16_t)3, 1, 60, "restSec");
+  out.targetReps = clampU16(d["targetReps"] | (uint16_t)5, 0, 99, "targetReps");
   // No clamp: a bool read through ArduinoJson's default operator is already
   // total, and an absent key means an older card, which should arrive with
   // sound on rather than silently mute.

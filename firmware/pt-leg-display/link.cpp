@@ -89,7 +89,7 @@ void Link::poll() {
     char c = _io->read();
     if (c == '\n') {
       if (_buf.length()) {
-        _lastRx = millis();  // จับเวลารับล่าสุด ใช้เป็นตัวเฝ้าระวังสายหลุด
+        _lastRxRaw = millis();  // any line, for diagnostics — ทุกบรรทัด ใช้วินิจฉัยเท่านั้น
         rxLines++;
         dispatch(_buf);
         _buf = "";
@@ -175,6 +175,9 @@ void Link::dispatch(const String& line) {
     rxLastBad = line.substring(0, 120);
     return;
   }
+  // Only a frame that passed the CRC and parsed counts as the display being there.
+  // [TH] มีแต่เฟรมที่ผ่าน CRC และแปลงได้เท่านั้นที่นับว่าจออยู่จริง ใช้เป็นตัวเฝ้าระวังสายหลุด
+  _lastRx = millis();
   const char* t = d["t"] | "";
 
   // An ack clears the message it names and nothing else.

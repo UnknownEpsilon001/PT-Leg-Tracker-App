@@ -27,6 +27,7 @@ bool sdlogWrite(const SessionRow&); // append one row; false on failure (caller 
 void sdlogRingPush(const SessionRow&);
 void sdlogFlushRing();              // retry buffered rows to SD — ลองเขียนแถวที่ค้างอีกครั้ง
 int sdlogRingDepth();
+int sdlogRingLost();  // unsaved rows overwritten since boot — จำนวนแถวที่หายตั้งแต่เปิดเครื่อง
 
 // One row of /sessions.csv as the history screen shows it. `when` is the local
 // time as written on the card ("?" when the clock was unknown); `who` is the

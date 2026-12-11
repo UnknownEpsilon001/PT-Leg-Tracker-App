@@ -11,6 +11,7 @@
 static const int RING = 8;
 static SessionRow ring[RING];
 static int ringHead = 0, ringCount = 0;
+static int ringLost = 0;  // rows overwritten before they reached a card — แถวที่ถูกเขียนทับก่อนลงการ์ด
 
 static String isoLocal(uint32_t epochUtc) {
   // "?" rather than 1970-01-01: a wrong-looking date invites someone to trust
@@ -123,6 +124,14 @@ bool sdlogWrite(const SessionRow& r) {
 }
 
 void sdlogRingPush(const SessionRow& r) {
+  // D4: a full ring overwrites its oldest row. That row's only copy is gone, so it
+  // is counted and shouted about rather than dropped silently.
+  // [TH] คิวเต็มจะเขียนทับแถวเก่าสุด สำเนาเดียวของแถวนั้นหายไป จึงนับและแจ้งเตือนแทนการทิ้งเงียบๆ
+  if (ringCount == RING) {
+    ringLost++;
+    Serial.printf("sd log: RING FULL, oldest unsaved session %s LOST (%d lost so far)\n",
+                  ring[ringHead].uid.c_str(), ringLost);
+  }
   ring[ringHead] = r;
   ringHead = (ringHead + 1) % RING;
   if (ringCount < RING) ringCount++;  // past RING the oldest row is overwritten
@@ -147,6 +156,8 @@ void sdlogFlushRing() {
 }
 
 int sdlogRingDepth() { return ringCount; }
+
+int sdlogRingLost() { return ringLost; }
 
 // "2026-11-05 14:32:10" (or the older "2026-11-05T14:32:10") -> "05/11 14:32".
 // Anything else, "?" included, is shown as it is.

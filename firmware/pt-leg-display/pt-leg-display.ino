@@ -122,6 +122,11 @@ static bool gCardWasPresent = false;
 //      การเก็บตัวตนไว้ยังทำให้แถวถูกต้องแม้คนที่เลือกไว้จะไม่ได้อยู่บนการ์ดที่เสียบอยู่ตอนจบรอบ
 static String gActiveCode;
 static String gActiveName;
+// The patient at the moment the run started. A card swap mid-run clears
+// gActiveCode, but the run's row still belongs to whoever pressed START.
+// [TH] คนไข้ ณ ตอนเริ่มรอบ การสลับการ์ดกลางรอบจะล้าง gActiveCode แต่แถวของรอบนั้นเป็นของคนที่กดเริ่มเสมอ
+static String gRunCode;
+static String gRunName;
 
 // Card values go to the controller the moment they are known, because the card
 // is the master copy wherever it was read — at boot or hours later.
@@ -284,10 +289,17 @@ static void onLinkDone(const LinkDone& d) {
   // The identity was copied when the patient was picked, so nothing here depends
   // on the roster still holding the same rows it held then.
   // [TH] ตัวตนของคนไข้ถูกคัดลอกไว้ตั้งแต่ตอนเลือก ตรงนี้จึงไม่ต้องพึ่งว่าทะเบียนยังมีแถวเดิมอยู่หรือไม่
-  r.patientCode = gActiveCode.length() ? gActiveCode : String("-");
-  r.patientName = gActiveName;
+  const String& code = gRunCode.length() ? gRunCode : gActiveCode;
+  r.patientCode = code.length() ? code : String("-");
+  r.patientName = gRunCode.length() ? gRunName : gActiveName;
+  gRunCode = "";
+  gRunName = "";
   bool saved = storeCardPresent() && sdlogWrite(r);
-  if (!saved) sdlogRingPush(r);  // retried from loop() — ลองใหม่จากลูปหลัก
+  if (!saved) {
+    sdlogRingPush(r);  // retried from loop() — ลองใหม่จากลูปหลัก
+    Serial.printf("sd log: %d result(s) waiting for a card, %d lost\n", sdlogRingDepth(),
+                  sdlogRingLost());
+  }
   Serial.printf("session done: %lus x%u fault=%d saved=%d\n", (unsigned long)r.durationSec,
                 r.reps, r.fault ? 1 : 0, saved ? 1 : 0);
   uiShowFinish(r.patientName.c_str(), r.durationSec, r.reps, r.fault, saved);
@@ -396,7 +408,11 @@ static void onLinkState(const LinkState& s) {
 // [TH] เสียงเริ่ม มาจากข้อความ started ที่คอนโทรลเลอร์ส่งครั้งเดียว
 //      เดิมเดาจากสถานะกำลังทำงานที่เปลี่ยนเป็นจริง แต่สถานะนั้นเป็นจริงอยู่แล้วตลอดการลดขากู้สถานการณ์
 //      และตลอดการลดขาตอนออกจากโหมดขยับเองซึ่งไม่ใช่รอบการทำงานเลย การเดาจึงแยกการเริ่มออกจากการลดขาไม่ได้
-static void onLinkStarted() { audioPlay(Cue::Start); }
+static void onLinkStarted() {
+  gRunCode = gActiveCode;  // D2: bind the patient to this run — ผูกคนไข้กับรอบนี้
+  gRunName = gActiveName;
+  audioPlay(Cue::Start);
+}
 
 // Catch-up sync: rows on the card the server has not confirmed are offered to the
 // controller one at a time, and only while the controller reports the server up.
@@ -411,7 +427,13 @@ static bool gSyncInFlight = false;
 static uint32_t gSyncSeq = 0;
 static uint32_t gSyncSentMs = 0;
 
+static uint32_t gSyncCardGen = 0;  // bumped on every card change — เพิ่มทุกครั้งที่เปลี่ยนการ์ด
+static uint32_t gSyncOfferGen = 0;  // the card generation the in-flight offer came from
+
 static void onLinkUploaded(uint32_t seq) {
+  // D3: a receipt for an offer made on another card must not move this card's cursor.
+  // [TH] คำตอบของแถวที่เสนอไว้ตอนใช้การ์ดอีกใบ ต้องไม่ไปขยับตัวชี้ของการ์ดใบนี้
+  if (gSyncOfferGen != gSyncCardGen) { gSyncInFlight = false; return; }
   if (!gSyncInFlight || seq != gSyncSeq) return;  // a late answer to an older offer — คำตอบที่มาช้าของแถวก่อนหน้า
   sdlogMarkSynced(seq);
   gSyncInFlight = false;
@@ -435,6 +457,7 @@ static void syncLoop(uint32_t now) {
   LinkUpload u{r.endOffset, r.uid, r.when, r.code, r.durationSec, r.reps, r.fault};
   gLink.sendUpload(u);
   gSyncInFlight = true;
+  gSyncOfferGen = gSyncCardGen;
   gSyncSeq = r.endOffset;
   gSyncSentMs = now;
 }
@@ -803,6 +826,12 @@ void loop() {
     //      ก็ทำให้เมานต์ใหม่เหมือนกัน การ์ดเต็มไม่ใช่การ์ดที่ถูกสลับ
     //      ข้อจำกัดที่รู้อยู่: ถ้าสลับการ์ดจบภายในช่วงระหว่างสองรอบตรวจ จะไม่เห็นสถานะ "ไม่มีการ์ด" และจับไม่ได้
     bool cardNow = storeCardPresent();
+    // Any presence change is a card change as far as an offer in flight goes.
+    // [TH] การเปลี่ยนสถานะการ์ดทุกแบบ นับเป็นการเปลี่ยนการ์ดสำหรับแถวที่เสนอค้างอยู่
+    if (cardNow != gCardWasPresent) {
+      gSyncCardGen++;
+      gSyncInFlight = false;
+    }
     if (cardNow && !gCardWasPresent) {
       settingsFileForget();
       // The chosen patient goes with the old card. Whoever was picked was picked
