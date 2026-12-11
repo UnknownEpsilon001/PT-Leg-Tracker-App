@@ -56,6 +56,18 @@ def build_info() -> dict[str, str]:
     }
 
 
+class QueryRedactor(logging.Filter):
+    """Drops everything after "?" in the string arguments of a log record."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        if isinstance(record.args, tuple):
+            record.args = tuple(
+                a.split("?", 1)[0] + "?…" if isinstance(a, str) and "?" in a else a
+                for a in record.args
+            )
+        return True
+
+
 def create_app(service: SessionService | None = None, voice_connect=None) -> FastAPI:
     load_env()
 
@@ -116,6 +128,14 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     @app.get("/favicon.ico", include_in_schema=False)
     def favicon() -> Response:
         return Response(status_code=204)
+
+    # Uvicorn's own access and WebSocket handshake lines include the query
+    # string, which can carry the tunnel token or a patient code. Strip it.
+    # [TH] บรรทัดบันทึกของ uvicorn เองมี query string ซึ่งอาจมีโทเคนหรือรหัสผู้ป่วย จึงตัดออก
+    for name in ("uvicorn.access", "uvicorn.error"):
+        logger = logging.getLogger(name)
+        if not any(isinstance(f, QueryRedactor) for f in logger.filters):
+            logger.addFilter(QueryRedactor())
 
     # Writes and failures only: polls and heartbeats would bury them. The query
     # string stays out of the log because it can carry a patient code.

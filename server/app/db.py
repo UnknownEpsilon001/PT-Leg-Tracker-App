@@ -110,6 +110,11 @@ def create_session(
     return session_id
 
 
+def set_session_uid(session_id: str, uid: str) -> None:
+    with _db() as conn:
+        conn.execute("UPDATE sessions SET uid = ? WHERE id = ? AND uid IS NULL", (uid, session_id))
+
+
 def get_session_by_uid(device_id: str, uid: str) -> sqlite3.Row | None:
     with _db() as conn:
         return conn.execute(

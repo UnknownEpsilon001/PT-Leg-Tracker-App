@@ -42,6 +42,11 @@ class DeviceState:
         # Why the device cannot start right now ("" = it can, None = never said).
         # [TH] เหตุผลที่อุปกรณ์เริ่มไม่ได้ตอนนี้ ("" = เริ่มได้, None = อุปกรณ์ไม่ได้บอก)
         self.start_block: str | None = None
+        # The row a running heartbeat opened for a missed started event, and when
+        # the last stopped event came in.
+        # [TH] แถวที่สัญญาณชีพ running เปิดแทนเหตุการณ์ started ที่หาย และเวลาที่ได้เหตุการณ์ stopped ล่าสุด
+        self.healed_session_id: str | None = None
+        self.stopped_at: float | None = None
 
     def queue_command(self, command: str) -> None:
         self._pending_command = command

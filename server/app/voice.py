@@ -320,7 +320,7 @@ async def gemini_connect():
         yield session
 
 
-async def _uplink(ws: WebSocket, session) -> None:
+async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
     from google.genai import types
 
     buf = bytearray()
@@ -352,6 +352,7 @@ async def _uplink(ws: WebSocket, session) -> None:
             return
         if msg["type"] == "websocket.disconnect":
             return
+        _last_rx[device_id] = time.monotonic()
         if msg.get("bytes"):
             buf += msg["bytes"]
             while len(buf) >= IN_CHUNK_BYTES:
@@ -371,72 +372,101 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
     from google.genai import types
 
     pending = bytearray()  # reply audio not yet a whole frame
-    played_from = 0.0  # when the current reply's first frame went out
-    sent_sec = 0.0  # reply audio sent since then
-    last_heard = ""  # the previous piece of the user's transcript
+    last_heard = ""  # the previous piece of the user's transcript, this turn
+    stop_sent = False  # a stop already queued from this turn's transcript
+    # Reply audio goes out from its own task, so its pacing never holds up the
+    # next message from Gemini: a STOP in the transcript is acted on at once,
+    # not after the current reply has been sent. turn_complete rides the same
+    # queue so it still follows the turn's audio.
+    # [TH] เสียงตอบส่งออกจากงานแยก การคุมจังหวะจึงไม่ทำให้ข้อความถัดไปจาก Gemini ต้องรอ
+    #      คำว่าหยุดในข้อความถอดเสียงจึงทำงานทันที ไม่ต้องรอส่งเสียงตอบให้จบ
+    #      turn_complete ใช้คิวเดียวกันจึงยังตามหลังเสียงของรอบนั้น
+    outq: asyncio.Queue = asyncio.Queue()
 
-    async def send_frame(frame: bytes) -> None:
-        nonlocal played_from, sent_sec
-        now = time.monotonic()
-        if sent_sec == 0.0:
-            played_from = now
-        # Sleep while the client already holds OUT_LEAD_SEC of unplayed audio.
-        # [TH] รอถ้าลูกข่ายยังมีเสียงที่ยังไม่ได้เล่นค้างเกิน OUT_LEAD_SEC
-        ahead = sent_sec - (now - played_from)
-        if ahead > OUT_LEAD_SEC:
-            await asyncio.sleep(ahead - OUT_LEAD_SEC)
-        await ws.send_bytes(frame)
-        sent_sec += len(frame) / (OUT_RATE * 2)
+    # played_from: when the current reply's first frame went out; sent: reply
+    # audio sent since then, in seconds. [TH] จุดเริ่มเล่นของคำตอบนี้ และเสียงที่ส่งไปแล้ว (วินาที)
+    pace = {"played_from": 0.0, "sent": 0.0}
+
+    async def sender() -> None:
+        while True:
+            item = await outq.get()
+            if isinstance(item, dict):
+                await ws.send_json(item)
+                if item.get("type") == "turn_complete":
+                    pace["sent"] = 0.0
+                continue
+            now = time.monotonic()
+            if pace["sent"] == 0.0:
+                pace["played_from"] = now
+            # Sleep while the client already holds OUT_LEAD_SEC of unplayed audio.
+            # [TH] รอถ้าลูกข่ายยังมีเสียงที่ยังไม่ได้เล่นค้างเกิน OUT_LEAD_SEC
+            ahead = pace["sent"] - (now - pace["played_from"])
+            if ahead > OUT_LEAD_SEC:
+                await asyncio.sleep(ahead - OUT_LEAD_SEC)
+            await ws.send_bytes(item)
+            pace["sent"] += len(item) / (OUT_RATE * 2)
 
     def reset_reply() -> None:
-        nonlocal sent_sec
         pending.clear()
-        sent_sec = 0.0
+        while not outq.empty():
+            outq.get_nowait()
+        pace["sent"] = 0.0
 
-    while True:  # receive() ends after each turn, so loop it
-        async for msg in session.receive():
-            if msg.tool_call:
-                replies = []
-                for call in msg.tool_call.function_calls:
-                    result = run_tool(service, device_id, call.name, call.args or {})
-                    log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
-                    replies.append(
-                        types.FunctionResponse(id=call.id, name=call.name, response=result)
+    send_task = asyncio.create_task(sender())
+    try:
+        while True:  # receive() ends after each turn, so loop it
+            async for msg in session.receive():
+                sc = msg.server_content
+                # The user's words first: a stop must not wait for anything below.
+                # [TH] คำพูดของผู้ใช้มาก่อน คำสั่งหยุดต้องไม่รอสิ่งใดด้านล่าง
+                if sc is not None and sc.input_transcription and sc.input_transcription.text:
+                    heard = sc.input_transcription.text
+                    # Checked with the previous piece too: a word can arrive split.
+                    # [TH] ตรวจรวมกับชิ้นก่อนหน้าด้วย เพราะคำอาจมาแยกเป็นสองชิ้น
+                    if not stop_sent and is_stop_words(last_heard + heard):
+                        stop_sent = True
+                        try:
+                            service.queue_stop(device_id)
+                            log.info("[VOICE] %s stop word heard, stop queued", device_id)
+                        except ConflictError:
+                            pass  # nothing running: an ordinary word
+                    last_heard = heard
+                    await ws.send_json({"type": "transcript", "role": "user", "text": heard})
+                if msg.tool_call:
+                    replies = []
+                    for call in msg.tool_call.function_calls:
+                        result = run_tool(service, device_id, call.name, call.args or {})
+                        log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
+                        replies.append(
+                            types.FunctionResponse(id=call.id, name=call.name, response=result)
+                        )
+                    await session.send_tool_response(function_responses=replies)
+                if msg.data:
+                    pending += msg.data
+                    while len(pending) >= OUT_FRAME_BYTES:
+                        outq.put_nowait(bytes(pending[:OUT_FRAME_BYTES]))
+                        del pending[:OUT_FRAME_BYTES]
+                if sc is None:
+                    continue
+                if sc.output_transcription and sc.output_transcription.text:
+                    await ws.send_json(
+                        {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
                     )
-                await session.send_tool_response(function_responses=replies)
-            if msg.data:
-                pending += msg.data
-                while len(pending) >= OUT_FRAME_BYTES:
-                    frame = bytes(pending[:OUT_FRAME_BYTES])
-                    del pending[:OUT_FRAME_BYTES]
-                    await send_frame(frame)
-            sc = msg.server_content
-            if sc is None:
-                continue
-            if sc.input_transcription and sc.input_transcription.text:
-                heard = sc.input_transcription.text
-                # Checked with the previous piece too: a word can arrive split.
-                # [TH] ตรวจรวมกับชิ้นก่อนหน้าด้วย เพราะคำอาจมาแยกเป็นสองชิ้น
-                if is_stop_words(last_heard + heard):
-                    try:
-                        service.queue_stop(device_id)
-                        log.info("[VOICE] %s stop word heard, machine stopped", device_id)
-                    except ConflictError:
-                        pass  # nothing running: an ordinary word
-                last_heard = heard
-                await ws.send_json({"type": "transcript", "role": "user", "text": heard})
-            if sc.output_transcription and sc.output_transcription.text:
-                await ws.send_json(
-                    {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
-                )
-            if sc.interrupted:
-                reset_reply()
-                await ws.send_json({"type": "interrupted"})
-            if sc.turn_complete:
-                if len(pending) >= 2:
-                    await send_frame(bytes(pending[: len(pending) - len(pending) % 2]))
-                reset_reply()
-                await ws.send_json({"type": "turn_complete"})
+                if sc.interrupted:
+                    reset_reply()
+                    await ws.send_json({"type": "interrupted"})
+                if sc.turn_complete:
+                    if len(pending) >= 2:
+                        outq.put_nowait(bytes(pending[: len(pending) - len(pending) % 2]))
+                    pending.clear()
+                    outq.put_nowait({"type": "turn_complete"})
+                    last_heard = ""
+                    stop_sent = False
+            if send_task.done():
+                send_task.result()  # a failed send ends the conversation
+    finally:
+        send_task.cancel()
+        await asyncio.gather(send_task, return_exceptions=True)
 
 
 # The server has no login, so anyone who reaches it can open a conversation and
@@ -445,6 +475,16 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
 #      จึงจำกัดไว้ที่หนึ่งบทสนทนาต่ออุปกรณ์ และรวมไม่เกิน MAX_CONVERSATIONS
 MAX_CONVERSATIONS = 4
 _open: set[str] = set()
+# Who holds each device's slot and when it last sent anything. A board that reset
+# or lost Wi-Fi leaves its old conversation open until the server notices, which
+# can take minutes, and its next wake word got "busy". A conversation that has
+# been silent this long is taken over by a new connection for the same device.
+# [TH] ใครถือช่องของอุปกรณ์แต่ละตัว และส่งอะไรมาครั้งล่าสุดเมื่อไร บอร์ดที่รีเซ็ตหรือหลุดไวไฟ
+#      จะทิ้งบทสนทนาเก่าค้างจนกว่าเซิร์ฟเวอร์จะรู้ ซึ่งอาจนานหลายนาที และการปลุกครั้งถัดไปได้ "busy"
+#      บทสนทนาที่เงียบนานเท่านี้จะถูกการเชื่อมต่อใหม่ของอุปกรณ์เดียวกันยึดช่องไป
+STALE_TAKEOVER_SEC = 5.0
+_holder: dict[str, WebSocket] = {}
+_last_rx: dict[str, float] = {}
 
 
 def checkin_message(summary: dict | None) -> str:
@@ -484,15 +524,35 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
         await ws.close(code=1008)
         return
     await ws.accept()
-    if deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
+    closing = getattr(ws.app.state.service, "closing", False)
+    old = _holder.get(deviceId)
+    if (
+        deviceId in _open
+        and old is not None
+        and time.monotonic() - _last_rx.get(deviceId, 0.0) >= STALE_TAKEOVER_SEC
+    ):
+        log.info("[VOICE] %s old conversation silent, taken over by a new connection", deviceId)
+        _open.discard(deviceId)
+        try:
+            await old.close()
+        except Exception:  # already gone
+            pass
+    if closing or deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
         await ws.send_json({"type": "error", "code": "busy"})
         await ws.close()
         return
     _open.add(deviceId)
+    _holder[deviceId] = ws
+    _last_rx[deviceId] = time.monotonic()
     try:
         await _converse(ws, deviceId, checkin)
     finally:
-        _open.discard(deviceId)
+        # Only the current holder frees the slot: a taken-over conversation ending
+        # later must not discard the new one's. [TH] เฉพาะผู้ถือช่องปัจจุบันเท่านั้นที่คืนช่อง
+        if _holder.get(deviceId) is ws:
+            _open.discard(deviceId)
+            _holder.pop(deviceId, None)
+            _last_rx.pop(deviceId, None)
 
 
 async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:
@@ -508,7 +568,7 @@ async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None
             if checkin:
                 await _start_checkin(session, service, deviceId)
             tasks = [
-                asyncio.create_task(_uplink(ws, session)),
+                asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),
             ]
             done, pending = await asyncio.wait(

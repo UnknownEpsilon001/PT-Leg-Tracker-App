@@ -176,3 +176,19 @@ def test_rows_sort_by_real_time_across_server_and_device_rows(clock):
     db.claim_session(sid, "P01")
     rows = db.list_sessions("P01")
     assert [r["uid"] for r in rows] == ["dev", "srv"]
+
+
+def test_a_late_stop_for_an_old_session_keeps_the_new_sessions_stop(clock):
+    client = make_client(clock)
+    ev = lambda t, uid, e=0, r=0: client.post(
+        "/api/device/event",
+        json={"type": t, "elapsedSec": e, "reps": r, "sessionUid": uid},
+    )
+    ev("started", "A")
+    ev("stopped", "A", 60, 2)
+    ev("started", "B")
+    client.post("/api/sessions/stop")
+    assert client.get("/api/device/command").json()["command"] == "stop"
+    ev("stopped", "A", 60, 2)  # a duplicate of A's stop arrives late
+    assert client.get("/api/device/command").json()["command"] == "stop"
+    assert db.get_open_session()["uid"] == "B"

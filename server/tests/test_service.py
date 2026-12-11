@@ -358,3 +358,30 @@ def test_poll_returns_command_with_its_own_id(clock):
     polled = svc.poll_command()
     assert polled["command"] == "start"
     assert polled["commandId"] == svc.command_id()
+
+
+def test_running_heartbeat_without_a_start_event_can_still_be_stopped(clock):
+    svc = SessionService(now=clock)
+    svc.handle_heartbeat("running", 15, 2, device_id="d1")
+    status = svc.current("d1")
+    assert status["state"] == "running" and status["sessionId"]
+    assert svc.busy()
+    svc.queue_stop("d1")
+    assert svc.poll_command("d1")["command"] == "stop"
+
+
+def test_late_started_event_adopts_the_healed_row(clock):
+    svc = SessionService(now=clock)
+    svc.handle_heartbeat("running", 3, 0, device_id="d1")
+    healed = svc.current("d1")["sessionId"]
+    assert svc.handle_event("started", 4, 0, "d1", uid="u1") == healed
+    assert svc.handle_event("stopped", 40, 3, "d1", uid="u1") == healed
+    assert svc.current("d1")["state"] == "idle"
+
+
+def test_running_heartbeat_just_after_a_stop_does_not_reopen(clock):
+    svc = SessionService(now=clock)
+    svc.handle_event("started", 0, 0, "d1", uid="u1")
+    svc.handle_event("stopped", 30, 2, "d1", uid="u1")
+    svc.handle_heartbeat("running", 30, 2, device_id="d1")  # built before the stop
+    assert svc.current("d1")["state"] == "idle"

@@ -20,6 +20,11 @@ AUTO_CLOSE_AFTER_SEC = 60
 # [TH] สัญญาณชีพ idle จะปิดรอบที่เปิดอยู่ได้เมื่อรอบมีอายุเกินนี้ เพราะสัญญาณชีพที่สร้างก่อนเริ่มอาจมาถึงหลังเหตุการณ์ started
 HEAL_GRACE_SEC = 10
 
+# A running heartbeat that arrives this soon after a stopped event was built
+# before the stop, so it does not reopen a session.
+# [TH] สัญญาณชีพ running ที่มาถึงภายในเวลานี้หลังเหตุการณ์ stopped ถูกสร้างก่อนหยุด จึงไม่เปิดรอบใหม่
+STOP_SETTLE_SEC = 5
+
 # A pain report this soon after a session ends is about that session: it is what
 # the after-session check-in collects.
 # [TH] รายงานอาการที่มาภายในเวลานี้หลังรอบจบ ถือเป็นของรอบนั้น ซึ่งคือสิ่งที่การถามอาการหลังจบรอบเก็บ
@@ -57,6 +62,10 @@ class SessionService:
         self._now = now
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceState] = {}
+        # Set once a server update is about to restart the process: no new
+        # remote start or voice call is admitted after that.
+        # [TH] ตั้งเมื่อการอัปเดตกำลังจะรีสตาร์ตโปรเซส หลังจากนั้นไม่รับคำสั่งเริ่มหรือการโทรเสียงใหม่
+        self.closing = False
 
     def _device(self, device_id: str) -> DeviceState:
         dev = self._devices.get(device_id)
@@ -141,6 +150,17 @@ class SessionService:
                 if again is not None:
                     return again["id"]
             stale = db.get_open_session(device_id)
+            # The row a running heartbeat opened because this start event was
+            # late becomes this session's row instead of being closed as stale.
+            # [TH] แถวที่สัญญาณชีพ running เปิดไว้เพราะเหตุการณ์เริ่มมาช้า กลายเป็นแถวของรอบนี้ ไม่ถูกปิดทิ้ง
+            if stale is not None and stale["id"] == dev.healed_session_id:
+                dev.healed_session_id = None
+                if uid:
+                    db.set_session_uid(stale["id"], uid)
+                dev.clear_pending_start()
+                dev.consume_start_origin()
+                dev.heartbeat("running", elapsed_sec, reps, target=dev.live_target)
+                return stale["id"]
             if stale is not None:
                 # power-glitch recovery: close stale session with last-known numbers
                 # [TH] กู้จากไฟกระตุก: ปิดเซสชันค้างด้วยตัวเลขล่าสุดที่รู้
@@ -161,32 +181,40 @@ class SessionService:
             dev.heartbeat("running", elapsed_sec, reps, target=dev.live_target)
             return session_id
 
-        dev.heartbeat("idle", elapsed_sec, reps, target=dev.live_target)
-        # A stop stays fetchable until this transition confirms that the device
-        # acted. This makes one lost command response harmless.
-        # [TH] คำสั่งหยุดจะยังถูกส่งซ้ำจนกว่าเหตุการณ์นี้ยืนยันว่าเครื่องทำตามแล้ว
-        dev.clear_pending_command("stop")
-        # a start cannot be in flight across a completed session
-        dev.clear_start_in_flight()
+        open_session = db.get_open_session(device_id)
+        named = db.get_session_by_uid(device_id, uid) if uid else None
+        # A stopped event for an older session than the open one is history: it
+        # closes its own row but must not touch the live counters or the newer
+        # session's pending stop, or that stop would never reach the device.
+        # [TH] เหตุการณ์ stopped ของรอบที่เก่ากว่ารอบที่เปิดอยู่เป็นประวัติ ปิดได้แค่แถวของตัวเอง
+        #      ห้ามแตะตัวเลขสดหรือคำสั่งหยุดที่ค้างของรอบใหม่ ไม่อย่างนั้นคำสั่งหยุดจะไม่ถึงเครื่อง
+        stale_event = bool(
+            uid and open_session is not None and open_session["uid"] and open_session["uid"] != uid
+        )
+        if not stale_event:
+            dev.heartbeat("idle", elapsed_sec, reps, target=dev.live_target)
+            dev.stopped_at = self._now()
+            # A stop stays fetchable until this transition confirms that the device
+            # acted. This makes one lost command response harmless.
+            # [TH] คำสั่งหยุดจะยังถูกส่งซ้ำจนกว่าเหตุการณ์นี้ยืนยันว่าเครื่องทำตามแล้ว
+            dev.clear_pending_command("stop")
+            # a start cannot be in flight across a completed session
+            dev.clear_start_in_flight()
+            dev.healed_session_id = None
         # A stopped event that names its session closes that one and nothing else.
         # Closing "the newest open one" let a late stop for an old session end the
         # session that had started after it, with the old one's numbers.
         # [TH] เหตุการณ์ stopped ที่ระบุหมายเลขรอบจะปิดเฉพาะรอบนั้น ไม่ใช่ "รอบล่าสุดที่เปิดอยู่"
         #      ซึ่งเคยทำให้คำสั่งหยุดที่มาช้าของรอบเก่าไปปิดรอบที่เริ่มทีหลังด้วยตัวเลขของรอบเก่า
-        if uid:
-            named = db.get_session_by_uid(device_id, uid)
-            if named is not None:
-                if named["ended_at"] is None:
-                    db.close_session(named["id"], self._iso_now(), elapsed_sec, reps)
-                return named["id"]
-        open_session = db.get_open_session(device_id)
-        if open_session is None:
+        if named is not None:
+            if named["ended_at"] is None:
+                db.close_session(named["id"], self._iso_now(), elapsed_sec, reps)
+            return named["id"]
+        if open_session is None or stale_event:
             return None
         # A stop that names a session the server never saw is not for the open one,
         # unless that one carries no uid (a pre-uid device, or a healed row).
         # [TH] stop ที่ระบุรอบที่เซิร์ฟเวอร์ไม่รู้จัก ไม่ใช่ของรอบที่เปิดอยู่ ยกเว้นรอบนั้นไม่มี uid
-        if uid and open_session["uid"]:
-            return None
         db.close_session(open_session["id"], self._iso_now(), elapsed_sec, reps)
         return open_session["id"]
 
@@ -272,6 +300,19 @@ class SessionService:
         prev_elapsed = dev.live_elapsed_sec
         prev_reps = dev.live_reps
         dev.heartbeat(state, elapsed_sec, reps, target=target)
+        if state == "running":
+            # heal: the device is running but its started event never arrived.
+            # Without a row the server said idle, refused STOP, and let an update
+            # restart it mid-session. The late started event adopts this row.
+            # [TH] เยียวยา: เครื่องกำลังทำงานแต่เหตุการณ์ started ไม่มาถึง ถ้าไม่มีแถว เซิร์ฟเวอร์จะบอกว่าว่าง
+            #      ปฏิเสธคำสั่งหยุด และยอมให้อัปเดตรีสตาร์ตกลางรอบ เหตุการณ์ started ที่มาช้าจะรับแถวนี้ไปใช้
+            settled = dev.stopped_at is None or self._now() - dev.stopped_at > STOP_SETTLE_SEC
+            if settled and db.get_open_session(device_id) is None:
+                started = datetime.fromtimestamp(
+                    self._now() - max(elapsed_sec, 0), tz=timezone.utc
+                ).isoformat()
+                origin = "app" if dev.start_in_flight() else "device"
+                dev.healed_session_id = db.create_session(started, origin, device_id)
         if state == "idle":
             # heal: device idle but a session is still open (lost 'stopped' event)
             # [TH] เยียวยา: อุปกรณ์ว่างแต่ยังมีเซสชันเปิดค้าง (เหตุการณ์ 'stopped' หาย) จึงปิดให้
@@ -298,6 +339,8 @@ class SessionService:
         #      ผู้ช่วยเสียงใช้ฟังก์ชันเดียวกันด้วย command="voice_start"
         self._auto_close_if_silent(device_id)
         dev = self._device(device_id)
+        if self.closing:
+            raise ConflictError("server is restarting for an update")
         if db.get_open_session(device_id) is not None:
             raise ConflictError("session already running")
         if dev.start_pending():

@@ -378,3 +378,79 @@ def test_checkin_without_a_recent_session_claims_no_exercise():
     assert "ออกกำลังกายเสร็จ" not in message
     assert "ปวดเข่าระดับเท่าไหร่" in message
     assert "12 รอบ" in voice.checkin_message({"reps": 12, "minutes": 10})
+
+
+def test_stop_word_is_queued_before_the_reply_audio_goes_out(clock, monkeypatch):
+    monkeypatch.setattr(voice, "OUT_LEAD_SEC", 0.1)
+    one_second = b"\x00\x00" * voice.OUT_RATE
+    svc = SessionService(now=clock)
+    svc.handle_event("started", 0, 0, "d1", uid="u1")
+    queued_at = []
+    real_stop = svc.queue_stop
+
+    def stop(device_id):
+        queued_at.append(time.monotonic())
+        real_stop(device_id)
+
+    monkeypatch.setattr(svc, "queue_stop", stop)
+    session = FakeSession(
+        [
+            [
+                msg(data=one_second),
+                msg(server_content=content(input_transcription=NS(text="หยุด"))),
+                msg(server_content=content(turn_complete=True)),
+            ]
+        ]
+    )
+
+    @asynccontextmanager
+    async def connect():
+        yield session
+
+    client = TestClient(create_app(service=svc, voice_connect=connect))
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        ws.receive_json()
+        began = time.monotonic()
+        read_until_turn_complete(ws)
+        ws.send_text('{"type": "end"}')
+    # the audio takes ~0.9 s to pace out; the stop must not wait for it
+    assert queued_at and queued_at[0] - began < 0.3
+
+
+def test_uvicorn_log_lines_lose_their_query_string():
+    import logging
+
+    from app.main import QueryRedactor
+
+    record = logging.LogRecord(
+        "uvicorn.access", logging.INFO, "", 0, '%s - "%s %s"', ("1.2.3.4", "GET", "/api/voice?token=s3cret"), None
+    )
+    QueryRedactor().filter(record)
+    assert "s3cret" not in record.getMessage()
+
+
+def test_a_silent_old_conversation_is_taken_over_not_refused(clock, monkeypatch):
+    class Stale:
+        closed = False
+
+        async def close(self):
+            self.closed = True
+
+    stale = Stale()
+    monkeypatch.setattr(voice, "_open", {"d1"})
+    monkeypatch.setattr(voice, "_holder", {"d1": stale})
+    monkeypatch.setattr(voice, "_last_rx", {"d1": time.monotonic() - 60})
+    client = make_client(clock, FakeSession([]))
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        assert ws.receive_json() == {"type": "ready"}
+        ws.send_text('{"type": "end"}')
+    assert stale.closed
+
+
+def test_a_live_old_conversation_still_gets_busy(clock, monkeypatch):
+    monkeypatch.setattr(voice, "_open", {"d1"})
+    monkeypatch.setattr(voice, "_holder", {"d1": object()})
+    monkeypatch.setattr(voice, "_last_rx", {"d1": time.monotonic()})
+    client = make_client(clock, FakeSession([]))
+    with client.websocket_connect("/api/voice?deviceId=d1") as ws:
+        assert ws.receive_json() == {"type": "error", "code": "busy"}

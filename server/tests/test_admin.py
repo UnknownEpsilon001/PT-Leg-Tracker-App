@@ -141,3 +141,21 @@ def test_no_update_while_a_voice_call_is_open(env, client, service, monkeypatch)
     assert client.post("/api/admin/update", headers=KEY).status_code == 409
     assert admin.auto_update_once(service) is None
     assert not env.exists()
+
+
+def test_a_session_started_during_the_release_lookup_cancels_the_update(
+    env, client, service, clock, monkeypatch
+):
+    def slow_lookup(fetch=True):
+        start_session(client, service, clock)  # someone starts while git fetch runs
+        return "v1.2.0"
+
+    monkeypatch.setattr(admin, "latest_release", slow_lookup)
+    assert admin.auto_update_once(service) is None
+    assert not env.exists()
+    assert service.closing is False
+
+
+def test_no_new_start_once_an_update_is_handed_over(env, client, service):
+    assert admin.auto_update_once(service) == "v1.2.0"
+    assert client.post("/api/sessions/start").status_code == 409

@@ -103,6 +103,22 @@ def busy(service) -> bool:
     return bool(voice._open) or service.busy()
 
 
+def close_and_request(service, ref: str, by: str) -> dict | None:
+    """Stop admitting new starts and voice calls, check once more that nothing
+    runs, then hand the update to the supervisor. None, with admission back
+    open, if something started during the release lookup.
+
+    [TH] หยุดรับคำสั่งเริ่มและการโทรเสียงใหม่ ตรวจอีกครั้งว่าไม่มีอะไรทำงานอยู่ แล้วส่งการอัปเดตให้ตัวควบคุม
+         ถ้ามีอะไรเริ่มระหว่างค้นหารุ่น จะคืน None และกลับมารับคำสั่งตามเดิม
+    """
+    with service._lock:
+        service.closing = True
+        if busy(service):
+            service.closing = False
+            return None
+        return request_update(ref, by)
+
+
 def pending_request() -> dict | None:
     return _read(REQUEST_FILE)
 
@@ -174,7 +190,13 @@ def update(request: Request, body: UpdateBody | None = None):
         ref = "origin/main"
     # A person asked, so a release that failed before may be tried again.
     FAILED_FILE.unlink(missing_ok=True)
-    return request_update(ref, "admin")
+    # The release lookup above can take seconds; a session that started during
+    # it is caught here, after new starts are already refused.
+    # [TH] การค้นหารุ่นด้านบนอาจใช้เวลาหลายวินาที รอบที่เริ่มระหว่างนั้นจะถูกจับได้ตรงนี้ หลังปิดรับคำสั่งเริ่มใหม่แล้ว
+    req = close_and_request(request.app.state.service, ref, "admin")
+    if req is None:
+        raise HTTPException(409, "a session or voice conversation is running; update after it ends")
+    return req
 
 
 def auto_update_once(service) -> str | None:
@@ -186,7 +208,8 @@ def auto_update_once(service) -> str | None:
         return None
     if (failed_update() or {}).get("ref") == release:
         return None
-    request_update(release, "auto")
+    if close_and_request(service, release, "auto") is None:
+        return None
     return release
 
 
