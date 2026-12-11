@@ -56,6 +56,12 @@ const router = createRouter({
       component: () => import('../views/SettingsView.vue'),
       meta: { title: 'ตั้งค่า' },
     },
+    {
+      path: '/about',
+      name: 'about',
+      component: () => import('../views/AboutView.vue'),
+      meta: { title: 'คณะผู้จัดทำ' },
+    },
   ],
 })
 

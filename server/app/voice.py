@@ -132,6 +132,7 @@ def load_knowledge(path: Path = KNOWLEDGE_PATH) -> str:
 
 
 COLLEGE_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "fang-college.txt"
+PROJECT_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "medflex-project.txt"
 
 
 def load_college(path: Path = COLLEGE_PATH) -> str:
@@ -145,8 +146,10 @@ def load_college(path: Path = COLLEGE_PATH) -> str:
         return ""
 
 
-def build_prompt(knowledge: str, college: str = "") -> str:
+def build_prompt(knowledge: str, college: str = "", project: str = "") -> str:
     text = BASE_PROMPT
+    if project:
+        text += f"\n\nข้อมูลโครงการและคณะผู้จัดทำเครื่อง Med-Flex (ใช้ตอบเมื่อถูกถามว่าใครทำ ทำไมทำ หรือที่มาของเครื่อง):\n{project}"
     if college:
         text += f"\n\nข้อมูลวิทยาลัยการอาชีพฝาง (ใช้ตอบเมื่อถูกถามเท่านั้น):\n{college}"
     if knowledge:
@@ -154,7 +157,7 @@ def build_prompt(knowledge: str, college: str = "") -> str:
     return text
 
 
-SYSTEM = build_prompt(load_knowledge(), load_college())
+SYSTEM = build_prompt(load_knowledge(), load_college(), load_college(PROJECT_PATH))
 
 THAI_DAYS = ("จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์")
 THAI_MONTHS = ("มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",

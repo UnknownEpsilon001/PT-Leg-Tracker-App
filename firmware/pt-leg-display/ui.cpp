@@ -37,6 +37,7 @@ static void hideAddKeyboard();       // defined with the add-patient form below
 static bool settingsScreenOpen();    // defined with the settings screen below
 static bool confirmScreenActive();   // defined with the confirm screen below
 static void openTimeScreen();        // defined with the date/time screen below
+static void openCreditsScreen();     // defined with the credits screen below
 static void openHistory();           // defined with the history screen below
 
 static void flushCb(lv_disp_drv_t* disp, const lv_area_t* area, lv_color_t* pixels) {
@@ -1269,6 +1270,13 @@ static void buildSettings() {
                               });
   lv_obj_set_size(btnTime, lv_pct(100), 40);
 
+  lv_obj_t* btnCredits = makeBtn(col, "คณะผู้จัดทำ", COL_SURFACE, &thai20,
+                                 [](lv_event_t*) {
+                                   hideKeyboard();
+                                   openCreditsScreen();
+                                 });
+  lv_obj_set_size(btnCredits, lv_pct(100), 40);
+
   btnReset = makeBtn(col, "คืนค่าเริ่มต้น", COL_SURFACE, &thai20,
                      [](lv_event_t*) {
                        hideKeyboard();
@@ -1455,6 +1463,94 @@ static void openTimeScreen() {
     lv_spinbox_set_value(spMin, t.tm_min);
   }
   lv_scr_load(scrTime);
+}
+
+// ------------------------------------------------------------- credits screen
+
+// Names and roles from the contest proposal form (ว-สอศ-2, 2569). Read-only, so
+// no state: the screen is built the first time it opens and kept.
+// The word "ที่ปรึกษา" is avoided on purpose: ท + ี + ่ stacks two marks above one
+// consonant, which this font cannot shape (see the Thai device UI notes).
+// [TH] ชื่อและตำแหน่งจากแบบเสนอโครงการ ว-สอศ-2 ปี 2569 หน้านี้อ่านอย่างเดียว สร้างตอนเปิดครั้งแรกแล้วเก็บไว้
+//      หลีกเลี่ยงคำว่า "ที่ปรึกษา" เพราะ ท + ี + ่ ซ้อนสองเครื่องหมายเหนือพยัญชนะตัวเดียว ฟอนต์นี้จัดรูปไม่ได้
+static lv_obj_t* scrCredits = nullptr;
+
+static void creditLine(lv_obj_t* col, const char* text, const lv_font_t* font, uint32_t color,
+                       int padTop) {
+  lv_obj_t* l = lv_label_create(col);
+  lv_obj_set_width(l, lv_pct(100));
+  lv_label_set_long_mode(l, LV_LABEL_LONG_WRAP);
+  lv_obj_set_style_text_font(l, font, 0);
+  lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+  lv_obj_set_style_pad_top(l, padTop, 0);
+  lv_label_set_text(l, text);
+}
+
+static void buildCredits() {
+  scrCredits = lv_obj_create(nullptr);
+  styleScreen(scrCredits);
+
+  lv_obj_t* bar = lv_obj_create(scrCredits);
+  lv_obj_set_size(bar, lv_pct(100), 44);
+  lv_obj_align(bar, LV_ALIGN_TOP_MID, 0, 0);
+  lv_obj_set_style_bg_color(bar, lv_color_hex(COL_SURFACE), 0);
+  lv_obj_set_style_border_width(bar, 0, 0);
+  lv_obj_set_style_radius(bar, 0, 0);
+  lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+
+  lv_obj_t* back = makeBtn(bar, LV_SYMBOL_LEFT " กลับ", COL_BG, &thai20,
+                           [](lv_event_t*) { lv_scr_load(scrSettings); });
+  lv_obj_set_size(back, 110, 34);
+  lv_obj_align(back, LV_ALIGN_LEFT_MID, -8, 0);
+
+  lv_obj_t* col = lv_obj_create(scrCredits);
+  lv_obj_set_size(col, lv_pct(100), 196);
+  lv_obj_align(col, LV_ALIGN_BOTTOM_MID, 0, 0);
+  lv_obj_set_flex_flow(col, LV_FLEX_FLOW_COLUMN);
+  lv_obj_set_style_pad_all(col, 8, 0);
+  lv_obj_set_style_bg_opa(col, LV_OPA_TRANSP, 0);
+  lv_obj_set_style_border_width(col, 0, 0);
+
+  struct Person { const char* name; const char* role; };
+  struct Group { const char* title; const Person* people; int n; };
+  static const Person team[] = {
+      {"นายคมกฤช เปไธสง", "หัวหน้าทีม"},
+      {"นายจำแลง ลุงน้อง", "ผู้ร่วมวิจัย"},
+      {"นายจิรายุ วัชรพงศ์ธาริน", "ผู้ร่วมวิจัย"},
+      {"นายปภังกร ปาวงค์", "ผู้ร่วมวิจัย"},
+  };
+  static const Person teachers[] = {
+      {"นายธนุรเวท อายุมั่น", "ครูผู้ให้คำปรึกษางานวิจัย"},
+      {"นายศุทิชัย อายุมั่น", nullptr},
+      {"นายภานุวัฒน์ ศรีกอนตา", nullptr},
+      {"นายธีรพล หีบแก้ว", nullptr},
+      {"นางสาวมณีรัตน์ ยุบลไมย์", nullptr},
+  };
+  static const Person approvers[] = {
+      {"นายจารึก ไชยวงค์", "หัวหน้างานส่งเสริมการวิจัย"},
+      {"นางสาวชวาลินี สิงห์คำ", "รองผู้อำนวยการฝ่ายยุทธศาสตร์"},
+      {"นายปัญญา ช่างงาน", "ผู้อำนวยการวิทยาลัย"},
+  };
+  static const Group groups[] = {
+      {"คณะผู้ร่วมวิจัย", team, 4},
+      {"ครูผู้ให้คำปรึกษา", teachers, 5},
+      {"ผู้รับรองโครงการ", approvers, 3},
+  };
+
+  creditLine(col, "Med-Flex Auto Smart", &thai20, COL_TEXT, 0);
+  creditLine(col, "วิทยาลัยการอาชีพฝาง", &thai14, COL_MUTED, 0);
+  for (const Group& g : groups) {
+    creditLine(col, g.title, &thai14, COL_MUTED, 12);
+    for (int i = 0; i < g.n; i++) {
+      creditLine(col, g.people[i].name, &thai20, COL_TEXT, 4);
+      if (g.people[i].role) creditLine(col, g.people[i].role, &thai14, COL_MUTED, 0);
+    }
+  }
+}
+
+static void openCreditsScreen() {
+  if (!scrCredits) buildCredits();
+  lv_scr_load(scrCredits);
 }
 
 // ---------------------------------------------------------------- data screen

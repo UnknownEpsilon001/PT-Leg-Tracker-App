@@ -236,6 +236,10 @@ async function saveTimings() {
       </span>
     </button>
 
+    <button class="row about-row" @click="router.push({ name: 'about' })">
+      <span class="row-text">คณะผู้จัดทำ</span>
+    </button>
+
     <details class="staff">
       <summary>สำหรับเจ้าหน้าที่</summary>
 

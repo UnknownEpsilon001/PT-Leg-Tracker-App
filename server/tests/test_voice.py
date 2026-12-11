@@ -603,3 +603,14 @@ def test_pain_and_stop_words_stop_the_machine():
     for w in ("หยุดก่อน", "เจ็บ", "ปวดเข่า", "โอ๊ย", "ไม่ไหวแล้ว", "it hurt", "pain"):
         assert voice.is_stop_words(w), w
     assert not voice.is_stop_words("วันนี้อากาศดี")
+
+
+def test_prompt_knows_the_team_and_the_honest_limit():
+    from app import voice
+
+    for name in ("คมกฤช เปไธสง", "ปภังกร ปาวงค์", "ธนุรเวท อายุมั่น", "จารึก ไชยวงค์"):
+        assert name in voice.SYSTEM, name
+    assert "ห้ามอ้างว่ารักษาโรคได้" in voice.SYSTEM
+    # No ID numbers, phones or addresses from the contest forms.
+    for private in ("095-0583985", "1508700077848", "khmkvch"):
+        assert private not in voice.SYSTEM
