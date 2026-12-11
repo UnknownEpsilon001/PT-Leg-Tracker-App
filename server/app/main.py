@@ -22,6 +22,7 @@ from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
 from .voice import gemini_connect, load_env
+from .warm import WarmPool
 from .voice import router as voice_router
 
 VERSION = "1.1.0"
@@ -75,7 +76,12 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     @asynccontextmanager
     async def lifespan(app: FastAPI):
         stop = start_auto_update(app.state.service)
+        warm = app.state.voice_warm
+        if warm:
+            warm.start()
         yield
+        if warm:
+            await warm.close()
         if stop:
             stop.set()
 
@@ -108,6 +114,14 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     # Tests pass a fake here so they never reach Gemini.
     # [TH] ชุดทดสอบส่งตัวปลอมมาแทน จะได้ไม่ต่อไปที่ Gemini จริง
     app.state.voice_connect = voice_connect or gemini_connect
+    # Only the real Gemini connect is kept warm, never a test fake. VOICE_WARM=0 turns it off.
+    # [TH] เปิดรอไว้เฉพาะการเชื่อมต่อ Gemini จริง ไม่ใช่ตัวปลอมของชุดทดสอบ ปิดได้ด้วย VOICE_WARM=0
+    app.state.voice_warm = (
+        WarmPool(gemini_connect)
+        if voice_connect is None and os.environ.get("VOICE_WARM", "1") != "0"
+        and os.environ.get("GEMINI_API_KEY")
+        else None
+    )
     app.include_router(device_router)
     app.include_router(app_router)
     app.include_router(pain_router)

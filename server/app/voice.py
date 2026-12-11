@@ -799,6 +799,14 @@ async def voice(ws: WebSocket, deviceId: str = "default", checkin: bool = False)
             _last_rx.pop(deviceId, None)
 
 
+async def _begin(session, service, deviceId: str, checkin: bool) -> None:
+    """The first thing the assistant is told: the check-in task or the greeting cue."""
+    if checkin:
+        await _start_checkin(session, service, deviceId)
+    elif greeting_message():
+        await session.send_realtime_input(text=greeting_message())
+
+
 async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None:
     service = ws.app.state.service
     try:
@@ -812,19 +820,33 @@ async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None
         #      ถ้า Gemini ล้มเหลวก็ยังจบด้วยข้อผิดพลาด ai_unavailable ด้านล่างตามเดิม
         await ws.send_json({"type": "ready"})
         t0 = time.monotonic()
-        connection = ws.app.state.voice_connect()
-        # A hung handshake must not hold the slot either.
-        # [TH] การเชื่อมต่อที่ค้างก็ต้องไม่กินช่องบทสนทนาเช่นกัน
-        session = await asyncio.wait_for(connection.__aenter__(), CONNECT_TIMEOUT_SEC)
+        # A session opened ahead of time (app/warm.py) skips the connect. If it
+        # turns out dead, fall back to a fresh connect: slower, never an error.
+        # [TH] เซสชันที่เปิดรอไว้ก่อน (app/warm.py) ข้ามขั้นเชื่อมต่อ ถ้าใช้ไม่ได้ก็เชื่อมต่อใหม่ ช้าลงแต่ไม่ error
+        session = release = connection = None
+        warm = getattr(ws.app.state, "voice_warm", None)
+        taken = await warm.take() if warm else None
+        if taken:
+            session, release = taken
+            try:
+                await _begin(session, service, deviceId, checkin)
+            except Exception as exc:
+                log.warning("[VOICE] %s warm session failed (%s), connecting fresh", deviceId, exc)
+                release()
+                session = release = None
+        if session is None:
+            connection = ws.app.state.voice_connect()
+            # A hung handshake must not hold the slot either.
+            # [TH] การเชื่อมต่อที่ค้างก็ต้องไม่กินช่องบทสนทนาเช่นกัน
+            session = await asyncio.wait_for(connection.__aenter__(), CONNECT_TIMEOUT_SEC)
         try:
             log.info(
-                "[VOICE] %s conversation open%s, Gemini connect %.2f s",
+                "[VOICE] %s conversation open%s, Gemini connect %.2f s (%s)",
                 deviceId, " (check-in)" if checkin else "", time.monotonic() - t0,
+                "warm" if release else "cold",
             )
-            if checkin:
-                await _start_checkin(session, service, deviceId)
-            elif greeting_message():
-                await session.send_realtime_input(text=greeting_message())
+            if connection:
+                await _begin(session, service, deviceId, checkin)
             tasks = [
                 asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),
@@ -840,7 +862,10 @@ async def _converse(ws: WebSocket, deviceId: str, checkin: bool = False) -> None
                 if exc is not None and not isinstance(exc, WebSocketDisconnect):
                     raise exc
         finally:
-            await connection.__aexit__(None, None, None)
+            if release:
+                release()
+            else:
+                await connection.__aexit__(None, None, None)
     except WebSocketDisconnect:
         pass
     except Exception as exc:

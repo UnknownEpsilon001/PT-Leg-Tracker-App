@@ -656,3 +656,68 @@ def test_idle_asks_for_goodbye_then_closes(monkeypatch):
     assert "d1" in voice._closing
     voice._closing.discard("d1")
     assert "ขออนุญาตจบบทสนทนา" in voice.SYSTEM
+
+
+def test_converse_uses_the_warm_session_and_falls_back_when_it_fails():
+    """A warm session saves the connect; one that dies on first use costs only time."""
+    import asyncio
+
+    from app import voice
+
+    class FakeWS:
+        def __init__(self):
+            self.sent = []
+            self.app = type("A", (), {"state": type("S", (), {})()})()
+            self.app.state.service = None
+            self.msgs = [{"type": "websocket.disconnect"}]
+
+        async def send_json(self, m):
+            self.sent.append(m)
+
+        async def receive(self):
+            await asyncio.sleep(0)
+            return self.msgs[0]
+
+        async def close(self):
+            pass
+
+    opened = []
+
+    class Cold:
+        async def __aenter__(self):
+            opened.append("cold")
+            return type("Sess", (), {"send_realtime_input": lambda s, **k: asyncio.sleep(0)})()
+
+        async def __aexit__(self, *a):
+            opened.append("cold-closed")
+
+    class Pool:
+        def __init__(self, session):
+            self.session = session
+            self.released = False
+
+        async def take(self):
+            return self.session, lambda: setattr(self, "released", True)
+
+    class Bad:
+        async def send_realtime_input(self, **k):
+            raise RuntimeError("socket closed")
+
+    async def run(session):
+        ws = FakeWS()
+        ws.app.state.voice_connect = Cold
+        ws.app.state.voice_warm = Pool(session)
+        orig = voice._downlink
+
+        async def idle_down(*a, **k):
+            await asyncio.sleep(0.05)
+
+        voice._downlink = idle_down
+        try:
+            await voice._converse(ws, "dw", False)
+        finally:
+            voice._downlink = orig
+        return ws.app.state.voice_warm
+
+    pool = asyncio.run(run(Bad()))
+    assert pool.released and opened == ["cold", "cold-closed"]
