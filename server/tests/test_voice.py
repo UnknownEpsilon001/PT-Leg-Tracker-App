@@ -232,7 +232,7 @@ def test_stop_words_match_sound_alikes_and_spaced_text():
 def test_stop_tool_cancels_unfetched_voice_start(clock):
     svc = SessionService(now=clock)
     svc.queue_start("d1", command="voice_start")
-    assert voice.run_tool(svc, "d1", "stop_session", {}) == {"ok": True}
+    assert voice.run_tool(svc, "d1", "stop_session", {})["ok"] is True
     assert svc.poll_command("d1")["command"] is None
 
 
@@ -578,3 +578,28 @@ def test_empty_greeting_setting_turns_it_off(clock, monkeypatch):
         ws.receive_json()
         ws.send_text('{"type": "end"}')
     assert session.texts == []
+
+
+def test_bangkok_time_is_thai_and_buddhist_year():
+    from datetime import datetime, timezone
+    from app import voice
+
+    # 2026-12-11 07:05 UTC is 14:05 in Bangkok, a Friday.
+    text = voice.bangkok_now_text(datetime(2026, 12, 11, 7, 5, tzinfo=timezone.utc))
+    assert "วันศุกร์ที่ 11 ธันวาคม พ.ศ. 2569 เวลา 14:05" in text
+
+
+def test_time_tool_and_college_facts_reach_the_model(clock):
+    from app import voice
+
+    assert "get_current_time" in str(voice.TOOLS)
+    assert voice.run_tool(None, "d", "get_current_time", {})["now"].startswith("วัน")
+    assert "วิทยาลัยการอาชีพฝาง" in voice.SYSTEM and "210 ไร่" in voice.SYSTEM
+
+
+def test_pain_and_stop_words_stop_the_machine():
+    from app import voice
+
+    for w in ("หยุดก่อน", "เจ็บ", "ปวดเข่า", "โอ๊ย", "ไม่ไหวแล้ว", "it hurt", "pain"):
+        assert voice.is_stop_words(w), w
+    assert not voice.is_stop_words("วันนี้อากาศดี")

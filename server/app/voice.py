@@ -29,6 +29,7 @@ import logging
 import os
 import time
 from contextlib import asynccontextmanager
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
@@ -89,8 +90,10 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - ห้ามแนะนำจำนวนรอบ ท่าออกกำลังกาย หรือยา และห้ามวินิจฉัยโรค
 - จำนวนรอบที่ทำแล้ว รอบเป้าหมาย และสถานะเครื่อง ต้องมาจาก get_session_status เท่านั้น
 - ก่อนเรียก request_session_start ต้องถามผู้ใช้ก่อนว่า "ให้เริ่มเลยไหมคะ" และเรียกเมื่อผู้ใช้ตอบตกลงเท่านั้น
-- ถ้าผู้ใช้บอกว่าเจ็บ ให้เรียก stop_session และ log_pain_report แล้วแนะนำให้แจ้งนักกายภาพบำบัด
+- ถ้าผู้ใช้บอกว่าเจ็บ ปวด หรือไม่ไหว ให้เรียก stop_session ทันที แล้วเรียก log_pain_report และแนะนำให้แจ้งนักกายภาพบำบัด
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
+- การหยุดของเครื่องจะลดขาลงถึงพื้นก่อนแล้วจึงหยุด เพราะขาที่ลงอยู่ปลอดภัยกว่าขาที่ค้างอยู่กลางอากาศ หลังเรียก stop_session ให้บอกสั้นๆ ว่ากำลังลดขาลงก่อนหยุดค่ะ ห้ามบอกว่าหยุดแล้วจนกว่าผู้ใช้จะบอกเอง
+- ถ้าผู้ใช้ถามเวลา วันที่ หรือวันนี้วันอะไร ให้เรียก get_current_time เท่านั้น ห้ามเดา
 - คำสั้นๆ ที่ฟังคล้าย "หยุด" เช่น จุด ยุด ฉุด ชุด หรือคำว่า พอ และ stop ให้ถือว่าสั่งหยุด และเรียก stop_session ทันที การหยุดโดยไม่จำเป็นปลอดภัยกว่าการไม่หยุด
 - หลังเรียก request_session_start ห้ามบอกว่าเครื่องกำลังทำงาน ให้บอกว่าเครื่องจะให้ผู้ใช้กดปุ่ม RUN ยืนยัน ถ้าผู้ใช้ถามสถานะ ให้เรียก get_session_status
 - เปลี่ยนได้เฉพาะจำนวนรอบเป้าหมาย 1 ถึง 99 รอบ เมื่อผู้ใช้ขอเองเท่านั้น ให้ทวนตัวเลขแล้วถามว่า "ใช่ไหมคะ" และเรียก set_rep_target เมื่อผู้ใช้ตอบยืนยันเท่านั้น
@@ -126,13 +129,47 @@ def load_knowledge(path: Path = KNOWLEDGE_PATH) -> str:
     return "\n".join(lines)
 
 
-def build_prompt(knowledge: str) -> str:
-    if not knowledge:
-        return BASE_PROMPT
-    return f"{BASE_PROMPT}\n\nความรู้เรื่องข้อเข่าเสื่อมจากแอป Med-Flex:\n{knowledge}"
+COLLEGE_PATH = Path(__file__).resolve().parents[1] / "knowledge" / "fang-college.txt"
 
 
-SYSTEM = build_prompt(load_knowledge())
+def load_college(path: Path = COLLEGE_PATH) -> str:
+    """Facts about the college the machine came from; empty if the file is missing.
+
+    [TH] ข้อมูลวิทยาลัยที่เป็นเจ้าของเครื่อง ถ้าไม่มีไฟล์จะคืนค่าว่าง
+    """
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except OSError:
+        return ""
+
+
+def build_prompt(knowledge: str, college: str = "") -> str:
+    text = BASE_PROMPT
+    if college:
+        text += f"\n\nข้อมูลวิทยาลัยการอาชีพฝาง (ใช้ตอบเมื่อถูกถามเท่านั้น):\n{college}"
+    if knowledge:
+        text += f"\n\nความรู้เรื่องข้อเข่าเสื่อมจากแอป Med-Flex:\n{knowledge}"
+    return text
+
+
+SYSTEM = build_prompt(load_knowledge(), load_college())
+
+THAI_DAYS = ("จันทร์", "อังคาร", "พุธ", "พฤหัสบดี", "ศุกร์", "เสาร์", "อาทิตย์")
+THAI_MONTHS = ("มกราคม", "กุมภาพันธ์", "มีนาคม", "เมษายน", "พฤษภาคม", "มิถุนายน",
+               "กรกฎาคม", "สิงหาคม", "กันยายน", "ตุลาคม", "พฤศจิกายน", "ธันวาคม")
+
+
+def bangkok_now_text(now: datetime | None = None) -> str:
+    """Date and time in Bangkok, in Thai, Buddhist year. Thailand has no daylight
+    saving, so a fixed UTC+7 is exact.
+
+    [TH] วันเวลาตามเวลากรุงเทพฯ เป็นภาษาไทย ปี พ.ศ. ประเทศไทยไม่มีเวลาออมแสง จึงใช้ UTC+7 คงที่ได้ตรง
+    """
+    t = (now or datetime.now(timezone.utc)).astimezone(timezone(timedelta(hours=7)))
+    return (
+        f"วัน{THAI_DAYS[t.weekday()]}ที่ {t.day} {THAI_MONTHS[t.month - 1]} พ.ศ. {t.year + 543} "
+        f"เวลา {t.hour:02d}:{t.minute:02d} น. (เวลาประเทศไทย)"
+    )
 
 TOOLS = [
     {
@@ -143,6 +180,10 @@ TOOLS = [
         "name": "request_session_start",
         "description": "Ask the machine to start a session. The machine asks the patient"
         " to confirm on its panel or counts down first. Only after the patient agreed.",
+    },
+    {
+        "name": "get_current_time",
+        "description": "Current date and time in Thailand (Bangkok). Use for any question about the time or date.",
     },
     {
         "name": "stop_session",
@@ -230,7 +271,12 @@ def env_report(path: Path = Path(__file__).resolve().parent.parent / ".env") -> 
 # [TH] คำที่หยุดเครื่องทันทีจากข้อความถอดเสียง ไม่ต้องรอโมเดลตัดสินใจ ทดสอบกับบอร์ดแล้ว "หยุด" ถูกถอดเป็น "จุด"
 #      และโมเดลตอบว่าเครื่องกำลังทำงานแทนที่จะหยุด การหยุดโดยไม่จำเป็นไม่เป็นอันตราย แต่การไม่หยุดเป็นอันตราย
 #      เทียบหลังลบช่องว่างออก
-STOP_WORDS = ("หยุด", "ยุด", "จุด", "stop", "พอแล้ว", "พอก่อน", "แค่นี้")
+STOP_WORDS = (
+    "หยุด", "ยุด", "จุด", "stop", "พอแล้ว", "พอก่อน", "แค่นี้",
+    # Pain or distress also stops, and the machine lowers the leg first.
+    # [TH] เจ็บหรือไม่ไหวก็หยุดเหมือนกัน และเครื่องจะลดขาลงก่อน
+    "เจ็บ", "ปวด", "โอ๊ย", "โอย", "ไม่ไหว", "ช่วยด้วย", "hurt", "pain",
+)
 
 
 def is_stop_words(text: str) -> bool:
@@ -268,9 +314,11 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
                 return {"ok": False, "reason": START_BLOCKS.get(block, block)}
             service.queue_start(device_id, command="voice_start")
             return {"ok": True, "note": "machine is asking the patient to confirm"}
+        if name == "get_current_time":
+            return {"ok": True, "now": bangkok_now_text()}
         if name == "stop_session":
             service.queue_stop(device_id)
-            return {"ok": True}
+            return {"ok": True, "note": "the machine lowers the leg to the floor first, then stops"}
         if name == "log_pain_report":
             level = args.get("level")
             service.report_pain(
@@ -361,7 +409,7 @@ async def gemini_connect():
         )
     config = types.LiveConnectConfig(
         response_modalities=["AUDIO"],
-        system_instruction=SYSTEM,
+        system_instruction=f"{SYSTEM}\n\nตอนนี้คือ {bangkok_now_text()}",
         tools=[types.Tool(function_declarations=TOOLS)],
         # Pinned to Thai: auto-detect read short greetings as Vietnamese.
         # No adaptation phrases: biased to "Med-Flex", the log wrote a spoken
