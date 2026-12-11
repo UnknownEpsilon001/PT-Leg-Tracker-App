@@ -368,7 +368,6 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
         del buf[:n]
         if rec_in:
             rec_in.write(chunk)
-        livetap.publish(device_id, "in", chunk)
         if highpass:
             chunk = highpass.process(chunk)
         if denoise:
@@ -401,6 +400,9 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str) -> 
             return
         _last_rx[device_id] = time.monotonic()
         if msg.get("bytes"):
+            # Straight to a live listener, before the 100 ms batching below.
+            # [TH] ส่งให้ผู้ฟังสดทันที ก่อนรวมเป็นก้อน 100 ms ด้านล่าง
+            livetap.publish(device_id, "in", msg["bytes"])
             buf += msg["bytes"]
             while len(buf) >= IN_CHUNK_BYTES:
                 await flush(IN_CHUNK_BYTES)

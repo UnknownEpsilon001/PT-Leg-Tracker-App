@@ -507,7 +507,7 @@ def test_admin_can_listen_live_and_others_cannot(clock, monkeypatch):
         ) as tap:
             assert tap.receive_json() == {"type": "format", "rate": 16000, "stream": "in"}
             board.send_bytes(b"\x07\x00" * 1700)  # one 100 ms chunk plus change
-            assert tap.receive_bytes() == b"\x07\x00" * 1600
+            assert tap.receive_bytes() == b"\x07\x00" * 1700  # as received, unbatched
         board.send_text('{"type": "end"}')
 
 

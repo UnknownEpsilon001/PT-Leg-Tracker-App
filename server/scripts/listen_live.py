@@ -31,6 +31,7 @@ import numpy as np
 import sounddevice as sd
 import websockets
 
+MAX_BEHIND = 0.35  # seconds of audio allowed to queue before skipping ahead
 STREAMS = {"raw": "in", "clean": "sent", "ai": "out"}
 state = {"hear": "raw", "level": {}, "last": {}}
 
@@ -71,12 +72,23 @@ async def follow(url: str, headers: dict, name: str, gain: float) -> None:
                 async for msg in ws:
                     if isinstance(msg, str):
                         rate = json.loads(msg).get("rate", 16000)
-                        out = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16")
+                        out = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16", latency="low")
                         out.start()
+                        play_end, bps = 0.0, rate * 2
                         continue
                     state["level"][name] = measure(msg)
                     state["last"][name] = time.monotonic()
                     if out is not None and state["hear"] == name:
+                        # The board sends what it recorded while connecting faster than real
+                        # time. Playing all of it in order would keep this PC that far behind
+                        # for the whole talk, so skip ahead when more than MAX_BEHIND is queued.
+                        # [TH] บอร์ดส่งเสียงที่อัดไว้ระหว่างต่อเน็ตมาเร็วกว่าเวลาจริง ถ้าเล่นทั้งหมดจะช้าไปตลอดทั้งการคุย จึงข้ามเมื่อค้างมากเกินไป
+                        now = time.monotonic()
+                        play_end = max(play_end, now)
+                        if play_end - now > MAX_BEHIND:
+                            state["skipped"] = state.get("skipped", 0) + len(msg) / bps
+                            continue
+                        play_end += len(msg) / bps
                         data = msg
                         if gain != 1.0:
                             pcm = np.frombuffer(msg, dtype=np.int16).astype(np.float32) * gain
@@ -102,7 +114,9 @@ async def screen() -> None:
                 parts.append(f"{mark}{label} {lv[0]:5.0f} dB pk{lv[1]:4.0f} [{bar(lv[0], 10)}]")
             else:
                 parts.append(f"{mark}{label}   (quiet){' ' * 20}")
-        sys.stdout.write("\r" + " | ".join(parts) + "  ")
+        skipped = state.get("skipped", 0)
+        tail = f" skipped {skipped:.1f}s" if skipped else ""
+        sys.stdout.write("\r" + " | ".join(parts) + tail + "  ")
         sys.stdout.flush()
         await asyncio.sleep(0.1)
 
