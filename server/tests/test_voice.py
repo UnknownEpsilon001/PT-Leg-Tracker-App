@@ -567,7 +567,7 @@ def test_assistant_greets_when_the_conversation_opens(clock, monkeypatch):
         assert ws.receive_json() == {"type": "ready"}
         ws.send_text('{"type": "end"}')
     assert len(session.texts) == 1 and "น้องเมดเฟล็กซ์มาแล้วค่ะ" in session.texts[0]
-    assert "ข้อความจากระบบ" in session.texts[0]
+    assert session.texts[0].startswith("(ผู้ใช้เพิ่งปลุกคุณ)")
 
 
 def test_empty_greeting_setting_turns_it_off(clock, monkeypatch):
