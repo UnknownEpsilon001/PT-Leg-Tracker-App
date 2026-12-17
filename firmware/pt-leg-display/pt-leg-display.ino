@@ -68,6 +68,8 @@ static uint32_t uiElapsed = 0;
 static uint16_t uiReps = 0;
 static uint16_t uiTarget = 0;
 static bool uiWifi = false, uiServer = false;
+static LinkVoice uiVoice = LinkVoice::Idle;
+static bool mainDirty = true;
 
 // Last settings the controller told us about; the settings screen pre-fills from
 // this. Seeded with the documented defaults rather than left zeroed: a zeroed
@@ -93,6 +95,8 @@ static bool gLinkUp = false;
 //      ถ้าอ่านได้ให้ยึดการ์ด ถ้าไม่ได้ให้ยึดค่าจากคอนโทรลเลอร์
 static bool gCardSettings = false;
 static bool gReconciled = false;  // the first controller reply has been handled
+#include "network_sync.h"
+static NetworkSync networkSync;
 
 // Was a card in the slot at the previous SD tick? Only the absent-to-present
 // edge means "somebody put a card in", which is the moment the settings on it
@@ -133,11 +137,15 @@ static String gRunName;
 // [TH] ค่าจากการ์ดจะถูกส่งให้คอนโทรลเลอร์ทันทีที่รู้ค่า เพราะการ์ดคือค่าหลักเสมอ
 //      ไม่ว่าจะอ่านได้ตอนบูตหรืออ่านได้ทีหลัง
 static void pushSettingsToController(const DeviceSettings& s) {
-  LinkSettings ls;
-  ls.ssid = s.wifiSsid; ls.pass = s.wifiPass; ls.server = s.serverUrl; ls.code = s.deviceCode;
-  ls.maxTravel = s.maxTravelSec; ls.lift = s.liftSec; ls.lower = s.lowerSec;
-  ls.hold = s.holdSec; ls.rest = s.restSec; ls.target = s.targetReps;
-  gLink.sendSettings(ls);
+  networkSync.saved(millis());
+  gLink.sendSettings({s.wifiSsid, s.wifiPass, s.serverUrl, s.deviceCode,
+                      s.maxTravelSec, s.liftSec, s.lowerSec, s.holdSec, s.restSec, s.targetReps});
+}
+
+static void retryNetworkSettings(uint32_t now) {
+  if (!networkSync.retry(now, gLinkUp, uiRunning || uiJog)) return;
+  gLink.sendSettings({gLast.wifiSsid, gLast.wifiPass, gLast.serverUrl, gLast.deviceCode}, true);
+  Serial.println("settings: retrying unconfirmed network settings");
 }
 
 static void onOpenSettings() {
@@ -195,19 +203,11 @@ static void dataSetActive(int i) {
 static void onSaveFromUi(const DeviceSettings& s) {
   gLast = s;
   audioSetEnabled(s.soundOn);  // takes effect now, not on the next boot — มีผลทันที ไม่ต้องรอเปิดเครื่องใหม่
-  LinkSettings ls;
-  ls.ssid = s.wifiSsid; ls.pass = s.wifiPass; ls.server = s.serverUrl; ls.code = s.deviceCode;
-  ls.maxTravel = s.maxTravelSec; ls.lift = s.liftSec; ls.lower = s.lowerSec;
-  ls.hold = s.holdSec; ls.rest = s.restSec; ls.target = s.targetReps;
-  gLink.sendSettings(ls);
+  pushSettingsToController(s);
   uiSetDeviceCode(s.deviceCode.c_str());
 
-  // The controller gets the values either way; the card is best-effort. Settings
-  // are never silently dropped, so a failed card write is reported, not hidden.
-  // [TH] คอนโทรลเลอร์ได้รับค่าเสมอ ส่วนการ์ดเขียนได้ก็ดี ไม่ได้ก็ไม่เป็นไร
-  //      แต่ต้องไม่เงียบ ถ้าเขียนการ์ดไม่สำเร็จต้องบอกผู้ใช้
   bool toCard = settingsFileSave(s);
-  Serial.printf("settings saved: controller yes, card %s\n", toCard ? "yes" : "no");
+  Serial.printf("settings: controller confirmation pending, card %s\n", toCard ? "written" : "not written");
   uiReportSettingsSaved(toCard, storeCardPresent());
 }
 
@@ -223,7 +223,7 @@ static void onLinkSettingsReply(const LinkSettings& s) {
     pushSettingsToController(gLast);
     Serial.println("settings: pushed the card's values to the controller");
     gSettingsKnown = true;
-    uiSetSettingsKnown(true);
+    uiSetSettingsKnown(true, &gLast);
     return;
   }
 
@@ -234,6 +234,11 @@ static void onLinkSettingsReply(const LinkSettings& s) {
   // [TH] กำหนดค่าทีละฟิลด์ ไม่ใช่ทั้งโครงสร้าง ค่า soundOn จงใจไม่มีใน LinkSettings
   //      จึงรอดมาได้เพราะไม่มีอะไรตรงนี้เขียนทับ
   //      ถ้าเขียนใหม่เป็น gLast = built ค่าเสียงที่ผู้ใช้ตั้งไว้จะถูกล้างทุกครั้งที่คอนโทรลเลอร์เชื่อมต่อใหม่
+  if (!networkSync.accept(gLast, s)) {
+    // A stale reply must not roll back the timing fields saved alongside Wi-Fi.
+    Serial.println("settings: waiting for latest network echo");
+    return;
+  }
   gLast.wifiSsid = s.ssid; gLast.wifiPass = s.pass; gLast.serverUrl = s.server;
   gLast.deviceCode = s.code;
   // The absent-field conventions are consumed here too, not just on the
@@ -259,9 +264,9 @@ static void onLinkSettingsReply(const LinkSettings& s) {
   gLast.holdSec = s.hold ? s.hold : gLast.holdSec;
   gLast.restSec = s.rest ? s.rest : gLast.restSec;
   gLast.targetReps = s.target == LINK_TARGET_ABSENT ? gLast.targetReps : s.target;
-  uiSetDeviceCode(s.code.c_str());
+  uiSetDeviceCode(gLast.deviceCode.c_str());
   gSettingsKnown = true;
-  uiSetSettingsKnown(true);  // the controller's real values are on screen now
+  uiSetSettingsKnown(true, &gLast);  // the controller's real values are on screen now
 
   // A card with no file seeds itself from the machine's current configuration,
   // so a blank card put into a configured machine does not blank it.
@@ -387,6 +392,8 @@ static void onLinkState(const LinkState& s) {
     uiElapsed = s.elapsed;
     uiElapsedRxMs = now;
   }
+  mainDirty |= uiVoice != s.voice || uiPhase != (Phase)s.phase || uiWifi != s.wifi ||
+               uiServer != s.server || uiReps != s.reps || uiTarget != s.target;
   uiRunning = s.running;
 #if EVENT_PRINTS
   if ((Phase)s.phase != uiPhase)
@@ -397,6 +404,7 @@ static void onLinkState(const LinkState& s) {
   uiTarget = s.target;
   uiWifi = s.wifi;
   uiServer = s.server;
+  uiVoice = s.voice;
   uiJog = s.jog;
   uiSetClock(s.now);
 }
@@ -606,6 +614,7 @@ void setup() {
   gLink.begin(&Serial2);
 #endif
   gLink.onState = onLinkState;
+  gLink.onCaption = uiCaption;
   gLink.onSettingsReply = onLinkSettingsReply;
   gLink.onDone = onLinkDone;
   gLink.onStarted = onLinkStarted;
@@ -697,17 +706,16 @@ void loop() {
   // live. Mirrors the controller's own 2 s UART watchdog.
   // [TH] คอนโทรลเลอร์ส่งสถานะราว 4 ครั้ง/วินาที ถ้าเงียบเกิน 2.5 วินาที ถือว่าสายหลุด
   //      ค่าที่เก็บไว้ถือว่าเก่า จอต้องเลิกแสดงว่าสด สอดคล้องกับตัวเฝ้าระวัง 2 วินาทีฝั่งคอนโทรลเลอร์
-  // Signed: gLink.poll() just above stamps lastRx with a fresh millis(), which can
-  // be later than the `now` captured at the top of this iteration. Unsigned, that
-  // subtraction is ~4.29e9 and the link reads as down at the exact moment a
-  // message arrived. Only a flickering indicator here, unlike the controller's
-  // copy of this compare, which safe-stops the session.
-  // [TH] ใช้การเทียบแบบมีเครื่องหมาย เพราะ gLink.poll() ด้านบนบันทึกเวลาด้วย millis() ค่าใหม่
-  //      ซึ่งอาจช้ากว่าค่า now ที่อ่านไว้ตั้งแต่ต้นรอบ
-  //      ถ้าลบแบบไม่มีเครื่องหมายจะได้ราวสี่พันล้าน แล้วจะอ่านว่าสายหลุดในจังหวะที่เพิ่งมีข้อความเข้ามาพอดี
-  //      ที่นี่แค่ไฟสถานะกะพริบ ต่างจากฝั่งคอนโทรลเลอร์ที่การเทียบแบบเดียวกันสั่งหยุดรอบการทำงาน
-  uint32_t lastRx = gLink.lastRxMs();
-  gLinkUp = lastRx != 0 && (int32_t)(now - lastRx) < 2500;
+  // Read the clock after poll(), which may have advanced lastRx.
+  bool linkWasUp = gLinkUp;
+  gLinkUp = gLink.connectedWithin(2500);
+  if (linkWasUp && !gLinkUp) {
+    gSettingsKnown = false;
+    uiSetSettingsKnown(false);
+  } else if (!linkWasUp && gLinkUp) {
+    networkSync.reconnected(now);
+  }
+  retryNetworkSettings(now);
 #if EVENT_PRINTS
   static int lastLinkUp = -1;
   if ((int)gLinkUp != lastLinkUp) {
@@ -718,13 +726,14 @@ void loop() {
   syncLoop(now);
 
   static uint32_t lastUi = 0, lastPing = 0, lastHello = 0;
-  if (now - lastUi >= 250) {  // [TH] รีเฟรชหน้าจอ ~4 ครั้ง/วินาที
+  if (mainDirty || linkWasUp != gLinkUp || now - lastUi >= 250) {  // [TH] รีเฟรชหน้าจอ ~4 ครั้ง/วินาที
+    mainDirty = false;
     lastUi = now;
 #if LOOP_DEBUG
     uint32_t dbgTDraw = millis();
 #endif
     uiUpdateMain(uiRunning, uiPhase, uiElapsedNow(now), uiReps, uiTarget, uiWifi, uiServer, gLinkUp,
-                 uiJog);
+                 uiJog, uiVoice);
 #if LOOP_DEBUG
     dbgDrawMs = millis() - dbgTDraw;
 #endif
@@ -764,7 +773,7 @@ void loop() {
   // Re-ask for settings if the controller was not listening at our boot (it may
   // power up later, or the cable may be reconnected).
   // [TH] ถามค่าตั้งค่าซ้ำ เผื่อคอนโทรลเลอร์ยังไม่ฟังตอนจอเปิดเครื่อง (อาจเปิดทีหลังหรือเสียบสายใหม่)
-  if (!gSettingsKnown && now - lastHello >= 3000) {
+  if (!gSettingsKnown && ((!linkWasUp && gLinkUp) || now - lastHello >= (gLinkUp ? 1000u : 3000u))) {
     lastHello = now;
     gLink.sendHello();
   }
@@ -879,18 +888,10 @@ void loop() {
         (unsigned long)gLink.rxTrimmed, (unsigned long)gLink.rxCrcBad,
         (unsigned long)gLink.rxNoCrc, (unsigned long)gLink.rxDupes,
         (unsigned long)gLink.txRetries, (unsigned long)gLink.txDropped);
-    // Printed as hex alongside the text: a line that looks plausible on screen
-    // can still carry a flipped bit, and only the byte values show it.
-    // [TH] พิมพ์ทั้งข้อความและค่าฐานสิบหก บรรทัดที่ดูเหมือนปกติอาจมีบิตเพี้ยนอยู่
-    //      ซึ่งเห็นได้จากค่าไบต์เท่านั้น
-    if (gLink.rxLastBad.length()) {
-      Serial.printf("[loop %lu] badline text=[%s]\n", (unsigned long)dbgWindowMs,
-                    gLink.rxLastBad.c_str());
-      Serial.printf("[loop %lu] badline hex=", (unsigned long)dbgWindowMs);
-      for (size_t i = 0; i < gLink.rxLastBad.length() && i < 48; i++)
-        Serial.printf("%02X ", (uint8_t)gLink.rxLastBad[i]);
-      Serial.println();
-      gLink.rxLastBad = "";
+    if (gLink.rxLastBadLen) {
+      Serial.printf("[loop %lu] rejected frame bytes=%u\n",
+                    (unsigned long)dbgWindowMs, (unsigned)gLink.rxLastBadLen);
+      gLink.rxLastBadLen = 0;
     }
     dbgFrames = 0;
     dbgMaxGapMs = 0;

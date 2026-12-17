@@ -5,18 +5,19 @@
 // การสื่อสารกับเซิร์ฟเวอร์ผ่าน WiFi/HTTP: ดึงคำสั่ง ส่งเหตุการณ์ และส่งสัญญาณชีพ
 // Server networking over WiFi/HTTP: poll commands, push events, send heartbeats.
 
-void netBegin(const DeviceSettings& s);      // starts Wi-Fi (non-blocking) — เริ่ม WiFi แบบไม่บล็อก
-void netLoop(uint32_t nowMs);                // reconnect + retry pending event — เชื่อมต่อใหม่ + ส่งเหตุการณ์ค้างซ้ำ
+void netBegin(const DeviceSettings& s);      // queues settings for the network task
+uint32_t netWifiConnection();               // 0 offline, a new ID after each Wi-Fi reconnect
 bool netWifiUp();                            // WiFi เชื่อมต่ออยู่หรือไม่
+bool netControlUp();  // server reachable and command polling still fresh
 bool netServerUp();                          // last HTTP call succeeded — คำขอ HTTP ล่าสุดสำเร็จหรือไม่
 bool netHasServer();                         // a server URL is configured — ตั้งที่อยู่เซิร์ฟเวอร์ไว้หรือไม่
-void netRadioOff();
+void netRadioOff();                         // queues radio shutdown until the next netBegin
 // Hands one SD-card session row to the net task for /api/device/session and
 // returns at once. Call again with the same uid: true once the server answered
 // 2xx, which is the only answer that lets the CYD advance its sync mark.
 // [TH] ฝากรายการรอบจากการ์ด SD ให้งานเครือข่ายส่ง แล้วคืนค่าทันที เรียกซ้ำด้วย uid เดิม จะได้ true เมื่อเซิร์ฟเวอร์ตอบ 2xx
 bool netPostSession(const String& uid, const String& whenLocal, const String& patientCode,
-                    uint32_t durationSec, uint16_t reps, bool fault);                          // Wi-Fi fully off until the next netBegin — ปิด WiFi จนกว่าจะเรียก netBegin อีกครั้ง
+                    uint32_t durationSec, uint16_t reps, bool fault);
 // Returns "start" | "stop" | "". `targetOut`, when given, receives the target the
 // server wants this device to use, or -1 when the server named none. The two ride
 // the same poll because the device already makes it once a second; a second
@@ -35,6 +36,7 @@ bool netPostSession(const String& uid, const String& whenLocal, const String& pa
 struct NetTimings {
   uint16_t liftSec, lowerSec, holdSec, restSec, maxTravelSec;
 };
+bool netPollReady();  // worker has a new result, no HTTP in loop()
 String netPollCommand(int16_t* targetOut = nullptr, NetTimings* timingsOut = nullptr);
                                              // "start" | "stop" | "" ; call at 1 s cadence
                                              // [TH] ดึงคำสั่งจากเซิร์ฟเวอร์ เรียกทุก 1 วินาที

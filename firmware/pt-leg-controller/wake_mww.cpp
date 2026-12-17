@@ -21,7 +21,8 @@
 #endif
 
 static constexpr int FEATURES = 40;
-static constexpr int MIN_SLICES_BEFORE_DETECTION = 100;  // 1 s of quiet after start or a detection
+static constexpr int MIN_SLICES_BEFORE_DETECTION = 100;  // cooldown and stop detector
+static constexpr int WAKE_WARMUP_SLICES = 25;  // 250 ms after resetting the wake frontend
 static constexpr size_t VAR_ARENA = 1024;
 
 // One streaming model and its detection state.
@@ -52,6 +53,14 @@ static Model stopModel{STOP_MODEL_NAME, STOP_MODEL, STOP_MODEL_CUTOFF, STOP_MODE
 
 const char* mwwName() { return wakeModel.name; }
 uint8_t mwwCutoff() { return wakeModel.cutoff; }
+
+bool mwwWakeNear() {
+  const Model& m = wakeModel;
+  if (!m.interp || !m.window || m.ignoreWindows < 0) return false;
+  unsigned sum = 0;
+  for (int i=0; i<m.window; ++i) sum += m.probs[i];
+  return sum * 4 >= 3u * m.cutoff * m.window;
+}
 
 static uint8_t takePeak(Model& m) {
   uint8_t p = m.peak;
@@ -95,7 +104,8 @@ static bool frontendBegin() {
 static void modelReset(Model& m) {
   if (m.vars) m.vars->ResetAll();
   memset(m.probs, 0, sizeof m.probs);
-  m.ignoreWindows = -MIN_SLICES_BEFORE_DETECTION;
+  m.ignoreWindows = &m == &wakeModel ? -WAKE_WARMUP_SLICES : -MIN_SLICES_BEFORE_DETECTION;
+  m.peak = m.probIdx = 0;
   m.strideStep = 0;
 }
 
@@ -169,6 +179,12 @@ bool mwwBegin() {
 #endif
   mwwReset();
   return true;
+}
+
+// The microphone changes owner across wake/connect/reply boundaries. Keep
+// the shared frontend and stop history continuous across that handoff.
+void mwwResetWake() {
+  if (wakeModel.interp) modelReset(wakeModel);
 }
 
 void mwwReset() {

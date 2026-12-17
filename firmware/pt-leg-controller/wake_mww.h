@@ -15,6 +15,7 @@
 
 bool mwwBegin();                                          // false if the wake model cannot load
 uint8_t mwwFeed(const int16_t* s, size_t n, uint8_t which);  // bits of the models (in `which`) that fired
+void mwwResetWake();
 void mwwReset();                                          // forget the audio so far (after a conversation)
 const char* mwwName();
 uint8_t mwwPeak();                                        // highest probability (of 255) since the last call
@@ -24,3 +25,5 @@ bool mwwStopLoaded();                                     // stop_model.h presen
 const char* mwwStopName();
 uint8_t mwwStopPeak();
 uint8_t mwwStopCutoff();
+
+bool mwwWakeNear();  // recent rolling score, used only with a second classifier

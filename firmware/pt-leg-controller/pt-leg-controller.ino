@@ -38,6 +38,7 @@
 #include "buttons.h"
 #include "panel_lamps.h"
 #include "session.h"
+#include "motion_guard.h"
 #include "net.h"
 #include "link.h"
 #include "rtc.h"
@@ -50,6 +51,7 @@
 #include <driver/gpio.h>
 
 DeviceSettings gSettings;  // ค่าตั้งค่าปัจจุบัน
+static MotionGuard motionGuard;
 SessionSM gSession;        // เครื่องสถานะของรอบการทำงาน
 Link gLink;                // ลิงก์ UART ไปยังบอร์ดจอ
 
@@ -413,7 +415,11 @@ static bool gPendingSettings = false;
 static DeviceSettings gPending;
 static bool gTargetDirty = false;
 
+static LinkSettings settingsForDisplay();
+
 static void onLinkSettings(const LinkSettings& s) {
+  // Merge a partial settings message with an earlier save waiting for idle.
+  const DeviceSettings& baseline = gPendingSettings ? gPending : gSettings;
   DeviceSettings d;
   // Carried forward, not taken from the wire: soundOn belongs to the display and
   // is deliberately absent from LinkSettings. `d` is a local, so its scalars are
@@ -444,12 +450,12 @@ static void onLinkSettings(const LinkSettings& s) {
   //      การบีบ 0 ขึ้นไปหาขอบล่างจะเปลี่ยนการเคลื่อนที่ทั้งสองทางเป็นหนึ่งวินาทีแบบเงียบๆ
   //      แล้วบันทึกลง NVS โดยไม่มีการรายงานใดๆ
   //      target ด้านล่างใช้เจตนาเดียวกันนี้แต่ไม่ใช้กลวิธีเดียวกัน ดูที่นั่น
-  d.maxTravelSec = clampSec(s.maxTravel ? s.maxTravel : gSettings.maxTravelSec, 1, 20,
+  d.maxTravelSec = clampSec(s.maxTravel ? s.maxTravel : baseline.maxTravelSec, 1, 20,
                             "maxTravelSec");
-  d.liftSec = clampSec(s.lift ? s.lift : gSettings.liftSec, 1, d.maxTravelSec, "liftSec");
-  d.lowerSec = clampSec(s.lower ? s.lower : gSettings.lowerSec, 1, d.maxTravelSec, "lowerSec");
-  d.holdSec = clampSec(s.hold ? s.hold : gSettings.holdSec, 1, 60, "holdSec");
-  d.restSec = clampSec(s.rest ? s.rest : gSettings.restSec, 1, 60, "restSec");
+  d.liftSec = clampSec(s.lift ? s.lift : baseline.liftSec, 1, d.maxTravelSec, "liftSec");
+  d.lowerSec = clampSec(s.lower ? s.lower : baseline.lowerSec, 1, d.maxTravelSec, "lowerSec");
+  d.holdSec = clampSec(s.hold ? s.hold : baseline.holdSec, 1, 60, "holdSec");
+  d.restSec = clampSec(s.rest ? s.rest : baseline.restSec, 1, 60, "restSec");
   // Unlike the fields above, 0 is a legal target ("run until STOP"), so an
   // absent field cannot decode to 0 and fall through a falsy check the way
   // theirs do — that reading is indistinguishable from an operator who typed
@@ -462,7 +468,7 @@ static void onLinkSettings(const LinkSettings& s) {
   //      บอกสถานะนอกช่วง LINK_TARGET_ABSENT แทน ให้จัดการเหมือนกรณี "ไม่มีอยู่" ของฟิลด์อื่น
   //      คือคงค่าปัจจุบันไว้ ก่อนจะส่งเข้า clamp
   d.targetReps =
-      clampSec(s.target == LINK_TARGET_ABSENT ? gSettings.targetReps : s.target, 0, 99,
+      clampSec(s.target == LINK_TARGET_ABSENT ? baseline.targetReps : s.target, 0, 99,
                "targetReps");
   if (gSession.running()) {
     gPending = d;
@@ -479,12 +485,7 @@ static void onLinkSettings(const LinkSettings& s) {
     //      หน้าตั้งค่าจะเด้งกลับไปเป็นตัวเลขเดิมและดูเหมือนว่าบันทึกไม่สำเร็จ
     //      ผู้ใช้จะกดบันทึกตามที่เห็นบนจออีกครั้ง ซึ่งไปเขียนทับค่าที่พักไว้ด้วยค่าเก่า
     //      ค่าที่แก้ไว้จะหายไปถาวรทั้งที่ไฟล์บนการ์ดยังเก็บไว้อยู่
-    LinkSettings held;
-    held.ssid = d.wifiSsid; held.pass = d.wifiPass; held.server = d.serverUrl;
-    held.code = d.deviceCode;
-    held.maxTravel = d.maxTravelSec; held.lift = d.liftSec; held.lower = d.lowerSec;
-    held.hold = d.holdSec; held.rest = d.restSec; held.target = d.targetReps;
-    gLink.sendSettings(held);
+    gLink.sendSettings(settingsForDisplay());
     return;
   }
   // A newer save supersedes one still waiting. Both land in the same loop
@@ -545,7 +546,14 @@ static LinkSettings toLink(const DeviceSettings& d) {
 static LinkSettings currentAsLink() { return toLink(gSettings); }
 
 // [TH] เมื่อจอทักทาย (hello) ให้ส่งค่าตั้งค่าปัจจุบันกลับไป
-static void onLinkHello() { gLink.sendSettings(currentAsLink()); }
+static LinkSettings settingsForDisplay() {
+  // HELLO and live target updates must agree with a deferred settings echo.
+  LinkSettings reply = gPendingSettings ? toLink(gPending) : currentAsLink();
+  if (gTargetDirty) reply.target = gSettings.targetReps;
+  return reply;
+}
+
+static void onLinkHello() { gLink.sendSettings(settingsForDisplay()); }
 
 // A live target change from the CYD. Applied at once, including mid-session, and
 // remembered so the next NVS write carries it — the settings path is deferred
@@ -583,7 +591,7 @@ static void onLinkSets(uint16_t reps) { gSession.setPendingTarget(millis(), reps
 //      ข้อความยืนยันที่หลงมาหรือมาช้าจึงไม่มีทางเปลี่ยนเป้าหมายหรือเริ่มรอบที่กำลังทำงานอยู่ได้
 static void onLinkConfirm(bool ok) {
   uint32_t now = millis();
-  if (ok) gSession.confirmStart(now);
+  if (ok && !motionGuard.locked()) gSession.confirmStart(now);
   else gSession.cancelConfirm(now);
 }
 
@@ -698,8 +706,7 @@ static void eventsTick(uint32_t now) {
   }
 
   static bool lastLink = false;
-  uint32_t rx = gLink.lastRxMs();
-  bool link = rx != 0 && (int32_t)(now - rx) <= 2000;
+  bool link = gLink.connectedWithin(2001);
   if (first || link != lastLink) {
     lastLink = link;
     Serial.printf("[LINK] %s\n", link ? "up" : "down");
@@ -777,7 +784,6 @@ void setup() {
   actuatorBegin();  // safety first — ตัดกำลังขับก่อนเป็นอันดับแรกเพื่อความปลอดภัย
   buttonsBegin();
   panelLampsBegin();  // lamps dark before anything can drive them — ให้หลอดดับไว้ก่อนที่อะไรจะมาสั่งได้
-  rtcBegin();  // absent chip is fine: epochs just read 0 — ไม่มีชิปก็ไม่เป็นไร เวลาจะเป็น 0
   Serial.begin(115200);
   // The IDF logger is silenced for every tag, and this is a safety measure rather
   // than a tidiness one. A station that cannot associate makes the WiFi driver
@@ -808,6 +814,8 @@ void setup() {
   Serial.printf("[BUILD] controller v%s commit=%s branch=%s driver=%s built=%s reset=%d\n",
                 FW_VERSION, BUILD_COMMIT_STR, BUILD_BRANCH_STR, MOTOR_DRIVER, BUILD_TIME_STR,
                 (int)esp_reset_reason());
+  rtcBegin();
+  Serial.printf("[BOOT] RTC %s\n", rtcPresent() ? "ready" : "not responding");
   Serial.printf("[PINS] lift=%d lower=%d en=%d\n",
                 MOTOR_REVERSED ? PIN_MOT_LPWM : PIN_MOT_RPWM,
                 MOTOR_REVERSED ? PIN_MOT_RPWM : PIN_MOT_LPWM, PIN_MOT_EN);
@@ -842,12 +850,23 @@ void setup() {
                   gSettings.maxTravelSec * 1000u, gSettings.targetReps};
   actuatorSetCap(gSettings.maxTravelSec * 1000u + 500u);
   netBegin(gSettings);
+  gLink.begin(&Serial2);
+  gLink.onSettings = onLinkSettings;
+  gLink.onHello = onLinkHello;
+  gLink.onTarget = onLinkTarget;
+  gLink.onSets = onLinkSets;
+  gLink.onConfirm = onLinkConfirm;
+  gLink.onPing = onLinkPing;
+  gLink.onJogExit = onLinkJogExit;
+  gLink.onTime = onLinkTime;
+  gLink.onUpload = onLinkUpload;
+  Serial.println("[BOOT] display UART ready");
+  // Publish the real idle state before the wake models load.
+  gLink.sendState({gSession.running(), (int)gSession.phase(), 0, gSession.reps(),
+                   gSession.target(), netWifiUp(), netServerUp(), false, clockNow(), 0});
+  Serial.printf("[BOOT] first state at %lu ms\n", (unsigned long)millis());
+  Serial.println("[BOOT] starting voice");
   voiceBegin(gSettings);  // its own task on core 0 — งานแยกบนคอร์ 0
-  // UTC, no DST rule: every epoch on the wire is UTC and the CYD adds the Thai
-  // offset only when it formats a datetime for the log.
-  // [TH] ตั้งเป็น UTC ล้วน ไม่ใส่เขตเวลา เพราะเวลาที่ส่งกันเป็น UTC ทั้งหมด
-  //      ฝั่งจอค่อยบวกเวลาไทยตอนเขียนลงไฟล์
-  configTime(0, 0, "pool.ntp.org", "time.google.com");
   if (!actuatorCapTimerReady())
     Serial.println("actuator: cap timer missing, the hardware backstop is OFF");
   // Reported for the same reason and at the same point as the cap timer: both are
@@ -860,16 +879,6 @@ void setup() {
   //      จะไม่มีจังหวะไหนขยับขาได้เลย และทุกจังหวะจะวิ่งจนชนเพดานเวลาแล้วขึ้นความผิดพลาดโดยไม่มีอะไรเกิดขึ้น
   if (!actuatorPwmReady())
     Serial.println("actuator: LEDC attach failed, the motor CANNOT be driven");
-  gLink.begin(&Serial2);
-  gLink.onSettings = onLinkSettings;
-  gLink.onHello = onLinkHello;
-  gLink.onTarget = onLinkTarget;
-  gLink.onSets = onLinkSets;
-  gLink.onConfirm = onLinkConfirm;
-  gLink.onPing = onLinkPing;
-  gLink.onJogExit = onLinkJogExit;
-  gLink.onTime = onLinkTime;
-  gLink.onUpload = onLinkUpload;
   Serial.printf("pt-leg-controller %s ssid=%s server=%s code=%s cycle lift/hold/lower/rest=%u/%u/%u/%u target=%u\n",
                 FW_VERSION, gSettings.wifiSsid.c_str(), gSettings.serverUrl.c_str(),
                 gSettings.deviceCode.c_str(), gSettings.liftSec, gSettings.holdSec,
@@ -916,32 +925,13 @@ void loop() {
   // the cap had actually ended — destroying that session's duration and rep count
   // in both the server event and the card row.
   //
-  // Not while a safe-lower is running: the trip can surface in the same iteration
-  // in which a RUN press entered SafeLower, and faulting there would abort the descent
-  // the operator just asked for before the DOWN stroke had driven at all. That
-  // descent is separately bounded by its own fresh cap.
-  // [TH] เพดานเวลาจ่ายไฟต้องถูกคิดให้กับการเคลื่อนที่ที่กำลังขับเคลื่อนอยู่จริง
-  //      จึงต้องอ่านค่าก่อนที่ปุ่มจะเริ่มรอบใหม่ได้
-  //      ลูปที่ค้างนานจะทำให้ทั้งการตัดและการกด RUN ค้างมาพร้อมกัน
-  //      ถ้าอ่านหลังบล็อกปุ่ม forceFault() จะไปจบรอบที่เพิ่งเริ่มไปไม่กี่มิลลิวินาที
-  //      แล้วยอดรวมศูนย์ของรอบนั้นจะเขียนทับยอดจริงของรอบที่เพดานเวลาเป็นคนจบ
-  //      ทำลายทั้งเวลารวมและจำนวนครั้งของรอบนั้นทั้งในเหตุการณ์ฝั่งเซิร์ฟเวอร์และในแถวข้อมูลบนการ์ด
-  //      และไม่ทำระหว่างที่กำลังลดขาเพื่อหยุด เพราะการตัดอาจปรากฏในลูปรอบเดียวกับที่การกด RUN พาเข้าสถานะนั้น
-  //      การตัดสินว่าผิดพลาดตรงนั้นจะยกเลิกการลดขาที่ผู้ใช้เพิ่งสั่ง ตั้งแต่ก่อนที่จังหวะลงจะได้ขับเลย
-  //      การลดขาครั้งนั้นมีเพดานเวลาของตัวเองคุมอยู่แล้ว
-  if (actuatorTakeCapTrip()) {
+  // A drive timeout also invalidates a descent. Never restart it on a timer.
+  bool driveTrip = actuatorTakeCapTrip();
+  if (driveTrip) {
     Serial.println("actuator: energize cap cut the motor drive");
-    // Swallowed here does not mean ignored: a trip that lands mid-SafeLower is
-    // real even though forceFault() is skipped for it (see the comment above),
-    // and a start queued behind that descent must not lift the instant the
-    // descent's timer runs out — the cap may have tripped because the descent
-    // itself is in trouble.
-    // [TH] การกลืนตรงนี้ไม่ได้แปลว่าเพิกเฉย การตัดที่เกิดกลางสถานะลดขาเพื่อหยุดเป็นเรื่องจริง
-    //      แม้จะข้าม forceFault() ไปสำหรับกรณีนี้ (ดูคอมเมนต์ด้านบน)
-    //      คำสั่งเริ่มที่เข้าคิวรออยู่หลังการลดขานั้นต้องไม่ยกขึ้นทันทีที่ตัวจับเวลาของการลดขาหมดเวลา
-    //      เพราะเพดานอาจถูกชนเนื่องจากการลดขาเองกำลังมีปัญหา
-    if (gSession.phase() != Phase::SafeLower) gSession.forceFault(now);
-    else gSession.cancelQueuedStart();
+    gSession.forceFault(now);
+    motionGuard.stop(gSession, now);
+    gAutoConfirmAt = 0;
     // forceFault() is a no-op in Idle, which is where jog runs, so the cap has to
     // be enforced here: the held button must be let go before it drives again.
     // [TH] forceFault() ไม่ทำอะไรในสถานะว่าง ซึ่งเป็นที่ที่โหมดขยับเองทำงาน
@@ -957,23 +947,24 @@ void loop() {
   // Lift that a late tick has just started and never drove.
   // [TH] การเลื่อนสถานะตามเวลาทำหลังจากคิดการตัดของเพดานเวลาข้างบนแล้ว
   //      การตัดต้องถูกคิดให้กับจังหวะที่ตั้งเพดานไว้ ไม่ใช่จังหวะยกที่ tick ล่าช้าเพิ่งเริ่มโดยยังไม่เคยขับ
+  // Stop before tick can promote Rest or recovery to Lift.
+  bool cycleActive = gSession.running() || gSession.confirming();
+  bool displayLost = gLink.hasReceived() && !gLink.connectedWithin(2001);
+  bool lost = motionGuard.lostLink(cycleActive, netWifiConnection(), netControlUp(), displayLost);
+  bool voiceStop = voiceTakeStop();
+  bool stopPriority = driveTrip || lost || voiceStop;
+  if (lost || voiceStop) {
+    if (!motionGuard.locked())
+      Serial.println(voiceStop ? "[STOP] voice or monitor fault" : "[STOP] connection lost");
+    motionGuard.stop(gSession, now);
+    gAutoConfirmAt = 0;
+  }
   gSession.tick(now);
+  voiceSetRunning(gSession.running() || gSession.confirming());
 
-  // Whether a display has been heard from recently enough to trust it is there
-  // to show a confirmation on. lastRx is captured once here and reused as-is by
-  // the UART-loss safe-stop further down, instead of each calling
-  // gLink.lastRxMs() separately -- gLink.poll() runs in between the two and
-  // would otherwise let the safe-stop see a fresher value than this dispatch
-  // just acted on, in the same iteration. A board that has never heard a line
-  // from a display (lastRx == 0) reads link-down too, matching the documented
-  // standalone bench setup.
-  // [TH] ว่ามีจอที่เพิ่งได้ยินเสียงเมื่อไม่นานพอจะเชื่อว่ายังอยู่แสดงหน้ายืนยันได้หรือไม่
-  //      จับค่า lastRx ครั้งเดียวตรงนี้แล้วใช้ค่าเดิมซ้ำที่ตัวสั่งหยุดปลอดภัยตอนลิงก์หลุดด้านล่าง
-  //      แทนที่จะเรียก gLink.lastRxMs() แยกอีกครั้ง เพราะ gLink.poll() ทำงานคั่นอยู่ระหว่างสองจุดนี้
-  //      ถ้าไม่ทำแบบนี้ตัวสั่งหยุดปลอดภัยจะเห็นค่าที่สดกว่าที่จุดจ่ายงานนี้เพิ่งใช้ไปในลูปรอบเดียวกัน
-  //      บอร์ดที่ไม่เคยได้ยินสายจากจอเลย (lastRx == 0) ก็อ่านว่าลิงก์หลุดเหมือนกัน ตรงกับชุดทดสอบบนโต๊ะแบบเดี่ยวที่บันทึกไว้
-  uint32_t lastRx = gLink.lastRxMs();
-  bool linkUp = lastRx != 0 && (int32_t)(now - lastRx) <= 2000;
+  // Dispatch requires a recent display frame. Check again after UART polling.
+  // [TH] ตรวจว่าจอยังเชื่อมต่อก่อนรับคำสั่ง และตรวจซ้ำหลังอ่าน UART
+  bool linkUp = gLink.connectedWithin(2001);
 
   // panel buttons: START begins a session, STOP ends one — and when the machine is
   // already idle, STOP clears the rep count. Read both first: each accessor clears
@@ -1026,23 +1017,11 @@ void loop() {
     //      ทั้งสามสาขาอยู่หลังตัวป้องกันสายค้างเดียวกับที่ start() ทางตรงเคยใช้
     //      สาย START ที่อ่านได้ว่ากดตั้งแต่เปิดเครื่อง (หรือค้างนานเกินกว่าการกดจริง) ต้องพาเครื่องไปหน้ายืนยันไม่ได้เช่นกัน
     //      เพราะการกดครั้งถัดไปจะยืนยันมันทันที
-    if (pressStart && buttonStartStuck())
-      Serial.println("start refused: START reads pressed, check its wiring");
-    else if (pressStart && gSession.confirming()) gSession.confirmStart(now);
+    if (pressStart && !motionGuard.panelStart(gSession, stopPriority || pressStop ||
+                                              buttonStopHeld() || buttonStartStuck() || displayLost)) {
+      Serial.println("[STOP] panel start blocked");
+    } else if (pressStart && gSession.confirming()) gSession.confirmStart(now);
     else if (pressStart && linkUp) {
-      // Logged, not latched. SessionSM remembers this origin itself now
-      // (confirmFromFault, see session.h), so a confirmation opened here and
-      // then cancelled or left to expire comes back to Fault rather than to
-      // Idle -- the sketch has nothing left to mirror. The line is kept because
-      // this is the one detour where a fault stops being the live phase for up
-      // to 30 s, and a bench log that says so is worth a string.
-      // [TH] บันทึกลง log เฉยๆ ไม่ได้เก็บสถานะไว้เอง เพราะตอนนี้ SessionSM จำที่มานี้ได้เอง
-      //      (confirmFromFault ดู session.h) การยืนยันที่เปิดตรงนี้แล้วถูกยกเลิกหรือปล่อยให้หมดเวลา
-      //      จะกลับไปสถานะผิดพลาด ไม่ใช่สถานะว่าง สเก็ตช์จึงไม่มีอะไรต้องคอยสะท้อนอีก
-      //      ที่ยังเก็บบรรทัดนี้ไว้เพราะนี่คือทางอ้อมเดียวที่ความผิดพลาดหยุดเป็นสถานะปัจจุบันได้นานถึง 30 วินาที
-      //      และบันทึกบนโต๊ะทดสอบที่บอกเรื่องนี้ก็คุ้มกับข้อความหนึ่งบรรทัด
-      if (gSession.faulted())
-        Serial.println("confirm: opened from FAULT, leg position stays unverified until this is confirmed");
       gSession.requestStart(now);
     } else if (pressStart) gSession.start(now);
     // STOP while the confirm screen is up cancels it without touching the rep
@@ -1056,7 +1035,7 @@ void loop() {
     //      และทำไมถ้าปล่อยให้ตกไปเรียก requestStop() ต่อตอนสถานะเพิ่งเปลี่ยนเป็นว่างจะไปล้างจำนวนครั้งไปด้วย
     //      ทั้งที่การยกเลิกหน้ายืนยันไม่เคยตั้งใจให้ล้างค่าตั้งแต่แรก
     if (pressStop && gSession.confirming()) gSession.cancelConfirm(now);
-    else if (pressStop) gSession.requestStop(now);
+    else if (pressStop && !stopPriority) gSession.requestStop(now);
     // The AI countdown: confirm when it runs out, forget it once Confirm has
     // been left any other way (cancelled, confirmed, expired, stopped).
     // [TH] การนับถอยหลังของ AI: ยืนยันเมื่อหมดเวลา และลืมไปเมื่อออกจากหน้ายืนยันด้วยทางอื่นแล้ว
@@ -1064,22 +1043,6 @@ void loop() {
     // countdown nobody can see or cancel any more is cancelled, never finished.
     // [TH] ลิงก์จอหลุดให้กลับเป็นโหมดยืนยันด้วยปุ่ม และการนับถอยหลังที่ไม่มีใครเห็นหรือยกเลิกได้แล้วจะถูกยกเลิก ไม่ปล่อยให้นับจบ
     if (!linkUp) gAiDirect = false;
-    // The board's own "หยุด" outranks the countdown: it cancels an open Confirm and
-    // stops a running session, and it is read before the countdown can expire in
-    // this same pass. requestStop() on Idle would clear the rep count, so it is only
-    // called when running.
-    // [TH] คำว่า "หยุด" ที่บอร์ดได้ยินเองสำคัญกว่าการนับถอยหลัง ยกเลิกหน้ายืนยันที่เปิดอยู่และหยุดรอบที่กำลังทำงาน
-    //      อ่านก่อนที่การนับจะหมดเวลาในรอบเดียวกัน requestStop() ตอนว่างจะล้างจำนวนครั้ง จึงเรียกเฉพาะตอนทำงาน
-    if (voiceTakeStop()) {
-      if (gSession.confirming()) {
-        gAutoConfirmAt = 0;
-        gSession.cancelConfirm(now);
-        Serial.println("[VOICE] stop word: confirm cancelled");
-      } else if (gSession.running()) {
-        gSession.requestStop(now);
-        Serial.println("[VOICE] stop word: session stopping");
-      }
-    }
     // Direct mode switched off on the display: an armed countdown goes with it.
     // [TH] ปิดโหมดทำงานทันทีบนจอแล้ว การนับถอยหลังที่ตั้งไว้ต้องถูกยกเลิกด้วย
     if (!gAiDirect && gAutoConfirmAt) {
@@ -1102,9 +1065,7 @@ void loop() {
     applyActuator();
   }
   actuatorTick(now);
-  // Right after the motor command, and before the network work: the lamp agrees
-  // with the actuator command issued in the same iteration, and it still updates
-  // on the iterations where netLoop() later blocks on an unreachable server.
+  // Update the lamp in the same iteration as the actuator command.
   // running() is still "the actuator may move" — true for Lift/Hold/Lower/Rest
   // and for the safe-lower, false for Idle, Confirm and a latched Fault. A
   // latched Fault and jog mode both blink, so neither reads as ordinary Idle on
@@ -1112,9 +1073,7 @@ void loop() {
   // the fault argument rather than faulted(): START pressed while faulted opens
   // Confirm, and for up to 30 s the phase reads Confirm while nothing has been
   // recovered, so that window has to blink as a fault too.
-  // [TH] วางไว้ต่อจากการสั่งขับมอเตอร์และก่อนงานเครือข่าย
-  //      หลอดจะได้ตรงกับคำสั่งชุดขับเคลื่อนที่ออกไปในลูปรอบเดียวกัน
-  //      และยังถูกอัปเดตในรอบที่ netLoop() ไปค้างรอเซิร์ฟเวอร์ที่ติดต่อไม่ได้ด้วย
+  // [TH] อัปเดตหลอดให้ตรงกับคำสั่งชุดขับเคลื่อนในลูปรอบเดียวกัน
   //      running() ยังคงหมายถึง "ชุดขับเคลื่อนอาจเคลื่อนที่"
   //      เป็นจริงตอนยกขึ้น/ค้าง/ลดลง/พัก และตอนลดขาเพื่อหยุด เป็นเท็จตอนว่างและตอนค้างสถานะผิดพลาด
   //      สถานะผิดพลาดที่ค้างอยู่ (รวมช่วงหน้ายืนยันที่เปิดจากสถานะผิดพลาด ดู faultPending())
@@ -1130,12 +1089,7 @@ void loop() {
 #if LOOP_DEBUG
   LD_START(net);
 #endif
-  netLoop(now);
-  // The catch-up upload, never while the motor may move: each try can block for a
-  // connect timeout, and a session in progress is the one time the loop must not
-  // wait on the network for something that can just as well wait for the rest.
-  // [TH] การอัปโหลดย้อนหลัง ไม่ทำระหว่างที่มอเตอร์อาจเคลื่อนที่ เพราะแต่ละครั้งอาจบล็อกนานเท่าเวลารอเชื่อมต่อ
-  //      และช่วงที่รอบกำลังทำงานคือเวลาเดียวที่ลูปต้องไม่รอเครือข่ายเพื่อสิ่งที่รอถึงช่วงพักได้
+  // Offer catch-up uploads to the network task while the machine is idle.
   if (gUploadPending && !gSession.running() && (int32_t)(now - gUploadNextTryMs) >= 0) {
     if (netPostSession(gUpload.uid, gUpload.when, gUpload.code, gUpload.dur, gUpload.reps,
                        gUpload.fault)) {
@@ -1164,9 +1118,15 @@ void loop() {
 #if LOOP_DEBUG
   LD_START(ntp);
 #endif
-  if (!gNtpDone && netWifiUp()) {
+  // An absent RTC must not cause an I2C transaction on every control tick.
+  static uint32_t lastRtcSyncAttempt = 0;
+  if (!gNtpDone && netWifiUp() &&
+      (!lastRtcSyncAttempt || now - lastRtcSyncAttempt >= 30000)) {
     time_t t = time(nullptr);
-    if (t > 1700000000) gNtpDone = rtcSetFromEpoch((uint32_t)t);  // ~2023-11
+    if (t > 1700000000) {
+      lastRtcSyncAttempt = now;
+      gNtpDone = rtcSetFromEpoch((uint32_t)t);
+    }
   }
   // Wi-Fi only for the clock: with no server configured, once SNTP has answered
   // there is nothing left for the radio to do. See netRadioOff().
@@ -1199,26 +1159,6 @@ void loop() {
   //      คำสั่งเริ่มและคำสั่งหยุดจะตกอยู่ในลูปรอบเดียวกัน และจะไม่มีรอบใดเดินได้เลย
   //      ดูหัวข้อการใช้คอนโทรลเลอร์โดยไม่มีจอใน firmware/README.md
   //
-  // Signed, for the same reason the actuator cap is. lastRx here is the shared
-  // snapshot captured above, before this iteration's netLoop() and gLink.poll()
-  // ran -- so it cannot be stamped later than `now` the way re-reading
-  // gLink.lastRxMs() at this point on its own used to risk: netLoop() can block
-  // for the full 400 ms connect timeout against an unreachable server, and a
-  // ping landing inside that block would have been timestamped by THIS
-  // iteration's poll() with a value later than the `now` captured at the top of
-  // it. Kept signed anyway rather than dropped now that sharing the snapshot
-  // closes that path: a later change that moves either capture point should not
-  // silently reopen it, and unsigned wraparound on a genuine miss (~4.29e9,
-  // past 2000, a perfectly healthy link safe-stopping about a second after
-  // every start) is not a failure mode worth risking again for one cast.
-  // [TH] ใช้การเทียบแบบมีเครื่องหมายด้วยเหตุผลเดียวกับเพดานเวลาของชุดขับเคลื่อน lastRx ตรงนี้คือค่าที่ใช้ร่วมกัน
-  //      ซึ่งจับไว้ด้านบนก่อนที่ netLoop() และ gLink.poll() ของลูปรอบนี้จะทำงาน จึงไม่มีทางมีเวลาช้ากว่า now
-  //      แบบที่การอ่าน gLink.lastRxMs() ใหม่เดี่ยวๆ ตรงจุดนี้เคยเสี่ยง netLoop() ค้างได้นานถึง 400 มิลลิวินาที
-  //      เมื่อติดต่อเซิร์ฟเวอร์ไม่ได้ และข้อความ ping ที่มาถึงระหว่างนั้นจะถูก poll() ของลูปรอบนี้ประทับเวลาช้ากว่า
-  //      ค่า now ที่จับไว้ตั้งแต่ต้นลูป ยังคงใช้แบบมีเครื่องหมายไว้แม้จะปิดช่องนี้ไปแล้วด้วยการใช้ค่าร่วมกัน
-  //      เพื่อไม่ให้การเปลี่ยนแปลงในอนาคตที่ย้ายจุดจับค่าใดจุดหนึ่งกลับไปเปิดช่องนี้อีกโดยไม่มีใครรู้ตัว
-  //      และการวนซ้ำแบบไม่มีเครื่องหมายเมื่อพลาดจริง (ราวสี่พันล้าน เกิน 2000 สายที่ปกติดีจะสั่งหยุดรอบการทำงาน
-  //      ราวหนึ่งวินาทีหลังเริ่มทุกครั้ง) ก็ไม่ใช่รูปแบบความล้มเหลวที่ควรเสี่ยงแลกกับเครื่องหมายเพียงตัวเดียว
   // Measured fresh, right after gLink.poll(), not from the snapshot taken at the
   // top of the loop. The snapshot charged this board's own network stalls to the
   // display: a pass that spent two seconds in HTTP calls read as a dead link on the
@@ -1226,9 +1166,11 @@ void loop() {
   // the stall wait in Serial2's enlarged RX buffer and were just read by poll().
   // [TH] วัดใหม่หลัง gLink.poll() ไม่ใช้ค่าที่จับไว้ต้นลูป เพราะค่าเดิมนับเวลาที่บอร์ดนี้ค้างรอเครือข่ายเป็นความผิดของจอ
   //      ทำให้รอบที่ปกติดีหยุดเอง ข้อความที่จอส่งมาระหว่างนั้นรออยู่ในบัฟเฟอร์รับของ Serial2 ที่ขยายไว้แล้ว
-  uint32_t rxFresh = gLink.lastRxMs();
-  if (gSession.running() && rxFresh != 0 && (int32_t)(millis() - rxFresh) > 2000)
-    gSession.requestStop(now);
+  if ((gSession.running() || gSession.confirming()) && gLink.hasReceived() &&
+      !gLink.connectedWithin(2001)) {
+    motionGuard.stop(gSession, millis());
+    gAutoConfirmAt = 0;
+  }
 
   // The board heard "หยุด" itself during a conversation: stop like the STOP button
   // (leg comes down first). Only while running, since requestStop() on Idle clears the rep count.
@@ -1236,9 +1178,8 @@ void loop() {
   //      เฉพาะตอนเครื่องทำงาน เพราะ requestStop() ตอนว่างจะล้างจำนวนครั้ง
   // (handled above, ahead of the confirm countdown — จัดการไปแล้วด้านบน ก่อนการนับถอยหลัง)
 
-  static uint32_t lastPoll = 0, lastHb = 0, lastState = 0;
-  if (now - lastPoll >= 1000) {  // [TH] ดึงคำสั่งจากเซิร์ฟเวอร์ทุก 1 วินาที
-    lastPoll = now;
+  static uint32_t lastHb = 0, lastState = 0;
+  if (netPollReady()) {
     int16_t wantTarget = -1;
     NetTimings wantTimings{0, 0, 0, 0, 0};
 #if LOOP_DEBUG
@@ -1376,12 +1317,16 @@ void loop() {
       gSettings.targetReps = (uint16_t)wantTarget;
       gSession.setTarget((uint16_t)wantTarget);
       gTargetDirty = true;
-      gLink.sendSettings(currentAsLink());  // keep the CYD's spinbox honest
+      gLink.sendSettings(settingsForDisplay());  // keep the CYD's spinbox honest
                                             // [TH] ให้ช่องปรับค่าบนจอตรงกับของจริง
     }
     if (cmd.length())
       Serial.printf("[CMD] %s from server, phase %s\n", cmd.c_str(), phaseName(gSession.phase()));
-    if (cmd == "start" && buttonStartStuck()) {
+    if ((cmd == "start" || cmd == "voice_start") &&
+        (motionGuard.locked() || gSession.faulted() || pressStop || buttonStopHeld() ||
+         stopPriority || displayLost || jogActive)) {
+      Serial.println("[STOP] remote start blocked");
+    } else if (cmd == "start" && buttonStartStuck()) {
       Serial.println("server start refused: START reads pressed, check its wiring");
     } else if (cmd == "start") {
       // A confirmation on screen is superseded, not raced: cancel it first so
@@ -1409,7 +1354,7 @@ void loop() {
       gSession.start(now);
       if (startEligible && wantTarget >= 0) gSession.setSessionTarget((uint16_t)wantTarget);
     } else if (cmd == "stop") {
-      gSession.requestStop(now);
+      if (!gSession.faulted()) gSession.requestStop(now);
     } else if (cmd == "voice_start") {
       voiceStart(now, linkUp);
     }
@@ -1426,6 +1371,7 @@ void loop() {
     const char* startBlock = buttonStartStuck() ? "start_stuck"
                              : !linkUp           ? "no_display"
                              : gSession.faulted() ? "fault"
+                             : motionGuard.locked() ? "panel_required"
                                                   : "";
     netHeartbeat(gSession.running() ? "running" : "idle", gSession.elapsedSec(now),
                  gSession.reps(), gSession.target(), startBlock);
@@ -1470,7 +1416,7 @@ void loop() {
     gLink.sendDone(d);
     // The assistant asks how the leg feels, but only after a session that moved it.
     // [TH] ผู้ช่วยถามอาการขา เฉพาะหลังรอบที่ได้ขยับขาจริง
-    if (gSession.finalReps() > 0 && !gSession.finalFaulted()) voiceSessionEnded();
+    if (!motionGuard.locked() && gSession.finalReps() > 0 && !gSession.finalFaulted()) voiceSessionEnded();
   }
   // [TH] ส่งเหตุการณ์ "เพิ่งเริ่ม" (ตรวจจับขอบสัญญาณครั้งเดียว)
   if (gSession.takeStartedEdge()) {
@@ -1530,11 +1476,17 @@ void loop() {
     settingsSave(gSettings);
   }
 
-  if (now - lastState >= 250) {  // [TH] ส่งสถานะให้จอ ~4 ครั้งต่อวินาที
+  static LinkVoice sentVoice = LinkVoice::Idle;
+  static Phase sentPhase = Phase::Idle;
+  LinkVoice currentVoice = voiceStatus();
+  bool changed = currentVoice != sentVoice || gSession.phase() != sentPhase;
+  if (now - lastState >= 250 || (changed && now - lastState >= 125)) {  // [TH] ส่งสถานะให้จอ ~4 ครั้งต่อวินาที
     lastState = now;
+    sentVoice = currentVoice;
+    sentPhase = gSession.phase();
     LinkState st{gSession.running(), (int)gSession.phase(), gSession.elapsedSec(now),
                  gSession.reps(), gSession.target(), netWifiUp(), netServerUp(), gJogMode,
-                 clockNow(), countdownSec(now)};
+                 clockNow(), countdownSec(now), currentVoice};
 #if LOOP_DEBUG
     LD_START(st);
 #endif
@@ -1542,6 +1494,20 @@ void loop() {
 #if LOOP_DEBUG
     LD_END(st, dSeg_state);
 #endif
+  }
+  // Let state and control frames drain first. One replaceable caption per slot.
+  static uint32_t lastCaption = 0;
+  static VoiceCaption pendingCaption;
+  static bool captionPending = false;
+  if (!linkUp || currentVoice == LinkVoice::Idle || currentVoice == LinkVoice::Connecting) {
+    captionPending = false;
+  } else if (now - lastState >= 95 && now - lastState < 165 && now - lastCaption >= 225 &&
+             Serial2.availableForWrite() >= 120) {
+    if (!captionPending) captionPending = voiceTakeCaption(pendingCaption);
+    if (captionPending && gLink.sendCaption(pendingCaption.ai, pendingCaption.turn, pendingCaption.text)) {
+      lastCaption = now;
+      captionPending = false;
+    }
   }
 #if BENCH_DEBUG
   debugTick(now, pressStart, pressStop);

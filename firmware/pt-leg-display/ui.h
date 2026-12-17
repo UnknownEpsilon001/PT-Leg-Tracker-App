@@ -1,6 +1,7 @@
 #pragma once
 #include <stdint.h>
 #include "session.h"
+#include "link.h"
 #include "settings.h"
 #include "store.h"  // Patient — โครงสร้างข้อมูลคนไข้
 #include "sdlog.h"  // HistRow, TZ_OFFSET_SEC — แถวประวัติและเวลาไทย
@@ -40,7 +41,8 @@ void uiShowFinish(const char* patientName, uint32_t durationSec, uint16_t reps,
 // the button hint so the operator can see the mode is on.
 // [TH] jog = คอนโทรลเลอร์อยู่ในโหมดขยับเอง จอจะแสดงคำแนะนำปุ่มแทนโลโก้ ผู้ใช้จะได้เห็นว่าโหมดเปิดอยู่
 void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
-                  uint16_t target, bool wifiUp, bool serverUp, bool linkUp, bool jog);
+                  uint16_t target, bool wifiUp, bool serverUp, bool linkUp, bool jog,
+                  LinkVoice voice);
 void uiSetDeviceCode(const char* code);  // ตั้งรหัสอุปกรณ์ที่แสดงบนจอ
 // Main-screen target stepper. The controller owns the target: this only reports
 // a change the operator made; the label itself follows the next state message.
@@ -127,6 +129,7 @@ void uiSetJogExit(void (*cb)());
 // [TH] เวลาของคอนโทรลเลอร์จากข้อความสถานะ เป็นวินาที UTC ค่า 0 = ไม่ทราบ
 //      แสดงที่มุมสถานะของหน้าหลัก และใช้เป็นค่าตั้งต้นของหน้าตั้งวันเวลา
 void uiSetClock(uint32_t nowUtc);
+void uiCaption(bool ai, uint8_t turn, const char* text);
 // The date/time screen (opened from settings) hands the typed time over as UTC
 // seconds; the sketch sends it to the controller.
 // [TH] หน้าตั้งวันเวลา (เปิดจากหน้าตั้งค่า) ส่งเวลาที่ตั้งเป็นวินาที UTC ให้สเก็ตช์ส่งต่อไปที่คอนโทรลเลอร์
@@ -143,7 +146,7 @@ void uiSetSettingsSaved(void (*onSave)(const DeviceSettings&));
 // so a screen full of placeholder values can never overwrite good NVS settings.
 // [TH] ปุ่ม SAVE ถูกปิดไว้จนกว่าคอนโทรลเลอร์จะส่งค่าตั้งค่ามาอย่างน้อยหนึ่งครั้ง
 //      กันไม่ให้ค่าตัวอย่างบนหน้าจอไปเขียนทับค่าจริงใน NVS
-void uiSetSettingsKnown(bool known);
+void uiSetSettingsKnown(bool known, const DeviceSettings* current = nullptr);
 // Result of the last SAVE. The controller always receives the values; the card
 // may not have been there, and the screen must not imply it was written.
 // [TH] ผลของการกดบันทึกครั้งล่าสุด ค่าจะถูกส่งให้คอนโทรลเลอร์เสมอ แต่การ์ดอาจไม่ได้เสียบอยู่

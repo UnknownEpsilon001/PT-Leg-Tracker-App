@@ -174,6 +174,23 @@ size_t micReadRaw(int16_t *out, size_t n) {
     if (!r) break;
     got += r;
   }
+  // Aggregate levels only. Never log or store PCM.
+  static uint32_t blocks = 0, silent = 0, shortReads = 0, last = 0;
+  static int peak = 0;
+  int blockPeak = 0;
+  for (size_t i = 0; i < got; ++i) blockPeak = max(blockPeak, abs((int)out[i]));
+  ++blocks;
+  if (!blockPeak) ++silent;
+  if (got != n) ++shortReads;
+  peak = max(peak, blockPeak);
+  uint32_t now = millis();
+  if (now - last >= 5000) {
+    say("[MIC] I2S blocks=%lu zero=%lu short=%lu peak=%d\n",
+        (unsigned long)blocks, (unsigned long)silent, (unsigned long)shortReads, peak);
+    blocks = silent = shortReads = 0;
+    peak = 0;
+    last = now;
+  }
   return got;
 }
 
@@ -188,7 +205,7 @@ static constexpr size_t NS_FRAME = 160;
 static int nsMode = 0;  // 0 off, 1 mild, 2 medium, 3 aggressive
 static ns_handle_t ns = nullptr;
 static const char *const NS_NAMES[] = {"off", "mild", "medium", "aggressive"};
-static constexpr int NS_DEFAULT = 2;  // calibration knob: medium
+static constexpr int NS_DEFAULT = 1;  // mild on board, RNNoise runs on the server
 
 static void setNs(int mode) {
   nsMode = mode;

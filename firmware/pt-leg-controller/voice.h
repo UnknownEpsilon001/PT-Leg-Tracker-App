@@ -5,6 +5,7 @@
 //      ทำงานเป็นงานแยกบนคอร์ 0 บทสนทนาจึงไม่ทำให้ loop() ค้าง
 #pragma once
 #include "settings.h"
+#include "link.h"
 
 void voiceBegin(const DeviceSettings& s);      // once, at boot — เรียกครั้งเดียวตอนเปิดเครื่อง
 void voiceConfigure(const DeviceSettings& s);  // server URL or device code changed — เมื่อค่าตั้งค่าเปลี่ยน
@@ -12,6 +13,10 @@ void voiceConfigure(const DeviceSettings& s);  // server URL or device code chan
 // while connecting; loop() then asks the session to stop (the leg comes down first).
 // [TH] เป็นจริงหนึ่งครั้งหลังบอร์ดได้ยินคำหยุดของตัวเอง ขณะคุยหรือขณะเชื่อมต่อ loop() จะสั่งหยุดรอบ (ขาลงก่อน)
 bool voiceTakeStop();
+void voiceSetRunning(bool running);
+#include "voice_caption.h"
+LinkVoice voiceStatus();
+bool voiceTakeCaption(VoiceCaption& out);
 // A session that did reps just ended: the assistant asks about pain next.
 // [TH] รอบที่มีการทำซ้ำเพิ่งจบ ผู้ช่วยจะถามเรื่องความปวดต่อ
 void voiceSessionEnded();

@@ -316,6 +316,10 @@ function Get-SourceHash($info) {
 }
 
 function Get-RequiredBuildArtifacts($info) {
+    # The esp_sr_16 upload recipe adds this file outside flash_args.
+    if ($info.Role -eq "controller" -and $FQBN[$info.Role] -match 'PartitionScheme=esp_sr_16(,|$)') {
+        "srmodels.bin"
+    }
     return @(
         "$($info.Sketch).ino.bin",
         "$($info.Sketch).ino.bootloader.bin",

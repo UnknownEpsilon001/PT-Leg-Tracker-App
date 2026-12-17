@@ -1,0 +1,51 @@
+// Host test: compile alongside pt-leg-controller/session.cpp.
+#include "../pt-leg-controller/motion_guard.h"
+#include <cassert>
+#include <cstdio>
+
+int main() {
+  MotionGuard guard;
+  assert(!guard.lostLink(true, 0, false, false));  // standalone from boot
+  assert(!guard.lostLink(true, 1, true, false));
+  assert(guard.lostLink(true, 1, false, false));   // server down
+  assert(guard.lostLink(true, 2, true, false));    // reconnected between ticks
+  assert(guard.lostLink(true, 0, false, false));   // Wi-Fi down
+  assert(!guard.lostLink(false, 0, false, false));
+  assert(guard.lostLink(true, 0, false, true));    // display timeout
+
+  const Phase phases[] = {Phase::SafeLower, Phase::Lift, Phase::Hold, Phase::Lower, Phase::Rest};
+  const uint32_t at[] = {7000, 10000, 15000, 26000, 41000};
+  for (int i = 0; i < 5; ++i) {
+    SessionSM s;
+    s.start(0);
+    if (i >= 1) s.tick(7000);
+    if (i >= 2) s.tick(14000);
+    if (i >= 3) s.tick(24000);
+    if (i >= 4) s.tick(31000);
+    assert(s.phase() == phases[i]);
+    guard.stop(s, at[i]);  // before tick, including the exact recovery/rest deadline
+    s.tick(at[i]);
+    assert(s.phase() == Phase::Idle || s.phase() == Phase::SafeLower);
+    guard.stop(s, at[i] + 1);
+    s.tick(at[i] + 7000);
+    assert(s.phase() == Phase::Idle);
+    s.tick(at[i] + 50000);
+    assert(s.phase() == Phase::Idle);
+    guard.lostLink(false, 2, true, false);
+    assert(guard.locked());
+    assert(!guard.panelStart(s, true) && guard.locked());
+    assert(guard.panelStart(s, false) && !guard.locked());
+  }
+
+  SessionSM s;
+  s.requestStart(0);
+  guard.stop(s, 1);
+  s.confirmStart(2);
+  assert(s.phase() == Phase::Idle);
+  s.start(3);
+  s.forceFault(500);  // drive cap while lowering
+  guard.stop(s, 501);
+  s.tick(30000);
+  assert(s.faulted() && guard.locked() && !guard.panelStart(s, false));
+  puts("motion guard passed");
+}

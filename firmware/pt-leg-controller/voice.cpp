@@ -1,6 +1,8 @@
 #include "voice.h"
+#include "voice_timing.h"
 
 #include <ArduinoJson.h>
+#include <atomic>
 #include <LittleFS.h>
 #include <Preferences.h>
 #include <WebSocketsClient.h>
@@ -15,6 +17,7 @@
 #include <freertos/stream_buffer.h>
 
 #include "audio.h"
+#include "pain_echo.h"
 #include "config.h"
 #include "net.h"
 #include "wake_mww.h"
@@ -27,8 +30,8 @@
 #endif
 
 // The server sends 16-bit mono at 24 kHz in 40 ms frames, paced to stay at most
-// 1 s ahead of playback (plus the 0.6 s prebuffer), so 2 s of buffer never fills in normal use.
-// [TH] เซิร์ฟเวอร์ส่งเสียง 24 kHz เป็นเฟรมละ 40 ms และคุมให้นำหน้าการเล่นไม่เกิน 1 วินาที (บวกบัฟเฟอร์ก่อนเล่น 0.6 วินาที)
+// 1 s ahead of playback (plus the adaptive prebuffer), so 2 s of buffer never fills in normal use.
+// [TH] เซิร์ฟเวอร์ส่งเสียง 24 kHz เป็นเฟรมละ 40 ms และคุมให้นำหน้าการเล่นไม่เกิน 1 วินาที (บวกบัฟเฟอร์ก่อนเล่นแบบปรับได้)
 static constexpr uint32_t PLAY_RATE = 24000;
 static constexpr size_t PLAY_BUF_BYTES = PLAY_RATE * 2 * 2;
 static constexpr size_t SEND_SAMPLES = 800;  // 50 ms of 16 kHz mic audio per message
@@ -43,7 +46,7 @@ static constexpr uint32_t START_GRACE_MS = 10000;
 // [TH] ค่าปรับเทียบ: ปิดเมื่อพ้นเวลานี้นับจากคำพูดล่าสุดของทั้งสองฝ่าย (ข้อความผู้ใช้หรือเสียง AI)
 //      ไม่ว่าห้องจะดังแค่ไหน ประตูเสียงอย่างเดียวทำให้บทสนทนาเปิดค้างในบ้านที่มีทีวีหรือคนคุยกัน
 static constexpr uint32_t TALK_IDLE_MS = 30000;  // longer if a slow speaker gets cut off
-static bool engaged = false;
+static bool engaged = false, conversation = false;
 // Send boost for the AI; see sendBoost(). [TH] ค่าขยายเสียงที่ส่งให้ AI ดู sendBoost()
 static const float SEND_BOOST = 4.0f;
 static const float SEND_CEILING = 24000.0f;  // about -2.7 dBFS
@@ -55,13 +58,13 @@ static float sendGain = SEND_BOOST;
 // [TH] ค่าที่ปรับจากเสียงที่บอร์ดอัดเอง (2026-12-05)
 static const float GATE_RATIO = 2.0f;
 static const float GATE_MIN_RMS = 100.0f;  // a quiet home room read RMS ~50, speech 100-580
-static const uint32_t GATE_HANG_MS = 600;
-static constexpr uint8_t GATE_PRE = 4;  // 4 x 50 ms of pre-roll
+static const uint32_t GATE_HANG_MS = 750;
+static constexpr uint8_t GATE_PRE = 2;  // fixed 100 ms onset lookahead
 static float noiseFloor = 400.0f;
 static uint32_t gateOpenUntil = 0;
-static int16_t* gateRing = nullptr;  // (GATE_PRE + 1) blocks, in PSRAM
-static bool gateOpen[GATE_PRE + 1];
-static uint32_t gateCount = 0;
+static SpeechEnvelope uplinkEnvelope;
+static int16_t* gateRing = nullptr;  // GATE_PRE blocks, in PSRAM
+static VoicePreroll<GATE_PRE, SEND_SAMPLES> preroll;
 static constexpr uint32_t CONNECT_TIMEOUT_MS = 10000;
 // Keep the server socket open while idle, so a wake word sends "begin" instead
 // of paying for the TLS handshake (1-3 s). 0 = connect on each wake, as before.
@@ -93,7 +96,9 @@ static int16_t voiceLevel = 3000;  // bench room noise read 1000-1800 at gain 1
 // Off by default: when on, leftover echo (boosted x4) reached Gemini as
 // the user's own words and it answered itself (2026-12-05). e turns it on.
 // [TH] ปิดไว้เป็นค่าเริ่มต้น: ถ้าเปิด เสียงสะท้อนที่เหลือ (ขยาย x4) ถูกส่งไปเหมือนผู้ใช้พูด AI จึงตอบตัวเอง กด e เพื่อเปิด
-static bool aecOn = false;
+static bool aecOn = false;  // controls upstream barge-in only
+static std::atomic<bool> guardPlayback{false};
+static bool muteReply = false;
 static aec_handle_t* aec = nullptr;
 static int aecChunk = 0;
 static int16_t *aecMic, *aecRef, *aecOut;
@@ -128,25 +133,67 @@ enum class State { Idle, Connecting, Listening };
 
 // Set when the board's own stop-word model fires; see voiceTakeStop().
 // [TH] ตั้งเมื่อโมเดลคำหยุดบนบอร์ดตรวจพบ ดู voiceTakeStop()
-static volatile bool stopHeard = false;
+static std::atomic<bool> stopHeard{false};
 // Also set by that model: the speaker drops what it holds and the server is told
 // to stop any song it is still sending.
 // [TH] ตั้งพร้อมกันด้วย ลำโพงทิ้งเสียงที่ค้างและบอกเซิร์ฟเวอร์ให้หยุดส่งเพลง
-static volatile bool stopAudio = false;
-static State state = State::Idle;
-static WebSocketsClient ws;
+static std::atomic<bool> stopAudio{false};
+static std::atomic<bool> motionActive{false};
+void voiceSetRunning(bool running) { motionActive.store(running); }
+
+// Light sleep keeps the socket alive. Never upload room audio without an
+// explicit monitor acknowledgement from a server with a local detector.
+static constexpr uint32_t LIGHT_MS = 45000;
+// Start one bounded watch on boot. Reconnecting must not renew room audio.
+static bool bootWatch = true;
+static portMUX_TYPE captionMux = portMUX_INITIALIZER_UNLOCKED;
+static CaptionPair captions;
+
+bool voiceTakeCaption(VoiceCaption& out) {
+  portENTER_CRITICAL(&captionMux);
+  bool changed = captions.take(out);
+  portEXIT_CRITICAL(&captionMux);
+  return changed;
+}
+
+static void captionBoundary(bool clear) {
+  portENTER_CRITICAL(&captionMux);
+  if (clear) captions.clear();
+  else captions.nextTurn = true;
+  portEXIT_CRITICAL(&captionMux);
+}
+static bool monitorAvailable = false, watching = false, watchAudio = false;
+static bool watchCapable = false, turnDone = false, monitorFirst = false;
+static uint32_t watchAt = 0, keepAt = 0, watchRetry = 0;
+static int16_t watchBuf[800];
+static size_t watchFill = 0;
+static std::atomic<State> state{State::Idle};
+// WebSocketsClient otherwise reports a failed TLS dial only on the next loop,
+// as a generic disconnect. Capture the error before the client is destroyed.
+class VoiceSocket : public WebSocketsClient {
+ public:
+  void poll() {
+    const uint32_t start = millis();
+    WebSocketsClient::loop();
+    if (_client.status != WSC_NOT_CONNECTED || !_client.ssl) return;
+    char detail[96] = {};
+    int code = _client.ssl->lastError(detail, sizeof detail);
+    say("[VOICE] dial failed after %lu ms tls=%d %s heap=%u largest=%u epoch=%lu RSSI=%d\n",
+        (unsigned long)(millis() - start), code, code < -1 ? detail : "",
+        ESP.getFreeHeap(), heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+        (unsigned long)time(nullptr), WiFi.RSSI());
+    clientDisconnect(&_client, "dial failed");
+  }
+};
+static VoiceSocket ws;
 static StreamBufferHandle_t playBuf;
-static volatile uint32_t lastPlayMs = 0;
+static std::atomic<uint32_t> lastPlayMs{0}, lastReplyPlayedMs{0};
+static std::atomic<bool> replyEnded{true}, writingAudio{false};
 // Playback health, printed when a conversation ends: bytes dropped because the
 // buffer was full, and gaps where the buffer ran dry mid-reply (heard as
 // crackle). Each reply's normal end counts as one gap.
 // [TH] สถานะการเล่นเสียง พิมพ์ตอนจบบทสนทนา: ไบต์ที่ทิ้งเพราะบัฟเฟอร์เต็ม และช่วงที่บัฟเฟอร์ว่างกลางคำตอบ (ได้ยินเป็นเสียงแตก)
 static volatile uint32_t playDropped = 0, playGaps = 0;
-// A reply starts once this much is queued (or after the same time), so network
-// jitter does not starve the speaker in its first words.
-// [TH] เริ่มเล่นคำตอบเมื่อมีเสียงรอคิวเท่านี้ (หรือรอครบเวลาเท่านี้) เพื่อไม่ให้เสียงขาดช่วงต้นเพราะเครือข่ายกระตุก
-static constexpr uint32_t PREBUF_MS = 600;  // calibration knob: more rides out a worse network, but each reply starts later
-static constexpr size_t PREBUF_BYTES = PLAY_RATE * 2 * PREBUF_MS / 1000;
 static uint32_t lastActivityMs = 0;
 // Timing of one connect, for the log: wake word -> socket open -> server ready.
 // [TH] เวลาของการเชื่อมต่อหนึ่งครั้งสำหรับบันทึก: คำปลุก -> socket เปิด -> เซิร์ฟเวอร์พร้อม
@@ -154,6 +201,9 @@ static uint32_t connectT0 = 0, socketT = 0;
 static uint32_t lastTalkMs = 0;  // last user transcript or AI audio
 static uint32_t startedMs = 0;
 static bool gotReady = false;
+static bool dingOnReady = false;
+static WakeDing wakeDing;
+static_assert(PLAY_RATE == WakeDing::Rate, "wake cue must match speaker rate");
 // Silence while engaged: the AI is asked to say goodbye first, then the server
 // sends "close". goodbyeAt is when it was asked (0 = not asked); if no "close"
 // comes in GOODBYE_WAIT_MS, or the user talks again, it is dropped or forced.
@@ -164,7 +214,8 @@ static uint32_t goodbyeAt = 0;
 // socket is open with no conversation; convOnStandby: this conversation runs
 // on that socket, so finish() leaves it open.
 // [TH] สถานะลิงก์รอ: กำลังต่อ / เปิดอยู่โดยไม่มีบทสนทนา / บทสนทนานี้ใช้ซ็อกเก็ตนั้น finish() จึงไม่ปิด
-static bool standbyTrying = false, standbyUp = false, convOnStandby = false, standbyReset = false;
+static bool standbyTrying = false, standbyUp = false, convOnStandby = false;
+static std::atomic<bool> voiceConfigChanged{false};
 static uint32_t standbyStart = 0, standbyRetryAt = 0, standbyLogAt = 0;
 static constexpr uint32_t GOODBYE_WAIT_MS = 9000;
 static int16_t micBuf[SEND_SAMPLES];
@@ -180,12 +231,14 @@ static size_t micFill = 0;
 //      ผ่านประตูตัดเสียงเดียวกับเสียงสด แล้วเสียงสดต่อจากจุดที่บัฟเฟอร์จบ
 static constexpr size_t REC_SAMPLES = 16000 * (CONNECT_TIMEOUT_MS / 1000 + 2);  // ~384 KB
 static int16_t* recBuf = nullptr;
-static volatile size_t recLen = 0;  // samples written by the recorder task
+static std::atomic<size_t> recLen{0};  // samples written by the recorder task
 static size_t recPos = 0;           // samples sent by the voice task
-static volatile bool recOn = false, recBusy = false;
+static std::atomic<bool> recOn{false}, recBusy{false};
 static bool recKeep = false;  // false for a check-in: the AI speaks first
 
-static void recStart(bool keep) {
+static bool recSkipCue = false;
+static void recStart(bool keep, bool skipCue) {
+  recSkipCue = skipCue;
   recLen = recPos = 0;
   recKeep = keep && recBuf;
   recOn = true;
@@ -230,12 +283,14 @@ static Url parseUrl(String u) {
 void voiceConfigure(const DeviceSettings& s) {
   Url u = parseUrl(s.serverUrl);
   xSemaphoreTake(cfgLock, portMAX_DELAY);
-  cfgHost = u.host;
-  cfgPort = u.port;
-  cfgTls = u.tls;
-  cfgDevice = s.deviceCode;
+  if (cfgHost != u.host || cfgPort != u.port || cfgTls != u.tls || cfgDevice != s.deviceCode) {
+    cfgHost = u.host;
+    cfgPort = u.port;
+    cfgTls = u.tls;
+    cfgDevice = s.deviceCode;
+    voiceConfigChanged.store(true);
+  }
   xSemaphoreGive(cfgLock);
-  standbyReset = true;  // a new address: drop the old link and open one there
 }
 
 void voiceSessionEnded() { checkinWanted = true; }
@@ -251,7 +306,18 @@ static void setState(State s) {
 }
 
 static bool playing() {
-  return xStreamBufferBytesAvailable(playBuf) > 0 || millis() - lastPlayMs < ECHO_TAIL_MS;
+  if (xStreamBufferBytesAvailable(playBuf) || writingAudio.load()) return true;
+  uint32_t last = lastPlayMs.load();
+  return last && millis() - last < ECHO_TAIL_MS;
+}
+
+LinkVoice voiceStatus() {
+  State current = state.load();
+  if (current == State::Idle) return LinkVoice::Idle;
+  if (current == State::Connecting) return LinkVoice::Connecting;
+  uint32_t played = lastReplyPlayedMs.load();
+  return PlaybackTiming::speaking(millis(), played, replyEnded.load())
+      ? LinkVoice::Speaking : LinkVoice::Listening;
 }
 
 // Drains the reply buffer into the amp. Its own task, so playback never waits
@@ -262,6 +328,12 @@ static bool playing() {
 // halfway between the next two, which is where the second output falls.
 // [TH] สัญญาณอ้างอิงของตัวตัดเสียงสะท้อน คือเสียงที่ลำโพงเล่น ลดจาก 24 kHz เป็น 16 kHz ของไมค์
 //      ทุก 3 ตัวอย่างได้ 2 ตัว: ตัวแรกตามเดิม และค่ากลางของสองตัวถัดไป ซึ่งตรงกับตำแหน่งของตัวที่สอง
+// Independent speaker history for local detection. Never hold the lock
+// during correlation, I2S, network I/O, or neural inference.
+static PainEcho speakerHistory;
+static portMUX_TYPE historyLock = portMUX_INITIALIZER_UNLOCKED;
+static uint32_t historyAt = 0;
+
 static void pushRef(const int16_t* s, size_t n) {
   static int16_t out[330];  // 480 in -> at most 321 out
   static int phase = 0;
@@ -273,31 +345,65 @@ static void pushRef(const int16_t* s, size_t n) {
     else out[o++] = (int16_t)(((int32_t)held + s[i]) / 2);
     phase = (phase + 1) % 3;
   }
-  xStreamBufferSend(refBuf, out, o * 2, 0);
+  uint32_t now = millis();
+  portENTER_CRITICAL(&historyLock);
+  if (!historyAt || now - historyAt > 180) speakerHistory.reset();
+  speakerHistory.append(out, o);
+  historyAt = now;
+  portEXIT_CRITICAL(&historyLock);
+  if (aec) xStreamBufferSend(refBuf, out, o * 2, 0);
 }
 
 static void playTask(void*) {
   static int16_t buf[480];  // 20 ms at 24 kHz
   bool running = false;
+  PlaybackTiming timing;
   for (;;) {
+    // A cue is not a reply: updating lastPlayMs would discard the start
+    // of a question. Yield to real speech, cancellation and stop requests.
+    if (state != State::Listening || stopAudio.load() || xStreamBufferBytesAvailable(playBuf))
+      wakeDing.cancel();
+    else if (!running && wakeDing.render(buf)) {
+      ampWrite(buf, WakeDing::Samples);
+      pushRef(buf, WakeDing::Samples);
+      continue;
+    }
     if (!running) {
       if (!xStreamBufferBytesAvailable(playBuf)) {
         vTaskDelay(pdMS_TO_TICKS(5));
         continue;
       }
-      uint32_t t = millis();
-      while (xStreamBufferBytesAvailable(playBuf) < PREBUF_BYTES && millis() - t < PREBUF_MS)
+      uint32_t bufferMs = timing.target();
+      size_t bufferBytes = PLAY_RATE * 2 * bufferMs / 1000;
+      uint32_t started = millis();
+      while (!replyEnded.load() && xStreamBufferBytesAvailable(playBuf) < bufferBytes &&
+             millis() - started < bufferMs)
         vTaskDelay(pdMS_TO_TICKS(5));
       running = true;
     }
-    size_t got = xStreamBufferReceive(playBuf, buf, sizeof buf, pdMS_TO_TICKS(20));
+    // Wait outside the stream so a concurrent interrupt can reset it.
+    uint32_t waitStart = millis();
+    while (!xStreamBufferBytesAvailable(playBuf) && !replyEnded.load() &&
+           millis() - waitStart < 20)
+      vTaskDelay(pdMS_TO_TICKS(5));
+    writingAudio.store(true);
+    size_t got = xStreamBufferReceive(playBuf, buf, sizeof buf, 0);
     if (got >= 2) {
       ampWrite(buf, got / 2);  // scales buf to the volume in place
-      if (aecOn && aec) pushRef(buf, got / 2);
-      lastPlayMs = millis();
+      // Keep a local reference even without a server guard or upstream barge-in.
+      pushRef(buf, got / 2);
+      uint32_t playedAt = millis();
+      lastPlayMs.store(playedAt);
+      lastReplyPlayedMs.store(playedAt);
+      writingAudio.store(false);
     } else {
-      running = false;  // ran dry: end of the reply, or a gap; rebuffer either way
-      playGaps++;
+      writingAudio.store(false);
+      running = false;
+      if (replyEnded.load()) timing.complete();
+      else {
+        timing.gap();
+        playGaps++;
+      }
     }
   }
 }
@@ -308,53 +414,128 @@ static void playOfflineCue() {
   playWav(LittleFS.exists("/ai_offline.wav") ? "/ai_offline.wav" : "/stop.wav");
 }
 
-static void finish(bool offline) {
+static void finish(bool offline, bool sendEnd = true, bool discard = false) {
   if (state == State::Idle) return;
   // Idle first: disconnect() fires the DISCONNECTED callback, which calls
   // finish() again, and that second pass printed the stats twice.
   // [TH] ตั้งเป็นว่างก่อน เพราะ disconnect() เรียกกลับ DISCONNECTED ซึ่งเรียก finish() ซ้ำ ทำให้พิมพ์สถิติสองครั้ง
+  wakeDing.cancel();
+  dingOnReady = false;
+  captionBoundary(true);
+  bool quiet = watching;
+  guardPlayback.store(false);
+  muteReply = false;
+  watching = watchAudio = watchCapable = turnDone = false;
+  watchRetry = millis() + 3000;
   setState(State::Idle);
   recStop();
   recLen = recPos = 0;
-  if (ws.isConnected()) {
+  if (sendEnd && ws.isConnected()) {
     ws.sendTXT("{\"type\":\"end\"}");
     if (!convOnStandby) ws.disconnect();  // a standby socket stays for the next wake word
   }
   convOnStandby = false;
   micStatsReport("[VOICE] mic sent");
-  say("[VOICE] speaker: %lu gaps (replies included), %lu bytes dropped\n", (unsigned long)playGaps,
+  say("[VOICE] speaker: %lu mid-reply gaps, %lu bytes dropped\n", (unsigned long)playGaps,
       (unsigned long)playDropped);
   // Let a reply still in the buffer finish before the cue changes the rate.
   // [TH] ให้เสียงตอบที่ค้างในบัฟเฟอร์เล่นจบก่อน แล้วค่อยเปลี่ยนอัตราสุ่มสำหรับเสียงแจ้ง
-  while (playing()) delay(20);
+  replyEnded.store(true);
+  if (discard || quiet || motionActive.load()) {
+    xStreamBufferReset(playBuf);
+    return;
+  }
+  uint32_t start = millis();
+  while (playing()) {
+    if (motionActive.load() || !PlaybackTiming::draining(
+            start, millis(), PLAY_BUF_BYTES * 1000 / (PLAY_RATE * 2), ECHO_TAIL_MS)) {
+      xStreamBufferReset(playBuf);
+      say("[VOICE] skipped cue while draining audio\n");
+      return;
+    }
+    delay(20);
+  }
+  if (motionActive.load()) return;
   if (offline) playOfflineCue();
   else beepDown();  // "the conversation closed" — เสียงลงแจ้งว่าจบบทสนทนา
+}
+
+static void monitorFault() {
+  if (motionActive.load()) stopHeard.store(true);
+}
+
+static void enterWatch() {
+  wakeDing.cancel();
+  watching = true;
+  watchAudio = false;
+  watchFill = 0;
+  watchAt = keepAt = millis();
+  turnDone = false;
+  micFill = 0;
+  ws.sendTXT("{\"type\":\"watch\",\"wake_kws\":true}");
+  say("[VOICE] light sleep\n");
+}
+
+static void resumeTalk(bool fromWake) {
+  if (monitorFirst) {
+    startedMs = millis();
+    monitorFirst = false;
+  }
+  watching = watchAudio = turnDone = muteReply = false;
+  preroll.reset();
+  uplinkEnvelope.reset();
+  gateOpenUntil = 0;
+  engaged = false;
+  lastActivityMs = lastTalkMs = millis();
+  if (ws.sendTXT("{\"type\":\"resume\"}") && fromWake) wakeDing.request();
+  say("[VOICE] awake\n");
 }
 
 static void onText(const uint8_t* payload, size_t len) {
   // Nothing on the idle standby link means a conversation: an older server
   // that does not know standby would send "ready" here. [TH] ตอนว่างไม่มีข้อความใดต้องทำอะไร ถ้าเซิร์ฟเวอร์รุ่นเก่าส่ง "ready" มาก็ข้าม
-  if (state == State::Idle) return;
   JsonDocument doc;
   if (deserializeJson(doc, payload, len)) return;
   const char* type = doc["type"] | "";
+  if (state == State::Idle) {
+    // A direct stop can race the close of the voice channel on the standby socket.
+    if (motionActive.load() && !strcmp(type, "stop_motion")) stopHeard.store(true);
+    if (!strcmp(type, "capabilities")) monitorAvailable = doc["light"] | false;
+    return;
+  }
   if (!strcmp(type, "ready")) {
     say("[VOICE] ready after %lu ms (TLS+socket %lu ms, server %lu ms)\n",
         (unsigned long)(millis() - connectT0), (unsigned long)(socketT - connectT0),
         (unsigned long)(millis() - socketT));
     gotReady = true;
+    guardPlayback.store(doc["guard_pcm"] | false);
+    watchCapable = doc["light"] | false;
+    if (watching) {
+      recStop();
+      recLen = recPos = 0;
+      if (!watchCapable) { finish(false); return; }
+      // A monitor resumes without another ready packet. The last cue can
+      // leave I2S at 16 kHz even though assistant audio is always 24 kHz.
+      ampRate(PLAY_RATE);
+      sendGain = SEND_BOOST;
+      noiseFloor = 400.0f;
+      micStatsReset();
+      playGaps = playDropped = 0;
+      setState(State::Listening);
+      enterWatch();
+      return;
+    }
     engaged = false;
     sendGain = SEND_BOOST;
     noiseFloor = 400.0f;
     gateOpenUntil = 0;
-    gateCount = 0;
-    memset(gateOpen, 0, sizeof gateOpen);
+    preroll.reset();
+    uplinkEnvelope.reset();
     // "Talk now". The mic hears the beep, so playing() is held on through
     // the echo tail and those samples are drained, not sent.
     // [TH] "พูดได้เลย" ไมค์ได้ยินเสียงบี๊บด้วย จึงให้ playing() เป็นจริงต่ออีกช่วงหางเสียง แล้วทิ้งเสียงช่วงนั้นไม่ส่ง
-    // With a recording running, the user was told to talk at the wake word and
-    // may be mid-sentence, so no beep here. A check-in still gets one.
-    // [TH] ถ้ากำลังบันทึกอยู่ ผู้ใช้ถูกบอกให้พูดตั้งแต่คำปลุกและอาจกำลังพูด จึงไม่มีเสียงบี๊บตรงนี้ ส่วนการถามอาการยังมี
+    // The user may already be speaking. Only beep if recording was unavailable or this is a check-in.
+    // [TH] ผู้ใช้อาจพูดต่อทันทีหลังคำปลุก จึงไม่ส่งเสียงแทรกขณะอัด
     if (!recKeep) {
       recStop();
       recLen = recPos = 0;
@@ -365,17 +546,59 @@ static void onText(const uint8_t* payload, size_t len) {
     lastTalkMs = millis();
     ampRate(PLAY_RATE);
     setState(State::Listening);
+    if (dingOnReady && recKeep) wakeDing.request();  // otherwise beep() already played
+    dingOnReady = false;
     micStatsReset();
     playGaps = playDropped = 0;
+  } else if (!strcmp(type, "light_closed") && watchCapable) {
+    // Back to local wake only. A running cycle independently re-arms monitoring.
+    finish(false, false);
+  } else if (!strcmp(type, "guard_failed")) {
+    guardPlayback.store(false);
+    monitorFault();
+    say("[VOICE] playback detector unavailable\n");
+  } else if (!strcmp(type, "watch_ready") && watching) {
+    if ((doc["failed"] | false) || (watchAudio && !(doc["audio"] | false))) monitorFault();
+    watchAudio = doc["audio"] | false;
+    say("[VOICE] light sleep, server detector %s\n", watchAudio ? "on" : "off");
+  } else if (!strcmp(type, "wake") && watching) {
+    resumeTalk(true);
   } else if (!strcmp(type, "transcript")) {
     lastTalkMs = millis();
+    const char* role = doc["role"] | "";
+    const char* part = doc["text"] | "";
+    if (!watching && (!strcmp(role, "ai") || !strcmp(role, "user"))) {
+      size_t length = strlen(part);
+      if (length > 84) {
+        part += length - 84;
+        while ((*part & 0xc0) == 0x80) ++part;
+      }
+      portENTER_CRITICAL(&captionMux);
+      captions.add(role[0] == 'a', part);
+      portEXIT_CRITICAL(&captionMux);
+    }
     say("[VOICE] %s: %s\n", (const char*)(doc["role"] | "?"), (const char*)(doc["text"] | ""));
   } else if (!strcmp(type, "close")) {
     say("[VOICE] server closed the conversation after the goodbye\n");
     finish(false);
+  } else if (!strcmp(type, "stop_motion")) {
+    stopHeard.store(true);
+    stopAudio.store(true);
+    say("[VOICE] stop requested by the voice server\n");
+  } else if (!strcmp(type, "turn_complete")) {
+    captionBoundary(false);
+    turnDone = true;
+    muteReply = false;
+    replyEnded.store(true);
   } else if (!strcmp(type, "interrupted")) {
+    captionBoundary(false);
+    wakeDing.cancel();
+    lastReplyPlayedMs.store(0);
+    turnDone = muteReply = false;
+    replyEnded.store(true);
     xStreamBufferReset(playBuf);
   } else if (!strcmp(type, "error")) {
+    monitorFault();
     const char* code = doc["code"] | "?";
     say("[VOICE] server error: %s\n", code);
     // busy means a conversation for this device is already open (often the
@@ -391,6 +614,9 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       onText(payload, len);
       break;
     case WStype_BIN:
+      if (state == State::Idle || watching || muteReply || len < 2) break;
+      turnDone = false;
+      replyEnded.store(false);
       // Drops what does not fit rather than block the socket task.
       // [TH] ส่วนที่ไม่พอที่ใส่จะถูกทิ้ง ดีกว่าทำให้งานซ็อกเก็ตค้าง
       playDropped += (len & ~1u) - xStreamBufferSend(playBuf, payload, len & ~1u, 0);
@@ -398,6 +624,8 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
     case WStype_CONNECTED:
       if (state == State::Idle) {  // the standby link, not a conversation
         standbyUp = true;
+        monitorAvailable = false;
+        ws.sendTXT("{\"type\":\"capabilities\"}");
         standbyTrying = false;
         say("[VOICE] standby link up after %lu ms, heap %lu B, largest block %lu B\n",
             (unsigned long)(millis() - standbyStart), (unsigned long)ESP.getFreeHeap(),
@@ -412,6 +640,8 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       say("[VOICE] socket error: %.*s\n", (int)len, payload ? (const char*)payload : "");
       break;
     case WStype_DISCONNECTED:
+      if (len && payload) say("[VOICE] socket closed: %.*s\n", (int)(len > 72 ? 72 : len), payload);
+      if (standbyUp || state != State::Idle) monitorFault();
       standbyUp = false;
       if (state == State::Idle) {
         if (standbyTrying || convOnStandby) say("[VOICE] standby link down\n");
@@ -440,7 +670,7 @@ static void voiceLevelNext() {
 
 static void wakeRelease();
 
-static void start(bool checkin) {
+static void start(bool checkin, bool monitor = false, bool fromWake = false) {
   connectT0 = millis();
   socketT = connectT0;
   xSemaphoreTake(cfgLock, portMAX_DELAY);
@@ -448,7 +678,7 @@ static void start(bool checkin) {
   uint16_t port = cfgPort;
   bool tls = cfgTls;
   xSemaphoreGive(cfgLock);
-  if (WiFi.status() != WL_CONNECTED || !port) {
+  if (!netWifiUp() || !port) {
     say(port ? "[VOICE] no Wi-Fi\n" : "[VOICE] no server URL set\n");
     playOfflineCue();
     return;
@@ -468,20 +698,27 @@ static void start(bool checkin) {
   bool viaStandby = false;
 #endif
   gotReady = false;
+  conversation = !checkin;
+  dingOnReady = fromWake;
   goodbyeAt = 0;
   micFill = 0;
+  replyEnded.store(true);
+  lastReplyPlayedMs.store(0);
   xStreamBufferReset(playBuf);
   startedMs = millis();
 #if WAKE_ENGINE == 2
-  mwwReset();  // the models forget the idle audio: the stop word starts clean
-  stopHeard = false;
+  mwwResetWake();  // preserve the stop detector across the wake boundary
 #endif
   setState(State::Connecting);
-  recStart(!checkin);
+  bootWatch = false;
+  watching = monitorFirst = monitor;
+  recStart(!checkin && !monitor, !fromWake && !monitor);
   if (viaStandby) {
     socketT = millis();
     say("[VOICE] standby link is up, sending begin\n");
-    ws.sendTXT(checkin ? "{\"type\":\"begin\",\"checkin\":true}" : "{\"type\":\"begin\"}");
+    if (monitor) ws.sendTXT("{\"type\":\"monitor\"}");
+    else if (!checkin && monitorAvailable) ws.sendTXT("{\"type\":\"begin\",\"light\":true}");
+    else ws.sendTXT(checkin ? "{\"type\":\"begin\",\"checkin\":true}" : "{\"type\":\"begin\"}");
     return;
   }
   say("[VOICE] %s://%s:%u, heap %lu B free, largest block %lu B\n", tls ? "wss" : "ws", host.c_str(), port,
@@ -504,14 +741,8 @@ static void start(bool checkin) {
 // [TH] เปิด ถือ และเปิดใหม่ลิงก์ตอนว่าง ทำงานเฉพาะตอนว่าง ถ้าล้มเหลวจะทิ้งแล้วลองใหม่ทุก 30 วินาที
 static void standbyTick() {
 #if VOICE_STANDBY
-  if (standbyReset) {
-    standbyReset = false;
-    if (standbyUp || standbyTrying) ws.disconnect();
-    standbyUp = standbyTrying = false;
-    standbyRetryAt = 0;
-  }
   if (standbyUp) {
-    ws.loop();
+    ws.poll();
     if (millis() - standbyLogAt > 60000) {
       standbyLogAt = millis();
       say("[VOICE] standby link held, heap %lu B, largest block %lu B\n", (unsigned long)ESP.getFreeHeap(),
@@ -520,7 +751,8 @@ static void standbyTick() {
     return;
   }
   if (standbyTrying) {
-    ws.loop();
+    ws.poll();
+    if (!standbyTrying) return;
     if (millis() - standbyStart > STANDBY_TRY_MS) {
       say("[VOICE] standby link did not open, retrying later\n");
       ws.disconnect();
@@ -535,7 +767,7 @@ static void standbyTick() {
   uint16_t port = cfgPort;
   bool tls = cfgTls;
   xSemaphoreGive(cfgLock);
-  if (WiFi.status() != WL_CONNECTED || !port) return;
+  if (!netWifiUp() || !port) return;
   static const Url home = parseUrl(DEFAULT_SERVER_URL);
   bool sendToken = tls && SERVER_TOKEN[0] && host == home.host;
   ws.setExtraHeaders(sendToken ? "Authorization: Bearer " SERVER_TOKEN : "");
@@ -589,12 +821,58 @@ static const int WAKE_GAIN = 4;
 //      voiceTakeStop() ส่งต่อให้ loop() ซึ่งสั่งหยุดรอบเหมือนปุ่ม STOP และคำสั่งหยุดจากเซิร์ฟเวอร์
 //      (ขาลงก่อนแล้วเครื่องค่อยหยุด) การหยุดโดยไม่จำเป็นไม่เป็นอันตราย แต่การไม่หยุดเป็นอันตราย
 bool voiceTakeStop() {
-  bool h = stopHeard;
-  stopHeard = false;
-  return h;
+  return stopHeard.exchange(false);
 }
 
-static void stopFeed(const int16_t* s, size_t n) {
+#include "pain_detector.h"
+#include "wake_extra.h"
+#include "wake_vote.h"
+
+static PainDetector detector;  // FFT scratch shared by the two local classifiers
+
+// The recorder owns the mic while connecting. recStop() hands it back
+// before live streaming or idle monitoring resumes.
+static bool painFeed(const int16_t* s, size_t n) {
+  static uint32_t last = 0;
+  uint32_t now = millis();
+  if (!motionActive.load()) {
+    if (last) detector.reset();
+    last = 0;
+    return false;
+  }
+  if (!last || now - last > 120) detector.reset();
+  last = now;
+  if (!detector.feed(s, n)) return false;
+  say("[VOICE] offline pain keyword candidate\n");
+#if defined(MEDFLEX_PAIN_STOP) && MEDFLEX_PAIN_STOP
+  stopHeard.store(true);
+  stopAudio.store(state != State::Idle);
+  return true;
+#else
+  return false;
+#endif
+}
+
+static void stopFeed(const int16_t* s, size_t n, bool duringPlayback=false) {
+  static PainEcho echo;
+
+  if (duringPlayback && motionActive.load()) {
+    uint32_t now=millis();
+    portENTER_CRITICAL(&historyLock);
+    uint32_t stamp = historyAt;
+    echo = speakerHistory;
+    portEXIT_CRITICAL(&historyLock);
+    bool fresh = stamp && (int32_t)(now - stamp) <= 180;
+    int16_t local[PainEcho::Block];
+    for (size_t offset=0;offset<n;offset+=PainEcho::Block) {
+      size_t len=min(n-offset,(size_t)PainEcho::Block);
+      memcpy(local,s+offset,len*sizeof(int16_t));
+      if (fresh && len == PainEcho::Block) echo.filterBlock(local);
+      painFeed(local,len);
+    }
+  } else {
+    painFeed(s,n);
+  }
 #if WAKE_ENGINE == 2
   if (!mwwStopLoaded()) return;
   int16_t b[320];
@@ -614,8 +892,15 @@ static void stopFeed(const int16_t* s, size_t n) {
 
 // One echo-cancelled chunk of mic audio to the server while the reply plays.
 // [TH] ส่งเสียงไมค์ที่ตัดเสียงสะท้อนแล้วหนึ่งช่วงไปเซิร์ฟเวอร์ ระหว่างเล่นเสียงตอบ
-static void aecTick() {
-  if (micReadRaw(aecMic, aecChunk) < (size_t)aecChunk) return;  // partial chunk: dropped
+// Odd-length tagged PCM is negotiated in ready. It is never an AI input.
+// Always run locally during playback. Upload only in negotiated guard or manual barge-in mode.
+static void aecTick(bool guard) {
+  size_t received = micReadRaw(aecMic, aecChunk);
+  if (!received) return;
+  // A short read must not reuse old samples. Keep the valid local audio.
+  if (received < (size_t)aecChunk) {
+    memset(aecMic + received, 0, (aecChunk - received) * sizeof(int16_t));
+  }
   size_t avail = xStreamBufferBytesAvailable(refBuf) / 2;
   while (avail > aecChunk + REF_MAX_LEAD) {  // the speaker copy ran ahead: drop its oldest part
     size_t d = min(avail - aecChunk - REF_MAX_LEAD, (size_t)aecChunk);
@@ -626,31 +911,39 @@ static void aecTick() {
   memset(aecRef + r, 0, (aecChunk - r) * 2);  // before playback starts the speaker is silent
   aec_process(aec, aecMic, aecRef, aecOut);
   micApplyGain(aecOut, aecChunk);
-  stopFeed(aecOut, aecChunk);
-  sendBoost(aecOut, aecChunk);
-  ws.sendBIN((uint8_t*)aecOut, aecChunk * 2);
+  stopFeed(aecOut, received, true);
+  // Local AEC is independent of the two opt-in upstream modes.
+  if (!guard && !aecOn) return;
+  if (guard) {
+    static uint8_t packet[5 + 2 * 800];
+    // AEC chunk sizes depend on the installed ESP-SR build.
+    for (int offset = 0; offset < (int)received; offset += 800) {
+      int n = min(800, (int)received - offset);
+      memcpy(packet, "MFG1", 5);
+      memcpy(packet + 5, aecOut + offset, n * 2);
+      if (!ws.sendBIN(packet, 5 + n * 2)) {
+        monitorFault();
+        break;
+      }
+    }
+  } else if (aecOn) {
+    sendBoost(aecOut, received);
+    ws.sendBIN((uint8_t*)aecOut, received * 2);
+  }
 }
 
 // One SEND_SAMPLES block in micBuf through the noise gate and out.
 // [TH] ส่งเสียงหนึ่งช่วงใน micBuf ผ่านประตูตัดเสียงรบกวนแล้วส่งออก
 static void gateSend() {
-  // Noise gate. Boosted, the board's hiss sounded like ongoing speech, so
-  // Gemini never saw the user stop (bench 2026-12-04: it answered ~65 s
-  // late), and clicks above a fixed peak level kept the silence timer from
-  // firing. A block is speech when its RMS is well above the tracked noise
-  // floor; outside speech (plus a short hangover) true silence is sent.
-  // [TH] ประตูตัดเสียงรบกวน เสียงซ่าที่ถูกขยายทำให้ Gemini คิดว่ายังพูดอยู่ (ทดสอบ 2026-12-04 ตอบช้าราว 65 วินาที)
-  //      และเสียงคลิกที่เกินระดับพีคคงที่ทำให้ตัวจับเวลาความเงียบไม่ทำงาน ช่วงที่ RMS สูงกว่าระดับเสียงรบกวน
-  //      มากพอจึงนับเป็นเสียงพูด นอกนั้น (บวกช่วงค้างสั้น ๆ) ส่งความเงียบจริงแทน
-  // Blocks wait GATE_PRE blocks (200 ms) before they go out, so a word's
-  // quiet start is sent too: a gate without it chopped the onsets and
-  // Gemini understood nothing (offline test on the board's own recording).
-  // [TH] หน่วงไว้ GATE_PRE ช่วง (200 ms) ก่อนส่ง เพื่อให้ต้นคำที่เบาถูกส่งไปด้วย
-  //      ถ้าไม่หน่วง ต้นคำถูกตัดและ Gemini ฟังไม่ออกเลย (ทดสอบกับเสียงที่บอร์ดอัดเอง)
+  // Use RMS for speech timers and reduce the background between words.
+  // Do not replace whole frames of a quiet voice with digital silence.
   double sq = 0;
   for (size_t i = 0; i < SEND_SAMPLES; i++) sq += (double)micBuf[i] * micBuf[i];
   float rms = sqrtf(sq / SEND_SAMPLES);
-  bool speech = rms > noiseFloor * GATE_RATIO && rms > GATE_MIN_RMS;
+  // Keep quieter syllables once speech has started. Background noise
+  // still has to clear the original threshold to open a new utterance.
+  bool inSpeech = gateOpenUntil && (int32_t)(gateOpenUntil - millis()) > 0;
+  bool speech = rms > noiseFloor * (inSpeech ? 1.55f : GATE_RATIO) && rms > GATE_MIN_RMS;
   if (!speech) noiseFloor = 0.9f * noiseFloor + 0.1f * rms;  // average of the quiet blocks
   else {
     // The floor also creeps up during "speech", so a noise that starts
@@ -668,32 +961,32 @@ static void gateSend() {
       say("[VOICE] gate open: RMS %.0f, floor %.0f\n", rms, noiseFloor);
     }
   }
-  uint8_t slot = gateCount % (GATE_PRE + 1);
-  memcpy(gateRing + slot * SEND_SAMPLES, micBuf, sizeof micBuf);
-  gateOpen[slot] = (int32_t)(gateOpenUntil - millis()) > 0;
-  gateCount++;
-  if (gateCount > GATE_PRE) {
-    // The oldest block goes out if it or any newer block is open.
-    // [TH] ส่งช่วงที่เก่าที่สุด ถ้าตัวมันหรือช่วงใหม่กว่าเปิดอยู่
-    int16_t* out = gateRing + (gateCount % (GATE_PRE + 1)) * SEND_SAMPLES;
-    bool on = false;
-    for (uint8_t i = 0; i <= GATE_PRE; i++) on |= gateOpen[i];
-    if (on) sendBoost(out, SEND_SAMPLES);
-    else memset(out, 0, SEND_SAMPLES * 2);
-    ws.sendBIN((uint8_t*)out, SEND_SAMPLES * 2);
-  }
+  bool open = speech || (gateOpenUntil && (int32_t)(gateOpenUntil - millis()) > 0);
+  preroll.push(gateRing, micBuf, open, [](int16_t* out, bool voiced) {
+    // Preserve low-level syllables for the server filter. Keep the original
+    // detector and stop-word input independent from the outgoing gain.
+    sendBoost(out, SEND_SAMPLES);
+    uplinkEnvelope.apply(out, SEND_SAMPLES, voiced);
+    ws.sendBIN((uint8_t*)out, SEND_SAMPLES * sizeof(int16_t));
+  });
 }
 
 static void tick() {
   if (state == State::Idle) return;
-  ws.loop();
-  if (stopAudio) {
-    stopAudio = false;
+  ws.poll();
+  if (state == State::Idle) return;
+  if (stopAudio.exchange(false)) {
+    wakeDing.cancel();
+    dingOnReady = false;
+    muteReply = !turnDone && !watching && playing();
+    lastReplyPlayedMs.store(0);
+    replyEnded.store(true);
     xStreamBufferReset(playBuf);
     if (ws.isConnected()) ws.sendTXT("{\"type\":\"stop_audio\"}");
   }
   if (state == State::Connecting) {
     if (millis() - startedMs > CONNECT_TIMEOUT_MS) {
+      monitorFault();
       say("[VOICE] server did not answer\n");
       finish(true);
       return;
@@ -705,8 +998,28 @@ static void tick() {
   // Hard cap: noise or echo can keep the silence timer from ever firing, and
   // every second open is billed by the AI provider.
   // [TH] จำกัดเวลาสูงสุด เสียงรบกวนหรือเสียงสะท้อนอาจทำให้ตัวจับเวลาความเงียบไม่ทำงาน และทุกวินาทีที่เปิดอยู่เสียค่าใช้จ่าย
-  if (millis() - startedMs > MAX_TALK_MS) {
+  if (!watching && millis() - startedMs > MAX_TALK_MS) {
     say("[VOICE] %lu s limit reached, closing\n", (unsigned long)(MAX_TALK_MS / 1000));
+    finish(false);
+    return;
+  }
+  if (watching) {
+    if (motionActive.load()) {
+      watchAt = millis();
+      checkinWanted = false;
+    }
+    if (millis() - watchAt >= LIGHT_MS || checkinWanted || (!monitorFirst && millis() - startedMs > MAX_TALK_MS)) {
+      finish(false);
+    } else if (millis() - keepAt >= 2000) {
+      keepAt = millis();
+      ws.sendTXT("{\"type\":\"keep\"}");
+    }
+    return;
+  }
+  // turn_complete drains the speaker. Only the silence deadline ends a conversation.
+  if (conversation && !playing() && !recOn && recPos >= recLen &&
+      PlaybackTiming::conversationExpired(millis(), lastActivityMs, lastTalkMs)) {
+    say("[VOICE] 300 s idle, ending conversation\n");
     finish(false);
     return;
   }
@@ -731,7 +1044,11 @@ static void tick() {
       }
       if (recLen - recPos < SEND_SAMPLES) {
         recStop();
+        // The recorder may finish another 160 samples while recStop waits.
+        // Drain complete packets next tick. Only a partial packet fits before
+        // the next live 160-sample read.
         size_t rest = recLen - recPos;
+        if (rest >= SEND_SAMPLES) return;
         rest -= rest % 160;  // whole noise-suppressor frames
         memcpy(micBuf, recBuf + recPos, rest * 2);
         micClean(micBuf, rest);
@@ -746,21 +1063,35 @@ static void tick() {
     lastTalkMs = millis();
     engaged = true;
     micFill = 0;
-    if (aecOn && aec) {
-      aecTick();
+    bool guard = motionActive.load() && guardPlayback.load();
+    if (guard && !aec) monitorFault();
+    if (aec) {
+      aecTick(guard);
       return;
     }
     int16_t drop[160];
     micStatsCount(false);
-    micRead(drop, 160);
+    size_t received = micRead(drop, 160);
     micStatsCount(true);
-    stopFeed(drop, 160);
+    stopFeed(drop, received, true);
     return;
   }
   if (refBuf && xStreamBufferBytesAvailable(refBuf)) xStreamBufferReset(refBuf);
-  micFill += micReadClean(micBuf + micFill, SEND_SAMPLES - micFill);
+  // Keep servicing the socket between 10 ms noise-suppression frames.
+  static_assert(SEND_SAMPLES % 160 == 0, "whole mic frames required");
+  if (micFill > SEND_SAMPLES - 160 || micFill % 160) {
+    say("[MIC] invalid fill %u, resetting packet\n", (unsigned)micFill);
+    micFill = 0;
+  }
+  size_t got = micReadRaw(micBuf + micFill, 160);
+  if (got != 160) {
+    say("[MIC] short read %u/160\n", (unsigned)got);
+    return;
+  }
+  micClean(micBuf + micFill, got);
+  if (got) stopFeed(micBuf + micFill, got);
+  micFill += got;
   if (micFill == SEND_SAMPLES) {
-    stopFeed(micBuf, SEND_SAMPLES);
     gateSend();
     micFill = 0;
   }
@@ -772,6 +1103,7 @@ static void tick() {
     }
     return;
   }
+  if (conversation) return;
   uint32_t quietLimit = engaged ? SILENCE_CLOSE_MS : START_GRACE_MS;
   if (engaged && millis() - lastActivityMs > quietLimit && ws.isConnected()) {
     say("[VOICE] %lu s of silence, asking the AI to say goodbye\n", (unsigned long)(quietLimit / 1000));
@@ -1000,7 +1332,7 @@ static void wakeStats() {
   say("[WAKE] %s, fed %lu chunks, fetched %lu, failed %lu, input volume %.1f dB, peak %d\n", afeData ? "on" : "off",
       (unsigned long)wakeFeeds, (unsigned long)wakeFetches, (unsigned long)wakeFails, wakeVolume, wakePeak);
   uint32_t n = wakeRawN ? wakeRawN : 1, on = wakeOutN ? wakeOutN : 1;
-  say("[WAKE] raw mean %ld rms %.0f | fed peak %d clipped %lu | out rms %.0f peak %d\n", (long)(wakeRawSum / n),
+  say("[WAKE] raw mean %ld rms %.0f | fed peak %d x4 would clip %lu | out rms %.0f peak %d\n", (long)(wakeRawSum / n),
       sqrt(wakeRawSq / n), wakePeak, (unsigned long)wakeClipped, sqrt(wakeOutSq / on), wakeOutPeak);
   wakePeak = 0;
   wakeRawSum = 0;
@@ -1062,16 +1394,21 @@ static void wakeBegin() {
 
 static void wakeFeed() {
 #if WAKE_ENGINE == 2
+  static WakeExtra extra;
+  static WakeVote vote;
+  static uint32_t previous=0;
   // The model stays loaded (its arena is in PSRAM); it only forgets the audio
   // from before the conversation.
   // [TH] โมเดลโหลดค้างไว้ (หน่วยความจำอยู่ใน PSRAM) แค่ลืมเสียงก่อนบทสนทนา
-  if (!mwwOn) return;
-  if (state != State::Idle) {
+  if (!mwwOn && !motionActive.load()) return;
+  if (state != State::Idle && !(watching && state == State::Listening)) {
     mwwStale = true;
     return;
   }
-  if (mwwStale) {
-    mwwReset();
+  if (mwwOn && mwwStale) {
+    mwwResetWake();
+    extra.reset();
+    vote.reset();
     mwwStale = false;
   }
 #else
@@ -1084,21 +1421,60 @@ static void wakeFeed() {
   if (!afeData) return;
 #endif
   if (micReadRaw(wakeBuf, wakeChunk) == (size_t)wakeChunk) {
+#if WAKE_ENGINE == 2
+    if (painFeed(wakeBuf, wakeChunk)) {
+      wakeHeard = false;
+      return;
+    }
+    if (!mwwOn) return;
+    uint32_t sampleTime=millis();
+    if (sampleTime-previous>120) {
+      extra.reset();
+      vote.reset();
+    }
+    previous=sampleTime;
+    bool secondary=extra.feed(detector,wakeBuf,wakeChunk);
+#endif
     // Gain 1 suits the AI but leaves speech too quiet for WakeNet, so the
     // wake path gets its own boost, clamped so loud bursts don't wrap.
     // [TH] เกน 1 เหมาะกับ AI แต่เสียงเบาเกินสำหรับ WakeNet จึงขยายเฉพาะทางคำปลุก และตัดไม่ให้ล้นตอนเสียงดัง
+    int rawPeak = 0;
     for (int i = 0; i < wakeChunk; i++) {
       int raw = wakeBuf[i];
+      rawPeak = max(rawPeak, abs(raw));
       wakeRawSum += raw;
       wakeRawSq += (double)raw * raw;
-      int boosted = raw * WAKE_GAIN;
-      if (boosted > 32767 || boosted < -32768) wakeClipped++;
-      wakeBuf[i] = (int16_t)constrain(boosted, -32768, 32767);
-      wakePeak = max(wakePeak, abs((int)wakeBuf[i]));
+      if (raw * WAKE_GAIN > 32767 || raw * WAKE_GAIN < -32768) wakeClipped++;
       wakeRawN++;
     }
+    // Keep the quiet-room gain, but scale the whole frame when x4 would clip.
+    int gainQ8 = rawPeak ? min(WAKE_GAIN * 256, 32767 * 256 / rawPeak) : WAKE_GAIN * 256;
+    for (int i = 0; i < wakeChunk; i++) {
+      wakeBuf[i] = (int16_t)((int)wakeBuf[i] * gainQ8 / 256);
+      wakePeak = max(wakePeak, abs((int)wakeBuf[i]));
+    }
 #if WAKE_ENGINE == 2
-    if (mwwFeed(wakeBuf, wakeChunk, MWW_WAKE) & MWW_WAKE) wakeHeard = true;
+    bool guard = motionActive.load();
+    // Warm the stop model even before motion. Only act on an idle hit during a cycle.
+    uint8_t heard = mwwFeed(wakeBuf, wakeChunk, MWW_WAKE | MWW_STOP);
+    if (!guard) heard &= ~MWW_STOP;
+    bool assisted=vote.update(sampleTime,secondary,mwwWakeNear(),heard!=0);
+    if (heard & MWW_STOP) {
+      stopHeard.store(true);
+      wakeHeard = false;
+      say("[VOICE] local stop during light sleep\n");
+    } else if ((heard & MWW_WAKE) || assisted) {
+      if (assisted) say("[WAKE] confirmed weak wake phrase\n");
+      wakeHeard = true;
+    }
+    if (watching && watchAudio) {
+      memcpy(watchBuf + watchFill, wakeBuf, wakeChunk * sizeof(int16_t));
+      watchFill += wakeChunk;
+      if (watchFill == 800) {
+        ws.sendBIN((uint8_t*)watchBuf, sizeof watchBuf);
+        watchFill = 0;
+      }
+    }
 #else
     afe->feed(afeData, wakeBuf);
 #endif
@@ -1116,10 +1492,10 @@ static void recTask(void*) {
       continue;
     }
     recBusy = true;
-    // The mic DMA still holds the wake beep, and the room rings after it: the
+    // After a button cue the room rings. Only in that case the
     // first ECHO_TAIL_MS is listened to for "หยุด" but not sent to the AI.
     // [TH] DMA ของไมค์ยังมีเสียงบี๊บคำปลุกค้างอยู่ ช่วง ECHO_TAIL_MS แรกจึงฟังคำหยุดอย่างเดียว ไม่ส่งให้ AI
-    size_t skip = 16 * ECHO_TAIL_MS;
+    size_t skip = recSkipCue ? 16 * ECHO_TAIL_MS : 0;
     while (recOn) {
       if (micReadRaw(b, 160) != 160) continue;
       stopFeed(b, 160);
@@ -1137,13 +1513,29 @@ static void recTask(void*) {
 }
 
 static void voiceTask(void*) {
+  uint32_t lastConnection = 0;
   for (;;) {
+    uint32_t connection = netWifiConnection();
+    bool settingsChanged = voiceConfigChanged.exchange(false);
+    if (connection != lastConnection || settingsChanged) {
+      // Close the old socket before processing a talk button or wake word.
+      bool hadSocket = state != State::Idle || standbyUp || standbyTrying;
+      if (state != State::Idle) finish(!connection, false, true);
+      if (hadSocket) {
+        ws.disconnect();
+        say("[VOICE] socket reset after connection change\n");
+      }
+      standbyUp = standbyTrying = false;
+      // Let the control channel start first. Explicit calls bypass this delay.
+      standbyRetryAt = millis() + (connection ? 2000 : 0);
+      lastConnection = connection;
+    }
     int c = Serial.available() ? Serial.read() : -1;
     // Offline, the check-in is dropped: the "AI not available" cue after every
     // session would only be noise.
     // [TH] ถ้าออฟไลน์จะข้ามการถามอาการ เสียงแจ้งว่า AI ไม่พร้อมหลังทุกรอบมีแต่จะรบกวน
-    if (checkinWanted && WiFi.status() != WL_CONNECTED) checkinWanted = false;
-    bool woke = wakeHeard && state == State::Idle;
+    if (checkinWanted && !connection) checkinWanted = false;
+    bool woke = wakeHeard && (state == State::Idle || (watching && state == State::Listening));
     if (woke) {
       wakeHeard = false;
       say("[VOICE] wake word heard\n");
@@ -1156,10 +1548,19 @@ static void voiceTask(void*) {
       start(true);
     } else if (c == 'v' || talkPressed() || woke) {
       audioMeterOff();  // the conversation owns the mic
-      // The rising beep now: talk straight away, the board records while it connects.
-      // [TH] เสียงขึ้นตอนนี้เลย: พูดได้ทันที บอร์ดบันทึกเสียงไว้ระหว่างเชื่อมต่อ
-      if (state == State::Idle) beep();
-      toggle();
+      if (watching && state == State::Listening) resumeTalk(woke);
+      else if (woke) {
+        // The command can immediately follow the name. No blocking chirp
+        // or echo blanking here. The physical talk button keeps its cue.
+        start(false, false, true);
+      } else {
+        if (state == State::Idle) beep();
+        toggle();
+      }
+    } else if (state == State::Idle && (bootWatch || motionActive.load()) && monitorAvailable && standbyUp && ws.isConnected() &&
+               (int32_t)(millis() - watchRetry) >= 0) {
+      audioMeterOff();
+      start(false, true);
     } else if (state != State::Idle) {
       // other keys wait until the conversation ends
     } else if (c == 'l') {
@@ -1191,7 +1592,7 @@ static void voiceTask(void*) {
     // How close speech came to the wake word, to tune the cutoff from data.
     // [TH] เสียงพูดเข้าใกล้คำปลุกแค่ไหน ใช้ปรับค่าตัดสินจากข้อมูลจริง
     static uint32_t lastPeakLog = 0;
-    if (state == State::Idle && millis() - lastPeakLog > 2000) {
+    if ((state == State::Idle || watching) && millis() - lastPeakLog > 2000) {
       lastPeakLog = millis();
       uint8_t pk = mwwPeak();
       if (pk > 60) say("[WAKE] peak %u/255 (fires above %u)\n", pk, mwwCutoff());
@@ -1213,13 +1614,18 @@ void voiceBegin(const DeviceSettings& s) {
   prefs.end();
   uint8_t* storage = (uint8_t*)ps_malloc(PLAY_BUF_BYTES + 1);
   static StaticStreamBuffer_t sb;
-  playBuf = xStreamBufferCreateStatic(PLAY_BUF_BYTES, 2, storage, &sb);
+  if (!storage) {
+    say("[VOICE] no playback RAM, voice unavailable\n");
+    return;
+  }
+  playBuf = xStreamBufferCreateStatic(PLAY_BUF_BYTES + 1, 2, storage, &sb);
   // PSRAM too: the TLS handshake needs a large block of internal RAM.
   // [TH] ใช้ PSRAM เช่นกัน เพราะการเชื่อมต่อ TLS ต้องการหน่วยความจำภายในก้อนใหญ่
-  gateRing = (int16_t*)ps_malloc((GATE_PRE + 1) * SEND_SAMPLES * 2);
-  if (!gateRing) gateRing = (int16_t*)malloc((GATE_PRE + 1) * SEND_SAMPLES * 2);
+  gateRing = (int16_t*)ps_malloc(GATE_PRE * SEND_SAMPLES * 2);
+  if (!gateRing) gateRing = (int16_t*)malloc(GATE_PRE * SEND_SAMPLES * 2);
   static StaticStreamBuffer_t refSb;
-  refBuf = xStreamBufferCreateStatic(REF_BUF_BYTES, 2, (uint8_t*)ps_malloc(REF_BUF_BYTES + 1), &refSb);
+  uint8_t* refStorage = (uint8_t*)ps_malloc(REF_BUF_BYTES + 1);
+  if (refStorage) refBuf = xStreamBufferCreateStatic(REF_BUF_BYTES + 1, 2, refStorage, &refSb);
   // filter_length 4 is Espressif's recommended size; FD = full duplex.
   // [TH] filter_length 4 เป็นค่าที่ Espressif แนะนำ FD คือคุยสองทางพร้อมกัน
   aec = aec_create(16000, 4, 1, AEC_MODE_FD_LOW_COST);

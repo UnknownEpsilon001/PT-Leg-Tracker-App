@@ -1,7 +1,7 @@
 # UART link protocol (controller ↔ CYD display)
 
 Newline-delimited JSON, one message per line, over a dedicated UART (controller
-`Serial2` on GPIO 16 RX / 17 TX ↔ CYD `Serial2` on GPIO 22 RX / 27 TX,
+`Serial2` on S3 GPIO 2 RX / 1 TX ↔ CYD `Serial2` on GPIO 22 RX / 27 TX,
 cross-wired RX↔TX with a common GND). Both ends **19200 8N1**.
 
 Each line is the JSON object followed by `*` and a four-hex-digit
@@ -54,7 +54,8 @@ one-shots are single events whose loss is silent and permanent.
 |---|---|---|
 | `done` | yes | the session's only route to the SD card — a lost one is lost data |
 | `started` | yes | the start cue — a lost one is a start the machine never announced |
-| `settings` | yes | a SAVE the operator watched succeed |
+| `settings` | yes | a full settings save or a controller settings snapshot |
+| `network_settings` | yes | retries a save's unconfirmed network settings |
 | `target` | yes | a rep count they just changed |
 | `jogexit` | yes | a tap on the jog exit button |
 | `time` | yes | a lost one leaves every later session logged with `?` for a time |
@@ -80,6 +81,12 @@ otherwise restart into ids the peer still remembers and have its first messages
 discarded as repeats.
 
 ## Display → Controller
+
+- `{"t":"network_settings","ssid":..,"pass":..,"server":..,"code":..}`
+  — retry after a save without a matching settings reply. The controller keeps
+  its current or deferred timing and target values and echoes a normal `settings`
+  snapshot. A peer that predates this message ignores it. Both message types
+  share a retransmission slot, so a newer save supersedes an older snapshot.
 
 - `{"t":"settings","ssid":..,"pass":..,"server":..,"code":..,"maxtravel":..,"lift":..,"lower":..,"hold":..,"rest":..,"target":..}`
   — save from the settings screen. The controller clamps `maxtravel` to 1-20,
@@ -153,7 +160,15 @@ discarded as repeats.
   in place of the expiry timer. `jog` is true while the panel jog mode is on; a display reading an
   older controller that omits it treats it as false. `now` is the controller's
   clock (DS3231, else the system clock once SNTP or the CYD has set it), 0 when
-  nobody knows the time; the CYD shows it in its status corner.
+  nobody knows the time; the CYD shows it in its status corner. The optional
+  `voice` field reports connecting (1), listening (2), or speaking (3). An absent
+  value means the voice assistant is idle.
+- `{"t":"cap","a":0,"n":1,"s":"สวัสดี"}` carries a live transcript for the CYD.
+  `a` is 0 for the user's speech and 1 for the reply. `n` is an 8-bit turn
+  counter. Each message replaces the corresponding line with the latest
+  84 bytes or fewer of complete UTF-8 characters. No acknowledgement or retry
+  is required. State, control and safety messages take priority. Discard captions
+  when the link or conversation ends or after 15 seconds without a new caption.
 - `{"t":"settings", ...current...}` — reply to `hello`, so the CYD settings
   screen pre-fills and the main screen can show the device code. Carries the
   same fields as the `settings` message above, including `lift`, `lower` and

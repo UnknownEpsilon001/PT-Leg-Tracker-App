@@ -34,7 +34,10 @@ $sources = @(
 # [TH] ใช้ -Werror เพราะหน้าที่ของตัวแยกคือเข้มงวดกับข้อมูลไบต์
 #      คำเตือนตรงนี้คือคอมไพเลอร์สังเกตเห็นบางอย่างในตรรกะนั้น
 #      ซึ่งเป็นสิ่งที่ไฟล์ทดสอบนี้มีไว้เพื่อจับพอดี
-$compilerArgs = @("-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1") + $sources + @("-o", $exe)
+$flags = @("-std=c++17", "-Wall", "-Wextra", "-Werror", "-O1")
+# Avoid loading an incompatible libstdc++ from another Windows toolchain.
+if ($env:OS -eq "Windows_NT" -and $Compiler -match 'g\+\+(\.exe)?$') { $flags += "-static" }
+$compilerArgs = $flags + $sources + @("-o", $exe)
 
 & $Compiler $compilerArgs
 if ($LASTEXITCODE -ne 0) { throw "compile failed" }
@@ -69,4 +72,15 @@ Write-Host "buffer cap agrees: $fw bytes" -ForegroundColor Green
 $repoRoot = (Resolve-Path (Join-Path $here "..\..")).Path
 & $exe $repoRoot
 if ($LASTEXITCODE -ne 0) { throw "tests failed" }
+foreach ($test in @("motion_guard_test", "voice_timing_test", "network_stress_test")) {
+    $binary = Join-Path $outDir "$test.exe"
+    $inputs = @(Join-Path $here "$test.cpp")
+    if ($test -ne "voice_timing_test") {
+        $inputs += Join-Path $here "..\pt-leg-controller\session.cpp"
+    }
+    & $Compiler @flags @inputs -o $binary
+    if ($LASTEXITCODE -ne 0) { throw "$test compile failed" }
+    & $binary
+    if ($LASTEXITCODE -ne 0) { throw "$test failed" }
+}
 Write-Host "tests passed" -ForegroundColor Green

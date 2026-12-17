@@ -1,4 +1,6 @@
 #pragma once
+#include <esp_random.h>
+#include "link_age.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>  // JsonDocument appears in the private sender signature
 
@@ -6,6 +8,8 @@
 // รับส่งข้อความ JSON คั่นด้วยขึ้นบรรทัดใหม่ (ดู firmware/link-protocol.md)
 // UART link protocol between the controller and display boards
 // (newline-delimited JSON; see firmware/link-protocol.md).
+
+enum class LinkVoice : uint8_t { Idle, Connecting, Listening, Speaking };
 
 struct LinkState {  // สถานะที่คอนโทรลเลอร์ส่งให้จอแสดงผล
   bool running;     // กำลังทำงานอยู่หรือไม่
@@ -20,6 +24,7 @@ struct LinkState {  // สถานะที่คอนโทรลเลอร
   // Seconds until an AI-requested start confirms itself, 0 = none. Sent as "cd"
   // only while counting. [TH] วินาทีที่เหลือก่อนการเริ่มที่ AI ขอจะยืนยันเอง 0 = ไม่มี
   uint8_t countdown;
+  LinkVoice voice = LinkVoice::Idle;
 };
 
 // LinkSettings.target's wire sentinel for "this settings message did not carry
@@ -107,12 +112,13 @@ class Link {
   //      ข้อความแรกๆ หลังรีบูตจึงจะถูกทิ้งเพราะถูกมองว่าเป็นข้อความซ้ำ
   void begin(Stream* io) {
     _io = io;
-    _nextId = (uint16_t)millis();
+    _nextId = (uint16_t)esp_random();
   }
   void poll();
-  void sendSettings(const LinkSettings& s);
+  void sendSettings(const LinkSettings& s, bool networkOnly = false);
   void sendHello();
   void sendState(const LinkState& st);
+  bool sendCaption(bool ai, uint8_t turn, const char* text);
   void sendDone(const LinkDone& d);
   void sendStarted();
   // aiDirect: the CYD's "AI starts directly" toggle. It rides the 1 Hz ping so
@@ -138,20 +144,12 @@ class Link {
   // and is for diagnostics only.
   // [TH] เวลาเฟรมที่ถูกต้องล่าสุด (CRC ผ่านและแปลงได้) ใช้เป็นนาฬิกาตรวจว่าจออยู่
   //      lastRawRxMs() บันทึกทุกบรรทัดรวมสัญญาณรบกวน ใช้วินิจฉัยเท่านั้น
-  uint32_t lastRxMs() const { return _lastRx; }
+  uint32_t lastRxMs() const { return _lastRx.last; }
+  bool hasReceived() const { return _lastRx.seen; }
+  bool connectedWithin(uint32_t timeout) { return _lastRx.connected(millis(), timeout); }
   uint32_t lastRawRxMs() const { return _lastRxRaw; }
 
-  // Receive tallies. lastRxMs() is stamped for every complete line, before the
-  // JSON is parsed, so a corrupted frame keeps the link looking alive while
-  // updating nothing — which is indistinguishable from a healthy link unless the
-  // outcomes are counted separately. rxLines counts lines that arrived, rxBad
-  // the ones that failed to parse, rxUnknown the ones that parsed but carried a
-  // type this side has no handler for.
-  // [TH] ตัวนับฝั่งรับ ค่าเวลารับล่าสุดถูกบันทึกทุกบรรทัดที่มาครบ ก่อนแปลง JSON
-  //      ข้อความที่เสียหายจึงทำให้ลิงก์ดูเหมือนยังดีอยู่ทั้งที่ไม่มีอะไรถูกอัปเดต
-  //      ซึ่งแยกจากลิงก์ที่ปกติไม่ได้เลยถ้าไม่นับผลลัพธ์แยกกัน
-  //      rxLines นับบรรทัดที่เข้ามา rxBad นับบรรทัดที่แปลงไม่ผ่าน
-  //      rxUnknown นับบรรทัดที่แปลงผ่านแต่เป็นชนิดที่ฝั่งนี้ไม่มีตัวรับ
+  // Count raw lines separately from valid frames used by the watchdog.
   uint32_t rxLines = 0;
   uint32_t rxBad = 0;
   uint32_t rxUnknown = 0;
@@ -172,16 +170,13 @@ class Link {
   //      ถ้า rxNoCrc เพิ่มเรื่อยๆ และลิงก์ไม่ทำงาน แปลว่าต้องแฟลชอีกบอร์ดด้วย
   uint32_t rxCrcBad = 0;
   uint32_t rxNoCrc = 0;
-  // The most recent line that failed to parse, kept so a bench build can print
-  // what actually arrived. Counting failures says the frames are broken; only
-  // the bytes say whether they are noise, truncated, or split.
-  // [TH] บรรทัดล่าสุดที่แปลงไม่ผ่าน เก็บไว้ให้โหมดทดสอบพิมพ์ออกมาดูได้
-  //      ตัวนับบอกได้แค่ว่าข้อความเสีย แต่ตัวไบต์เท่านั้นที่บอกว่าเป็นสัญญาณรบกวน ถูกตัดสั้น หรือถูกแบ่งท่อน
-  String rxLastBad;
+  // Log the size of rejected lines. Their payload can contain Wi-Fi credentials.
+  size_t rxLastBadLen = 0;
 
   // [TH] คอลแบ็กแยกตามฝั่ง: บางตัวใช้ฝั่งคอนโทรลเลอร์ บางตัวใช้ฝั่งจอ
   void (*onSettings)(const LinkSettings&) = nullptr;   // controller side — คอนโทรลเลอร์รับค่าตั้งค่าเพื่อบันทึก
   void (*onHello)() = nullptr;                         // controller side — จอทักทาย ขอค่าปัจจุบัน
+  void (*onCaption)(bool, uint8_t, const char*) = nullptr;
   void (*onState)(const LinkState&) = nullptr;         // display side — จอรับสถานะมาแสดง
   void (*onSettingsReply)(const LinkSettings&) = nullptr; // display side — จอรับค่าตั้งค่าที่คอนโทรลเลอร์ตอบกลับ
   void (*onDone)(const LinkDone&) = nullptr;           // display side — จอรับผลสรุปตอนจบรอบไปบันทึก
@@ -221,11 +216,11 @@ class Link {
  private:
   void dispatch(const String& line);
   void emitRaw(const String& line);
-  void sendReliable(JsonDocument& d);
+  void sendReliable(JsonDocument& d, bool settings = false);
   bool seenBefore(uint16_t id);
   Stream* _io = nullptr;
   String _buf;
-  uint32_t _lastRx = 0;
+  LinkAge _lastRx;
   uint32_t _lastRxRaw = 0;
 
   struct PendingTx {
@@ -234,6 +229,7 @@ class Link {
     uint32_t nextMs;  // when to resend — เวลาที่จะส่งซ้ำ
     uint8_t tries;    // sends so far, first included — จำนวนครั้งที่ส่งไปแล้ว รวมครั้งแรก
     bool used;
+    bool settings;
   };
   PendingTx _txq[LINK_TXQ];
   uint16_t _nextId = 0;

@@ -51,7 +51,13 @@ void Link::emitRaw(const String& line) {
 
 // Sent with an id and held until the other side acknowledges it.
 // [TH] ส่งพร้อมรหัสข้อความ และเก็บไว้จนกว่าอีกฝั่งจะตอบรับ
-void Link::sendReliable(JsonDocument& d) {
+void Link::sendReliable(JsonDocument& d, bool settings) {
+  // A previously lost settings snapshot must not be replayed after its replacement.
+  if (settings) {
+    for (PendingTx& pending : _txq) {
+      if (pending.used && pending.settings) pending.used = false;
+    }
+  }
   uint16_t id = ++_nextId;
   if (id == 0) id = ++_nextId;  // 0 means "no id" on the wire — ค่า 0 หมายถึงไม่มีรหัส
   d["id"] = id;
@@ -59,7 +65,7 @@ void Link::sendReliable(JsonDocument& d) {
   emitRaw(line);
   for (int i = 0; i < LINK_TXQ; i++) {
     if (!_txq[i].used) {
-      _txq[i] = {line, id, millis() + LINK_ACK_MS, 1, true};
+      _txq[i] = {line, id, millis() + LINK_ACK_MS, 1, true, settings};
       return;
     }
   }
@@ -70,7 +76,7 @@ void Link::sendReliable(JsonDocument& d) {
   //      การมีข้อความค้างสี่ข้อความแปลว่าลิงก์มีปัญหาอยู่แล้ว
   //      และข้อความใหม่สุดคือข้อความที่ผู้ใช้จะสังเกตเห็นถ้ามันหายไป
   txDropped++;
-  _txq[0] = {line, id, millis() + LINK_ACK_MS, 1, true};
+  _txq[0] = {line, id, millis() + LINK_ACK_MS, 1, true, settings};
 }
 
 // [TH] เคยเห็นรหัสนี้มาก่อนไหม ใช้กันการทำงานซ้ำเมื่ออีกฝั่งส่งซ้ำเพราะไม่ได้รับการตอบรับ
@@ -145,7 +151,7 @@ void Link::dispatch(const String& line) {
   int start = line.indexOf('{');
   if (start < 0) {  // no payload at all — ไม่มีเนื้อข้อความเลย
     rxBad++;
-    rxLastBad = line.substring(0, 120);
+    rxLastBadLen = line.length();
     return;
   }
   if (start > 0) rxTrimmed++;
@@ -159,25 +165,25 @@ void Link::dispatch(const String& line) {
   if (star < start) {  // unchecksummed line: the other board runs an older image
                        // [TH] บรรทัดที่ไม่มีค่าตรวจสอบ แปลว่าอีกฝั่งยังเป็นเฟิร์มแวร์รุ่นเก่า
     rxNoCrc++;
-    rxLastBad = line.substring(0, 120);
+    rxLastBadLen = line.length();
     return;
   }
   String payload = line.substring(start, star);
   uint16_t want = (uint16_t)strtoul(line.c_str() + star + 1, nullptr, 16);
   if (crc16(payload.c_str(), payload.length()) != want) {
     rxCrcBad++;
-    rxLastBad = line.substring(0, 120);
+    rxLastBadLen = line.length();
     return;
   }
   JsonDocument d;
   if (deserializeJson(d, payload)) {  // malformed dropped — ข้อความเสียหายให้ทิ้ง
     rxBad++;
-    rxLastBad = line.substring(0, 120);
+    rxLastBadLen = line.length();
     return;
   }
   // Only a frame that passed the CRC and parsed counts as the display being there.
   // [TH] มีแต่เฟรมที่ผ่าน CRC และแปลงได้เท่านั้นที่นับว่าจออยู่จริง ใช้เป็นตัวเฝ้าระวังสายหลุด
-  _lastRx = millis();
+  _lastRx.received(millis());
   const char* t = d["t"] | "";
 
   // An ack clears the message it names and nothing else.
@@ -210,6 +216,9 @@ void Link::dispatch(const String& line) {
 
   if (!strcmp(t, "hello")) {
     if (onHello) onHello();
+  } else if (!strcmp(t, "cap")) {
+    if (onCaption && d["a"].is<uint8_t>() && d["a"].as<uint8_t>() <= 1 && d["n"].is<uint8_t>() && d["s"].is<const char*>())
+      onCaption(d["a"].as<uint8_t>() == 1, d["n"].as<uint8_t>(), d["s"].as<const char*>());
   } else if (!strcmp(t, "state")) {
     // Every field must be present. ArduinoJson's `| default` turns an absent key
     // into a plausible value, which for this message means a damaged frame is
@@ -225,27 +234,30 @@ void Link::dispatch(const String& line) {
     if (d["running"].isNull() || d["phase"].isNull() || d["elapsed"].isNull() ||
         d["reps"].isNull() || d["target"].isNull()) {
       rxBad++;
-      rxLastBad = line.substring(0, 120);
+      rxLastBadLen = line.length();
       return;
     }
     if (onState) {
       LinkState s{d["running"] | false, d["phase"] | 0, d["elapsed"] | 0u,
                   (uint16_t)(d["reps"] | 0), (uint16_t)(d["target"] | 0), d["wifi"] | false,
                   d["server"] | false, d["jog"] | false, d["now"] | 0u,
-                  (uint8_t)(d["cd"] | 0)};
+                  (uint8_t)(d["cd"] | 0), static_cast<LinkVoice>(d["voice"] | 0)};
       onState(s);
     }
-  } else if (!strcmp(t, "settings")) {
-    LinkSettings s;
+  } else if (!strcmp(t, "settings") || !strcmp(t, "network_settings")) {
+    const bool networkOnly = !strcmp(t, "network_settings");
+    LinkSettings s{};
     s.ssid = (const char*)(d["ssid"] | "");
     s.pass = (const char*)(d["pass"] | "");
     s.server = (const char*)(d["server"] | "");
     s.code = (const char*)(d["code"] | "");
-    s.maxTravel = d["maxtravel"] | 0;
-    s.lift = d["lift"] | (uint16_t)0;
-    s.lower = d["lower"] | (uint16_t)0;
-    s.hold = d["hold"] | 0;
-    s.rest = d["rest"] | 0;
+    if (!networkOnly) {
+      s.maxTravel = d["maxtravel"] | 0;
+      s.lift = d["lift"] | (uint16_t)0;
+      s.lower = d["lower"] | (uint16_t)0;
+      s.hold = d["hold"] | 0;
+      s.rest = d["rest"] | 0;
+    }
     // 0 is a legal target ("run until STOP"), unlike lift/lower/hold/rest above,
     // so an absent field cannot decode to 0 the way theirs do — that would
     // silently switch a machine configured to stop after N reps into running
@@ -255,9 +267,9 @@ void Link::dispatch(const String& line) {
     //      ข้างบน ฟิลด์ที่หายไปจึงถอดรหัสเป็น 0 แบบเดียวกับฟิลด์เหล่านั้นไม่ได้
     //      เพราะจะเปลี่ยนเครื่องที่ตั้งให้หยุดหลังครบ N ครั้งให้กลายเป็นทำไม่จำกัดแบบเงียบๆ
     //      จึงใช้ LINK_TARGET_ABSENT เป็นค่าบอกสถานะนอกช่วงแทน ดู link.h และ link-protocol.md
-    s.target = d["target"] | LINK_TARGET_ABSENT;
+    s.target = networkOnly ? LINK_TARGET_ABSENT : (d["target"] | LINK_TARGET_ABSENT);
     if (onSettings) onSettings(s);            // controller consumes a save — ฝั่งคอนโทรลเลอร์นำไปบันทึก
-    else if (onSettingsReply) onSettingsReply(s);  // display consumes a reply — ฝั่งจอรับค่าที่ตอบกลับ
+    else if (!networkOnly && onSettingsReply) onSettingsReply(s);
   } else if (!strcmp(t, "done")) {
     if (onDone) {
       LinkDone dn{d["elapsed"] | 0u, (uint16_t)(d["reps"] | 0),
@@ -339,6 +351,17 @@ void Link::sendPing(bool aiDirect) {
   if (aiDirect) d["ai"] = true;  // absent = confirm with button — ไม่มีฟิลด์ = ยืนยันด้วยปุ่ม
   emit(_io, d);
 }
+bool Link::sendCaption(bool ai, uint8_t turn, const char* text) {
+  if (!_io) return false;
+  JsonDocument d;
+  d["t"] = "cap"; d["a"] = ai ? 1 : 0; d["n"] = turn; d["s"] = text;
+  if (d.overflowed()) return false;
+  String line = frame(d);
+  if (!line.length() || _io->availableForWrite() < (int)line.length() + 2) return false;
+  _io->println(line);
+  return true;
+}
+
 void Link::sendState(const LinkState& st) {
   JsonDocument d;
   d["t"] = "state"; d["running"] = st.running; d["phase"] = st.phase;
@@ -348,6 +371,7 @@ void Link::sendState(const LinkState& st) {
   d["jog"] = st.jog;
   d["now"] = st.now;
   if (st.countdown) d["cd"] = st.countdown;
+  if (st.voice != LinkVoice::Idle) d["voice"] = static_cast<uint8_t>(st.voice);
   emit(_io, d);
 }
 // The four below go out reliably: each is a single event, and each has a
@@ -368,13 +392,15 @@ void Link::sendDone(const LinkDone& dn) {
 void Link::sendStarted() {
   JsonDocument d; d["t"] = "started"; sendReliable(d);
 }
-void Link::sendSettings(const LinkSettings& s) {
+void Link::sendSettings(const LinkSettings& s, bool networkOnly) {
   JsonDocument d;
-  d["t"] = "settings"; d["ssid"] = s.ssid; d["pass"] = s.pass;
-  d["server"] = s.server; d["code"] = s.code;
-  d["maxtravel"] = s.maxTravel; d["lift"] = s.lift; d["lower"] = s.lower;
-  d["hold"] = s.hold; d["rest"] = s.rest; d["target"] = s.target;
-  sendReliable(d);
+  d["t"] = networkOnly ? "network_settings" : "settings";
+  d["ssid"] = s.ssid; d["pass"] = s.pass; d["server"] = s.server; d["code"] = s.code;
+  if (!networkOnly) {
+    d["maxtravel"] = s.maxTravel; d["lift"] = s.lift; d["lower"] = s.lower;
+    d["hold"] = s.hold; d["rest"] = s.rest; d["target"] = s.target;
+  }
+  sendReliable(d, true);
 }
 void Link::sendTarget(uint16_t reps) {
   JsonDocument d; d["t"] = "target"; d["reps"] = reps; sendReliable(d);

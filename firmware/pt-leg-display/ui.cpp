@@ -174,6 +174,31 @@ void uiBegin() {
 // ---------------------------------------------------------------- main screen
 
 static lv_obj_t *scrMain, *lblClock, *lblReps, *lblPhase, *lblPhaseTimer, *lblStatus;
+static lv_obj_t* captionLabels[2];
+static char captionText[2][85] = {};
+static uint8_t captionTurn = 0;
+static uint32_t captionAt = 0;
+static bool captionDirty = false;
+
+void uiCaption(bool ai, uint8_t turn, const char* text) {
+  if (!text || !*text || strlen(text) >= sizeof captionText[0]) return;
+  if (turn != captionTurn) {
+    captionText[0][0] = captionText[1][0] = 0;
+    captionTurn = turn;
+  }
+  strcpy(captionText[ai], text);
+  captionAt = millis();
+  captionDirty = true;
+}
+
+// Fit the latest text on a single line without cutting Thai UTF-8 bytes.
+static const char* captionTail(const char* s, const lv_font_t* font, int pixels) {
+  while (*s && lv_txt_get_width(s, strlen(s), font, 0, LV_TEXT_FLAG_NONE) > pixels) {
+    ++s;
+    while ((*s & 0xc0) == 0x80) ++s;
+  }
+  return s;
+}
 static lv_obj_t *lblCode, *lblBrand, *btnGear, *btnData, *imgLogo;
 static lv_obj_t *rowTarget, *btnJogExit;
 // Declared here, ahead of the settings screen's other spinboxes further down, so
@@ -295,6 +320,13 @@ static void buildMain() {
   scrMain = lv_obj_create(nullptr);
   styleScreen(scrMain);
 
+  for (int i = 0; i < 2; ++i) {
+    auto* label = captionLabels[i] = lv_label_create(scrMain);
+    lv_label_set_text(label, "");
+    lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_color(label, lv_color_hex(i ? 0x77E5CC : COL_TEXT), 0);
+    lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+  }
   lblStatus = lv_label_create(scrMain);
   lv_obj_set_style_text_font(lblStatus, &thai14, 0);
   lv_obj_set_style_text_color(lblStatus, lv_color_hex(COL_MUTED), 0);
@@ -438,13 +470,15 @@ static const char* phaseName(Phase p) {
 }
 
 void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
-                  uint16_t target, bool wifiUp, bool serverUp, bool linkUp, bool jog) {
+                  uint16_t target, bool wifiUp, bool serverUp, bool linkUp, bool jog,
+                  LinkVoice voice) {
   // Repainting identical text still copies the string and invalidates the area,
   // so an idle screen would redraw four times a second for nothing.
   // [TH] วาดข้อความเดิมซ้ำก็ยังกินงาน จึงข้ามการอัปเดตถ้าค่าไม่เปลี่ยน กันจอวาดซ้ำ 4 ครั้ง/วินาทีเปล่าๆ
   static bool first = true;
   static bool pRunning, pWifi, pServer, pLink, pJog;
   static Phase pPhase;
+  static LinkVoice pVoice;
   static uint32_t pElapsed;
   static uint16_t pReps, pTarget;
   static uint32_t phaseTimerStartMs = 0;  // display's own millis() at the last phase edge
@@ -452,12 +486,19 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
   // [TH] มุมสถานะแสดงเวลาถึงหลักนาที นาทีที่เปลี่ยนจึงนับเป็นการเปลี่ยนแปลง
   static uint32_t pMinute = 0;
   uint32_t minute = uiNowUtc / 60;
-  if (!first && running == pRunning && phase == pPhase && elapsedSec == pElapsed &&
+  if ((!linkUp || voice == LinkVoice::Idle || voice == LinkVoice::Connecting ||
+       millis() - captionAt >= 15000) && (captionText[0][0] || captionText[1][0])) {
+    captionText[0][0] = captionText[1][0] = 0;
+    captionDirty = true;
+  }
+  if (!captionDirty && !first && running == pRunning && phase == pPhase && elapsedSec == pElapsed &&
       reps == pReps && target == pTarget && wifiUp == pWifi && serverUp == pServer &&
-      linkUp == pLink && jog == pJog && minute == pMinute)
+      linkUp == pLink && jog == pJog && minute == pMinute && voice == pVoice)
     return;
+  captionDirty = false;
   pJog = jog;
   pMinute = minute;
+  pVoice = voice;
   // The wire only carries total session elapsed, not per-phase, so the in-phase
   // timer below is clocked locally from the phase edge. The mirrored 250 ms
   // UI/state refresh keeps the drift within a tick.
@@ -562,12 +603,15 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
   // [TH] นับโหมดขยับเองเฉพาะตอนลิงก์ใช้งานได้ ค่าเก่าที่ค้างอยู่ต้องไม่ทำให้คำแนะนำค้างบนจอที่ไม่ได้ยินคอนโทรลเลอร์แล้ว
   bool jogShown = jog && linkUp && !running && !fault;
   bool showLogo = !running && !fault && !jogShown;
+  const bool captionsVisible = linkUp && !fault && !jogShown && phase != Phase::Confirm &&
+                               (captionText[0][0] || captionText[1][0]);
   if (showLogo) {
     // Fade only when the logo comes back. Fading on every update restarted a
     // full-logo animation each time the clock, Wi-Fi or server flag changed, which
     // flickered the logo and kept the screen redrawing.
     // [TH] ค่อยๆ แสดงเฉพาะตอนโลโก้กลับมา เดิมเริ่มแอนิเมชันใหม่ทุกครั้งที่นาฬิกาหรือสถานะเปลี่ยน โลโก้จึงกะพริบและจอวาดใหม่ไม่หยุด
-    if (lv_obj_has_flag(imgLogo, LV_OBJ_FLAG_HIDDEN)) {
+    if (captionsVisible) lv_obj_add_flag(imgLogo, LV_OBJ_FLAG_HIDDEN);
+    else if (lv_obj_has_flag(imgLogo, LV_OBJ_FLAG_HIDDEN)) {
       lv_obj_clear_flag(imgLogo, LV_OBJ_FLAG_HIDDEN);
       lv_obj_fade_in(imgLogo, 200, 0);
     }
@@ -626,6 +670,33 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
   if (running || jogShown) lv_obj_add_state(btnGear, LV_STATE_DISABLED);
   else lv_obj_clear_state(btnGear, LV_STATE_DISABLED);
 
+  // The two compact rows stay inside the 204 x 44 status corner.
+  for (int i = 0; i < 2; ++i) {
+    auto* label = captionLabels[i];
+    if (!captionsVisible) {
+      if (!lv_obj_has_flag(label, LV_OBJ_FLAG_HIDDEN)) {
+        lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(label, "");
+      }
+      continue;
+    }
+    const char* title = i ? "AI ตอบ" : "AI ได้ยิน";
+    const char* text = captionText[i][0] ? captionText[i] : "...";
+    const lv_font_t* font = running ? &thai14 : &thai20;
+    lv_obj_set_style_text_font(label, font, 0);
+    lv_obj_set_size(label, running ? 198 : 296, running ? 21 : 68);
+    lv_obj_align(label, LV_ALIGN_TOP_LEFT, running ? 6 : 12,
+                 running ? 1 + 21*i : 54 + i*76);
+    if (running) {
+      int available = 188 - lv_txt_get_width(title, strlen(title), font, 0, LV_TEXT_FLAG_NONE);
+      lv_label_set_text_fmt(label, "%s  %s", title, captionTail(text, font, available));
+    } else {
+      lv_label_set_text_fmt(label, "%s\n%s", title, captionTail(text, font, 292));
+    }
+    lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
+  }
+  if (captionsVisible && running) lv_obj_add_flag(lblStatus, LV_OBJ_FLAG_HIDDEN);
+  else lv_obj_clear_flag(lblStatus, LV_OBJ_FLAG_HIDDEN);
   if (linkUp) {
     // Date and time first, because a machine run offline logs whatever this says.
     // The Wi-Fi and server marks appear only when they are up: with no server the
@@ -643,8 +714,15 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
     } else {
       snprintf(clk, sizeof(clk), "%s", "ไม่ทราบเวลา");
     }
-    lv_label_set_text_fmt(lblStatus, "%s%s%s", clk, wifiUp ? "  " LV_SYMBOL_WIFI : "",
-                          serverUp ? " " LV_SYMBOL_OK : "");
+    const char* voiceText = "";
+    switch (voice) {
+      case LinkVoice::Connecting: voiceText = "\n" LV_SYMBOL_AUDIO " กำลังต่อ AI"; break;
+      case LinkVoice::Listening: voiceText = "\n" LV_SYMBOL_AUDIO " กำลังฟัง"; break;
+      case LinkVoice::Speaking: voiceText = "\n" LV_SYMBOL_VOLUME_MID " AI กำลังพูด"; break;
+      default: break;
+    }
+    lv_label_set_text_fmt(lblStatus, "%s%s%s%s", clk, wifiUp ? "  " LV_SYMBOL_WIFI : "",
+                          serverUp ? " " LV_SYMBOL_OK : "", voiceText);
   } else {
     lv_label_set_text(lblStatus, LV_SYMBOL_WARNING " ไม่พบตัวควบคุม");
   }
@@ -658,9 +736,12 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
 // [TH] แถวแรกของดรอปดาวน์เป็นข้อความชวนให้เลือก ไม่ใช่ชื่อเครือข่าย
 //      ตัวจัดการเปรียบเทียบด้วยสตริง จึงต้องนิยามไว้ที่เดียว
 #define SCAN_PLACEHOLDER "(เลือกเครือข่าย)"
+#define SCAN_BUTTON_TEXT LV_SYMBOL_WIFI " ค้นหาเครือข่าย"
 
 static lv_obj_t *scrSettings, *taSsid, *taPass, *taServer, *taCode, *kb, *ddScan, *colSettings,
     *swSound, *barMic, *lblMicNote;
+static lv_obj_t* btnScan;
+static bool wifiScanRunning = false;
 // When the last mic level arrived; the meter reads "no signal" once it is old.
 // [TH] เวลาที่ได้ระดับเสียงไมค์ล่าสุด ถ้าเก่าเกินไปมิเตอร์จะแสดงว่าไม่มีสัญญาณ
 static uint32_t micLevelAt = 0;
@@ -710,7 +791,11 @@ static void applySaveEnabled() {
   }
 }
 
-void uiSetSettingsKnown(bool known) {
+void uiSetSettingsKnown(bool known, const DeviceSettings* current) {
+  // A form opened before HELLO contains placeholders. Populate it before
+  // enabling SAVE. Later echoes must leave an in-progress edit alone.
+  if (known && !settingsKnown && current && scrSettings && settingsScreenOpen())
+    uiOpenSettings(*current);
   settingsKnown = known;
   applySaveEnabled();
 }
@@ -960,19 +1045,43 @@ static void backClicked(lv_event_t*) {
   lv_scr_load(scrMain);  // discard edits
 }
 
-// Scanning blocks for ~2 s, so it is a button rather than something that runs
-// every time the screen opens.
-static void scanClicked(lv_event_t*) {
-  // [TH] สแกนหาเครือข่าย WiFi (บล็อกราว 2 วินาที) แล้วใส่ชื่อลงในรายการดรอปดาวน์
-  int n = WiFi.scanNetworks();
-  String opts = (n > 0) ? SCAN_PLACEHOLDER : "(ไม่พบเครือข่าย - ลองใหม่)";
-  for (int i = 0; i < n && i < 12; i++) opts += String("\n") + WiFi.SSID(i);
-  lv_dropdown_set_options(ddScan, opts.c_str());
-  lv_obj_clear_flag(ddScan, LV_OBJ_FLAG_HIDDEN);
-  // The controller owns networking; the display only borrows the radio to read
-  // SSIDs. Leaving STA up here costs RAM and power for nothing.
-  WiFi.scanDelete();
+static void finishWifiScan(int count) {
+  wifiScanRunning = false;
+  if (settingsScreenOpen()) {
+    // LVGL uses newlines as row separators. Multiple APs may share one SSID.
+    String names[12];
+    int used = 0;
+    String opts = SCAN_PLACEHOLDER;
+    for (int i = 0; i < count && used < 12; ++i) {
+      String name = WiFi.SSID(i);
+      if (!name.length() || name.indexOf('\n') >= 0 || name.indexOf('\r') >= 0) continue;
+      int j = 0;
+      while (j < used && names[j] != name) ++j;
+      if (j < used) continue;
+      names[used++] = name;
+      opts += "\n";
+      opts += name;
+    }
+    if (!used) opts = "(ไม่พบเครือข่าย - ลองใหม่)";
+    lv_dropdown_set_options(ddScan, opts.c_str());
+    lv_obj_clear_flag(ddScan, LV_OBJ_FLAG_HIDDEN);
+  }
+  // The CYD borrows its radio to scan. The S3 connects to the selected network.
   WiFi.mode(WIFI_OFF);
+  WiFi.scanDelete();
+  lv_label_set_text(lv_obj_get_child(btnScan, 0), SCAN_BUTTON_TEXT);
+  lv_obj_clear_state(btnScan, LV_STATE_DISABLED);
+}
+
+static void scanClicked(lv_event_t*) {
+  if (wifiScanRunning) return;
+  lv_obj_add_flag(ddScan, LV_OBJ_FLAG_HIDDEN);
+  lv_obj_add_state(btnScan, LV_STATE_DISABLED);
+  lv_label_set_text(lv_obj_get_child(btnScan, 0), LV_SYMBOL_WIFI " กำลังค้นหา");
+  // The main loop must keep reading UART and sending keepalives during the scan.
+  int count = WiFi.scanNetworks(true);
+  if (count == WIFI_SCAN_RUNNING) wifiScanRunning = true;
+  else finishWifiScan(count);
 }
 
 static lv_obj_t* makeField(lv_obj_t* parent, const char* label, const char* placeholder,
@@ -1158,9 +1267,8 @@ static void buildSettings() {
   lv_obj_set_style_text_color(lblSdStatus, lv_color_hex(COL_MUTED), 0);
   lv_label_set_text(lblSdStatus, "");
 
-  lv_obj_t* scan = makeBtn(col, LV_SYMBOL_WIFI " ค้นหาเครือข่าย", COL_SURFACE,
-                           &thai20, scanClicked);
-  lv_obj_set_size(scan, lv_pct(100), 38);
+  btnScan = makeBtn(col, SCAN_BUTTON_TEXT, COL_SURFACE, &thai20, scanClicked);
+  lv_obj_set_size(btnScan, lv_pct(100), 38);
 
   ddScan = lv_dropdown_create(col);
   lv_obj_set_width(ddScan, lv_pct(100));
@@ -2378,6 +2486,10 @@ void uiMicLevel(uint8_t peak) {
 }
 
 void uiLoop() {
+  if (wifiScanRunning) {
+    int count = WiFi.scanComplete();
+    if (count != WIFI_SCAN_RUNNING) finishWifiScan(count);
+  }
   if (barMic && !micNoteShown && millis() - micLevelAt > MIC_STALE_MS) {
     lv_bar_set_value(barMic, 0, LV_ANIM_OFF);
     lv_obj_clear_flag(lblMicNote, LV_OBJ_FLAG_HIDDEN);

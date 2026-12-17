@@ -16,7 +16,10 @@
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <WiFiClientSecure.h>
+#include <esp_heap_caps.h>
+#include <mbedtls/platform.h>
 #include <ArduinoJson.h>
+#include <atomic>
 #include <freertos/FreeRTOS.h>
 #include <freertos/semphr.h>
 
@@ -28,17 +31,17 @@
 #endif
 #include "server_ca.h"
 
-// Everything below the lock is shared by the loop (core 1) and the net task
-// (core 0). Hold it only to copy values in or out, never across a request.
-// [TH] ตัวแปรใต้ล็อกนี้ใช้ร่วมกันระหว่างลูป (คอร์ 1) และงานเครือข่าย (คอร์ 0)
-//      ถือล็อกแค่ตอนคัดลอกค่าเข้าออก ห้ามถือไว้ระหว่างรอคำขอ
+// The loop and both network tasks hold this lock only while copying shared state.
 static SemaphoreHandle_t lock = nullptr;
-static TaskHandle_t task = nullptr;
+static TaskHandle_t task = nullptr, wifiWorker = nullptr;
 
 static String baseUrl;
 static String devCode;
-static volatile bool serverOk = false;  // last request got a 2xx — คำขอล่าสุดได้ 2xx
-static uint32_t lastReconnect = 0;      // loop-only — ใช้ในลูปเท่านั้น
+static std::atomic<uint32_t> wifiConnection{0};
+static std::atomic<uint32_t> serverConnection{0};  // Wi-Fi connection that last got a 2xx
+static String wifiSsid, wifiPass;
+static bool wifiWanted = false;
+static uint32_t wifiConfigVersion = 0;
 
 // Small FIFO of pending events, so a "stopped" queued before its "started" was
 // delivered cannot overtake or replace it. On overflow the OLDEST is dropped.
@@ -69,6 +72,9 @@ static String upUid, upBody;
 // cannot be overwritten by the empty answer of the next poll.
 // [TH] ผลการดึงคำสั่ง คำสั่งจะค้างไว้จนกว่าลูปจะหยิบไป "start" จึงไม่ถูกคำตอบว่างของรอบถัดไปทับ
 static String cmdPending;
+static std::atomic<bool> pollReady{false};
+bool netPollReady() { return pollReady.load(); }
+static uint32_t pollConnection = 0;  // Wi-Fi connection that supplied this poll result
 // The server repeats a command until the device's event acknowledges it. The id
 // tells a repeat from a new command, so a repeated "start" cannot restart a
 // session the operator has just stopped on the panel.
@@ -90,8 +96,18 @@ static const uint32_t NET_QUIET_MS = 5000;
 static void take() { xSemaphoreTake(lock, portMAX_DELAY); }
 static void give() { xSemaphoreGive(lock); }
 
-bool netWifiUp() { return WiFi.status() == WL_CONNECTED; }
-bool netServerUp() { return serverOk; }
+uint32_t netWifiConnection() { return wifiConnection.load(); }
+bool netWifiUp() { return netWifiConnection() != 0; }
+bool netServerUp() {
+  uint32_t connection = netWifiConnection();
+  return connection != 0 && serverConnection.load() == connection;
+}
+
+static std::atomic<uint32_t> controlConnection{0}, controlAt{0};
+bool netControlUp() {
+  if (!netServerUp() || controlConnection.load() != netWifiConnection()) return false;
+  return millis() - controlAt.load() <= 5000;
+}
 
 bool netHasServer() {
   if (!lock) return false;
@@ -140,6 +156,7 @@ static void beginRequest(const String& url) {
     // The certificate is checked against server_ca.h, so the token below only
     // ever reaches the real server, never someone in the middle of the Wi-Fi.
     // [TH] ตรวจใบรับรองกับ server_ca.h โทเคนด้านล่างจึงถึงเซิร์ฟเวอร์จริงเท่านั้น ไม่ใช่คนดักกลางทาง
+    tlsClient.setHandshakeTimeout(8);
     tlsClient.setCACert(SERVER_ROOT_CA);
     http.begin(tlsClient, url);
     // The token goes only to the project's own tunnel host. The server URL is
@@ -171,7 +188,7 @@ static int httpPost(const String& url, const String& body) {
   return code;
 }
 
-static int httpPollCommand(const String& url) {
+static int httpPollCommand(const String& url, uint32_t connection) {
   beginRequest(url);
   int code = http.GET();
   bool keep = false;
@@ -197,6 +214,20 @@ static int httpPollCommand(const String& url) {
         // No id (an older server) keeps the old behaviour: every answer counts.
         // [TH] ถ้าไม่มีรหัส (เซิร์ฟเวอร์รุ่นเก่า) ทำแบบเดิม ทุกคำตอบนับเป็นคำสั่ง
         String id = doc["commandId"] | "";
+        JsonVariantConst t = doc["timings"];
+        NetTimings timings{t["liftSec"] | (uint16_t)0, t["lowerSec"] | (uint16_t)0,
+                           t["holdSec"] | (uint16_t)0, t["restSec"] | (uint16_t)0,
+                           t["maxTravelSec"] | (uint16_t)0};
+        take();
+        if (netWifiConnection() != connection) {
+          give();
+          endRequest(false);
+          return code;
+        }
+        if (pollConnection != connection && cmdPending != "stop") cmdPending = "";
+        controlAt.store(millis());
+        controlConnection.store(connection);
+        pollConnection = connection;
         if (cmd.length() && id.length()) {
           if (id == lastCmdId) cmd = "";
           else lastCmdId = id;
@@ -207,20 +238,15 @@ static int httpPollCommand(const String& url) {
         // [TH] คำตอบแรกหลังเปิดเครื่องอาจเป็น start ที่รับไปก่อนรีเซ็ต ถ้าทำตามขาจะขยับเองหลังไฟกระพริบ
         //      จึงข้าม start นั้นครั้งเดียว ส่วน stop ยังทำตาม
         static bool firstAnswer = true;
-        if (firstAnswer && cmd == "start") {
-          Serial.println("net: start pending at boot, skipped - send it again");
-          cmd = "";
-        }
+        bool skippedStart = firstAnswer && cmd == "start";
+        if (skippedStart) cmd = "";
         firstAnswer = false;
-        JsonVariantConst t = doc["timings"];
-        NetTimings timings{t["liftSec"] | (uint16_t)0, t["lowerSec"] | (uint16_t)0,
-                           t["holdSec"] | (uint16_t)0, t["restSec"] | (uint16_t)0,
-                           t["maxTravelSec"] | (uint16_t)0};
-        take();
-        if (cmd.length()) cmdPending = cmd;
+        if (cmd.length() && cmdPending != "stop") cmdPending = cmd;
         cmdTarget = doc["targetReps"].isNull() ? -1 : (int16_t)doc["targetReps"];
         cmdTimings = timings;
+        pollReady.store(true);
         give();
+        if (skippedStart) Serial.println("net: start pending at boot, skipped - send it again");
       }
     }
   }
@@ -228,14 +254,100 @@ static int httpPollCommand(const String& url) {
   return code;
 }
 
-static void netTask(void*) {
-  uint32_t lastPoll = 0, quietUntil = 0;
-  bool lastWasBeat = false;
+static void wifiTask(void*) {
+  // Radio changes can start while an old HTTPS request is still unwinding.
+  WiFi.persistent(false);
+  String ssid, pass;
+  uint32_t appliedWifiVersion = 0, lastWifiAttempt = 0, connectionSequence = 0;
+  bool wifiWasUp = false, retryRadioStop = false;
+  uint32_t retryMs = 15000, fastRetryMs = 1000;
   for (;;) {
     vTaskDelay(pdMS_TO_TICKS(20));
     uint32_t now = millis();
-    if (!netWifiUp()) { serverOk = false; continue; }  // no route is not "up" — ไม่มีเส้นทางไม่ถือว่าออนไลน์
-    if ((int32_t)(now - quietUntil) < 0) continue;
+    take();
+    bool wifiChanged = appliedWifiVersion != wifiConfigVersion;
+    if (wifiChanged) {
+      appliedWifiVersion = wifiConfigVersion;
+      ssid = wifiWanted ? wifiSsid : String();
+      pass = wifiWanted ? wifiPass : String();
+    }
+    give();
+
+    bool wifiUp = !wifiChanged && !retryRadioStop && ssid.length() &&
+                  WiFi.status() == WL_CONNECTED &&
+                  (netWifiConnection() != 0 || WiFi.SSID() == ssid);
+    take();
+    bool profileCurrent = appliedWifiVersion == wifiConfigVersion;
+    wifiUp = wifiUp && profileCurrent;
+    if (!wifiUp) wifiConnection.store(0);
+    else if (!netWifiConnection()) {
+      if (++connectionSequence == 0) ++connectionSequence;
+      wifiConnection.store(connectionSequence);
+    }
+    give();
+    if (!profileCurrent) continue;
+    if (wifiUp != wifiWasUp) {
+      wifiWasUp = wifiUp;
+      Serial.printf("[WIFI] %s\n", wifiUp ? "connected" : "disconnected");
+    }
+    if (wifiChanged || wifiUp) fastRetryMs = 1000;
+    if (wifiUp) lastWifiAttempt = now;
+    // A dropped association gets a short grace period for auto-reconnect.
+    if (wifiUp) retryMs = 2000;
+    bool retry = retryRadioStop || (ssid.length() && !wifiUp);
+    if (wifiChanged || (retry && now - lastWifiAttempt >= retryMs)) {
+      // Drop an in-progress association before installing the new profile. A
+      // retry applies these credentials again even if the previous begin failed.
+      retryRadioStop = WiFi.getMode() != WIFI_OFF && !WiFi.mode(WIFI_OFF);
+      bool failed = retryRadioStop;
+      if (retryRadioStop) {
+        Serial.println("[WIFI] could not stop station, will retry");
+      } else if (ssid.length()) {
+        Serial.println("[WIFI] starting station");
+        failed = WiFi.begin(ssid.c_str(), pass.c_str()) == WL_CONNECT_FAILED;
+        // Keep the station responsive for bidirectional voice and control.
+        if (!failed) WiFi.setSleep(false);
+        if (failed)
+          Serial.println("[WIFI] could not start station, will retry");
+      } else {
+        Serial.println("[WIFI] radio off");
+      }
+      // Allow a pending connection its full DHCP window. Only definite
+      // immediate failures should restart sooner.
+      retryMs = failed ? fastRetryMs : 15000;
+      if (failed) fastRetryMs = fastRetryMs < 8000 ? fastRetryMs * 2 : 15000;
+      lastWifiAttempt = millis();
+    }
+  }
+}
+
+static void netTask(void*) {
+  uint32_t lastPoll = 0, quietUntil = 0, lastConnection = 0;
+  bool lastWasBeat = false, clockStarted = false;
+  for (;;) {
+    vTaskDelay(pdMS_TO_TICKS(20));
+    uint32_t now = millis();
+    uint32_t connection = netWifiConnection();
+    if (connection != lastConnection) {
+      lastConnection = connection;
+      tlsClient.stop();
+      plainClient.stop();
+      lastPoll = now - POLL_MS;
+      quietUntil = now;
+    }
+    if (!connection || (int32_t)(now - quietUntil) < 0) continue;
+    if (!clockStarted) {
+      // Arduino 3.3.11 clears lwIP DNS on the first hostname lookup after
+      // acquiring IPv4. Do that before SNTP can queue a DNS callback.
+      IPAddress ntp;
+      Network.hostByName("pool.ntp.org", ntp);
+      if (connection != netWifiConnection()) continue;
+      configTime(0, 0, "pool.ntp.org", "time.google.com");
+      clockStarted = true;
+      now = millis();
+    }
+    // Retire an expired deadline before signed comparisons wrap after 24.9 days.
+    quietUntil = now;
 
     // Pick ONE job, copying what it needs under the lock: events first (they
     // carry session start/stop), then the session upload. The command poll and the
@@ -282,29 +394,38 @@ static void netTask(void*) {
     }
     bool hasUrl = baseUrl.length() > 0;
     give();
-    if (!hasUrl) serverOk = false;
-    if (job == NONE) continue;
+    if (!hasUrl) serverConnection.store(0);
+    if (job == NONE || netWifiConnection() != connection) continue;
 
     if (job == POLL) lastPoll = now;
     lastWasBeat = job == BEAT;
     uint32_t t0 = millis();
-    int code = job == POLL ? httpPollCommand(url) : httpPost(url, body);
+    int code = job == POLL ? httpPollCommand(url, connection) : httpPost(url, body);
     // A kept-open connection the server closed in the meantime fails on first use
     // (uvicorn drops idle keep-alive after 5 s). One retry on a fresh connection
     // keeps that from costing the 5 s quiet period below. Every request here is
     // safe to repeat: the server dedups events and uploads by uid.
     // [TH] การเชื่อมต่อที่เซิร์ฟเวอร์ปิดไประหว่างนั้นจะล้มเหลวครั้งแรกที่ใช้ จึงลองใหม่หนึ่งครั้งด้วยการเชื่อมต่อใหม่
     //      ไม่ต้องเสียช่วงพัก 5 วินาที คำขอทุกชนิดส่งซ้ำได้ปลอดภัยเพราะเซิร์ฟเวอร์ตัดรายการซ้ำด้วย uid
-    if (code < 0 && netWifiUp()) code = job == POLL ? httpPollCommand(url) : httpPost(url, body);
+    if (code < 0 && netWifiConnection() == connection)
+      code = job == POLL ? httpPollCommand(url, connection) : httpPost(url, body);
     bool ok = code >= 200 && code < 300;
     // Slow or failed requests only: each one delays commands reaching the motor.
     // [TH] พิมพ์เฉพาะคำขอที่ช้าหรือล้มเหลว เพราะทุกคำขอที่ช้าทำให้คำสั่งถึงมอเตอร์ช้าลง
     uint32_t took = millis() - t0;
-    if (!ok || took > 1500) {
+    if (!ok || took > 1500 || serverConnection.load() != connection) {
       static const char* const names[] = {"none", "event", "upload", "poll", "beat"};
       Serial.printf("[NET] %s -> %d in %lu ms\n", names[job], code, (unsigned long)took);
     }
-    serverOk = ok;
+    if (code < 0 && url.startsWith("https://")) {
+      char detail[96] = {};
+      int error = tlsClient.lastError(detail, sizeof detail);
+      Serial.printf("[NET] tls=%d %s heap=%u largest=%u epoch=%lu RSSI=%d\n", error,
+                    error < -1 ? detail : "", ESP.getFreeHeap(),
+                    heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT),
+                    (unsigned long)time(nullptr), WiFi.RSSI());
+    }
+    serverConnection.store(ok ? connection : 0);
     // Any HTTP status means a server answered; only a failed connect waits.
     // [TH] ได้สถานะ HTTP ใดก็ตามแปลว่ามีเซิร์ฟเวอร์ตอบ รอเฉพาะกรณีเชื่อมต่อไม่ได้
     if (code < 0) quietUntil = millis() + NET_QUIET_MS;
@@ -326,9 +447,9 @@ static void netTask(void*) {
       } else if (ok) {
         evNextTryMs = millis();  // dropped while in flight; the new head goes next
       } else {
-        evNextTryMs = millis() + EV_RETRY_MS;
+        evNextTryMs = millis() + (netWifiConnection() == connection ? EV_RETRY_MS : 0);
       }
-    } else if (job == UPLOAD && upState == UP_PENDING) {
+    } else if (job == UPLOAD && upState == UP_PENDING && (ok || netWifiConnection() == connection)) {
       upState = ok ? UP_OK : UP_FAIL;
     }
     give();
@@ -337,29 +458,58 @@ static void netTask(void*) {
 
 // --- loop-side API (core 1) ---------------------------------------------------
 
+// The stock S3 core allocates both 16 KiB TLS records from internal memory.
+// With two secure sockets open the second handshake can fail with -0x7f00.
+// Move only large allocations to byte-addressable PSRAM. The allocator is
+// installed once, before either network task starts, never during reconnect.
+#if defined(MBEDTLS_PLATFORM_MEMORY) && !defined(MBEDTLS_PLATFORM_CALLOC_MACRO)
+static void* tlsCalloc(size_t count, size_t size) {
+  if (!count || !size || size > SIZE_MAX / count) return nullptr;
+  if (count * size >= 16384) {
+    void* p = heap_caps_calloc(count, size, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (p) return p;
+  }
+  return heap_caps_calloc(count, size, MALLOC_CAP_INTERNAL | MALLOC_CAP_8BIT);
+}
+#endif
+
 void netBegin(const DeviceSettings& s) {
-  if (!lock) lock = xSemaphoreCreateMutex();
+  static StaticSemaphore_t lockStorage;
+  if (!lock) {
+    lock = xSemaphoreCreateMutexStatic(&lockStorage);
+#if defined(MBEDTLS_PLATFORM_MEMORY) && !defined(MBEDTLS_PLATFORM_CALLOC_MACRO)
+    if (psramFound() && mbedtls_platform_set_calloc_free(tlsCalloc, heap_caps_free) == 0)
+      Serial.println("[NET] TLS large buffers prefer PSRAM");
+#endif
+  }
   String url = s.serverUrl;
   // "http://pc:8000/" + "/api/..." made "//api", which the server answered 404.
   // [TH] ตัด / ท้าย URL ทิ้ง ไม่อย่างนั้นจะได้ "//api" ซึ่งเซิร์ฟเวอร์ตอบ 404
   while (url.endsWith("/")) url.remove(url.length() - 1);
   take();
+  // Invalidate old poll results even if the new server uses the same AP.
+  if (baseUrl != url || devCode != s.deviceCode) {
+    wifiConnection.store(0);
+    if (cmdPending != "stop") cmdPending = "";
+    cmdTarget = -1;
+    cmdTimings = {};
+    pollReady.store(cmdPending == "stop");
+  }
   baseUrl = url;
   devCode = s.deviceCode;
-  give();
-  if (!task) xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, &task, 0);
-  // Restart Wi-Fi only when the network itself changed. Every settings change
-  // comes through here, and WiFi.begin drops a working connection for seconds,
-  // so changing a lift time used to take the device offline.
-  // [TH] เริ่ม WiFi ใหม่เฉพาะเมื่อเครือข่ายเปลี่ยน การตั้งค่าทุกอย่างผ่านจุดนี้ และ WiFi.begin ตัดการเชื่อมต่อหลายวินาที
-  static String wifiSsid, wifiPass;
-  bool same = s.wifiSsid == wifiSsid && s.wifiPass == wifiPass && WiFi.getMode() == WIFI_STA;
-  if (s.wifiSsid.length() && !same) {
+  bool wantWifi = s.wifiSsid.length() > 0;
+  if (wifiWanted != wantWifi || wifiSsid != s.wifiSsid || wifiPass != s.wifiPass) {
+    wifiWanted = wantWifi;
     wifiSsid = s.wifiSsid;
     wifiPass = s.wifiPass;
-    WiFi.mode(WIFI_STA);
-    WiFi.begin(s.wifiSsid.c_str(), s.wifiPass.c_str());
+    ++wifiConfigVersion;
+    wifiConnection.store(0);
   }
+  give();
+  if (!wifiWorker && xTaskCreatePinnedToCore(wifiTask, "wifi", 6144, nullptr, 1, &wifiWorker, 0) != pdPASS)
+    Serial.println("[WIFI] radio task could not start");
+  if (!task && xTaskCreatePinnedToCore(netTask, "net", 12288, nullptr, 1, &task, 0) != pdPASS)
+    Serial.println("[NET] HTTP task could not start");
 }
 
 String netPollCommand(int16_t* targetOut, NetTimings* timingsOut) {
@@ -370,10 +520,12 @@ String netPollCommand(int16_t* targetOut, NetTimings* timingsOut) {
   // Each poll result is handed over once, like the command: a cached target
   // returned on every call would undo an edit made on the CYD each second.
   // [TH] ผลการดึงแต่ละครั้งส่งให้ลูปครั้งเดียวเหมือนคำสั่ง ถ้าคืนค่าเก่าซ้ำทุกครั้ง จะทับค่าที่แก้บนจอทุกวินาที
-  String cmd = cmdPending;
+  pollReady.store(false);
+  bool current = pollConnection != 0 && pollConnection == netWifiConnection();
+  String cmd = current || cmdPending == "stop" ? cmdPending : String();
   cmdPending = "";
-  if (targetOut) *targetOut = cmdTarget;
-  if (timingsOut) *timingsOut = cmdTimings;
+  if (current && targetOut) *targetOut = cmdTarget;
+  if (current && timingsOut) *timingsOut = cmdTimings;
   cmdTarget = -1;
   cmdTimings = NetTimings{0, 0, 0, 0, 0};
   give();
@@ -388,6 +540,7 @@ void netQueueEvent(const char* type, uint32_t elapsedSec, uint16_t reps, const S
     evCount--;
     evPops++;
   }
+  if (!evCount) evNextTryMs = millis();
   int tail = (evHead + evCount) % EV_MAX;
   evq[tail] = {String(type), elapsedSec, reps, uid};
   evCount++;
@@ -448,15 +601,12 @@ bool netPostSession(const String& uid, const String& whenLocal, const String& pa
 // that is done it is switched off.
 // [TH] ถ้าไม่ได้ตั้งเซิร์ฟเวอร์ไว้ วิทยุมีงานเดียวคือตั้งนาฬิกา ตั้งเสร็จแล้วก็ปิด
 void netRadioOff() {
-  if (WiFi.getMode() == WIFI_OFF) return;
-  WiFi.disconnect(true);
-  WiFi.mode(WIFI_OFF);
-  Serial.println("wifi: clock is set and no server is configured, radio off");
-}
-
-void netLoop(uint32_t nowMs) {
-  if (!netWifiUp() && WiFi.getMode() == WIFI_STA && nowMs - lastReconnect > 10000) {
-    lastReconnect = nowMs;
-    WiFi.reconnect();
+  if (!lock) return;
+  take();
+  if (wifiWanted) {
+    wifiWanted = false;
+    ++wifiConfigVersion;
+    wifiConnection.store(0);
   }
+  give();
 }
