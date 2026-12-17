@@ -65,7 +65,7 @@ MAX_SESSION_SEC = 600  # matches the controller's MAX_TALK_MS
 # [TH] ลูกข่ายที่ไม่ส่งอะไรเลยนานเกินนี้จะถูกตัด ซ็อกเก็ตที่ค้างเฉยๆ จะได้ไม่กินช่องบทสนทนา
 #      ลูกข่ายจริงส่งเสียงไมค์ตลอดเวลา
 IDLE_SEC = 30
-CONVERSATION_IDLE_SEC = 45.0
+CONVERSATION_IDLE_SEC = 300.0
 CONNECT_TIMEOUT_SEC = 15
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
@@ -705,6 +705,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         # HTTP fallback even if the socket fails during this send.
                         try:
                             await ws.send_json({"type": "stop_motion"})
+                            log.info("[VOICE] %s direct stop sent (transcript)", device_id)
                         finally:
                             try:
                                 service.queue_stop(device_id)
@@ -726,13 +727,20 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         elif call.name == "stop_music":
                             stop_song()
                             result = {"ok": True}
+                        elif call.name == "stop_session":
+                            stop_song()
+                            # The controller can already be moving before the
+                            # server sees its start. Never gate the direct stop
+                            # on database state, or report delivery as a motor ack.
+                            try:
+                                if not stop_sent:
+                                    stop_sent = True
+                                    await ws.send_json({"type": "stop_motion"})
+                                    log.info("[VOICE] %s direct stop sent (tool)", device_id)
+                            finally:
+                                result = run_tool(service, device_id, call.name, call.args or {})
                         else:
-                            if call.name == "stop_session":
-                                stop_song()
                             result = run_tool(service, device_id, call.name, call.args or {})
-                            if call.name == "stop_session" and result.get("ok") and not stop_sent:
-                                stop_sent = True
-                                await ws.send_json({"type": "stop_motion"})
                         log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
                         replies.append(
                             types.FunctionResponse(id=call.id, name=call.name, response=result)
@@ -750,6 +758,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
                     )
                 if sc.interrupted:
+                    stop_sent = False
                     last_heard = ""
                     _closing.discard(device_id)  # the user spoke over the goodbye
                     reset_reply()

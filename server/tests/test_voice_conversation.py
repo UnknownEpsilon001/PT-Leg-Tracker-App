@@ -2,22 +2,22 @@ import asyncio
 from types import SimpleNamespace as NS
 
 from app import voice
-from tests.test_voice import FakeSession, content, make_client, msg
+from tests.test_voice import FakeSession, call, content, make_client, msg, read_until_turn_complete
 
 
 def test_deadline_tracks_words_and_audio_already_queued(monkeypatch):
     now = [100.]
     monkeypatch.setattr(voice, "time", NS(monotonic=lambda: now[0]))
     timer = voice.ConversationIdle()
-    assert timer.remaining() == 45
-    now[0] += 44.999
+    assert timer.remaining() == 300
+    now[0] += 299.999
     assert timer.remaining() > 0
     timer.activity()
-    assert timer.remaining() == 45
-    timer.activity(146.)
-    now[0] = 190.999
+    assert timer.remaining() == 300
+    timer.activity(401.)
+    now[0] = 700.999
     assert timer.remaining() > 0
-    now[0] = 191.
+    now[0] = 701.
     assert timer.remaining() == 0
 
 
@@ -84,3 +84,46 @@ def test_silent_packets_do_not_extend_deadline():
             voice._last_rx.pop("quiet", None)
 
     asyncio.run(run())
+
+
+def test_tool_only_stop_before_controller_session_sync(clock):
+    session = FakeSession([[call("stop_session"), msg(server_content=content(turn_complete=True))]])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=local&standby=1") as ws:
+        ws.send_json({"type": "begin", "light": True})
+        assert ws.receive_json()["light"]
+        assert ws.receive_json() == {"type": "stop_motion"}
+        assert ws.receive_json() == {"type": "turn_complete"}
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+    result = session.tool_responses[0][0].response
+    assert not result["ok"] and "no session running" in result["reason"]
+
+
+def test_stop_again_after_interruption_and_split_pain(clock):
+    def words(text):
+        return msg(server_content=content(input_transcription=NS(text=text)))
+
+    session = FakeSession([[words("หยุด"), msg(server_content=content(interrupted=True)),
+                            words("เจ็"), words("บแล้ว"), call("stop_session"),
+                            msg(server_content=content(turn_complete=True))]])
+    with make_client(clock, session).websocket_connect("/api/voice?deviceId=local") as ws:
+        ws.receive_json()
+        output = read_until_turn_complete(ws)
+        ws.send_json({"type": "end"})
+    assert output.count('{"type":"stop_motion"}') == 2
+
+
+def test_stop_tool_retains_fallback_on_socket_failure():
+    from starlette.websockets import WebSocketDisconnect
+    import pytest
+    queued = []
+
+    async def fail(message):
+        assert message["type"] == "stop_motion"
+        raise WebSocketDisconnect()
+
+    session = FakeSession([[call("stop_session")]])
+    with pytest.raises(WebSocketDisconnect):
+        asyncio.run(voice._downlink(NS(send_json=fail), session, NS(queue_stop=queued.append), "early"))
+    assert queued == ["early"]
