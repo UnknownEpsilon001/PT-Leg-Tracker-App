@@ -17,7 +17,15 @@ def status(stage, **fields):
     record = dict(stage=stage, updated=int(time.time()), **fields)
     tmp = WORK / "status.tmp"
     tmp.write_text(json.dumps(record, allow_nan=False), encoding="utf8")
-    tmp.replace(WORK / "status.json")
+    # Windows readers can briefly hold status.json without delete sharing.
+    for attempt in range(9):
+        try:
+            tmp.replace(WORK / "status.json")
+            return
+        except PermissionError:
+            if attempt == 8:
+                raise
+            time.sleep(.025 * (attempt + 1))
 
 
 def idle():
@@ -65,6 +73,8 @@ def main():
         raise SystemExit("Requires an approved server job")
     idle()
     record = json.loads((WORK / "status.json").read_text("utf8")) if (WORK / "status.json").exists() else {}
+    if record.get("stage") == "failed" and record.get("reason") == "PermissionError":
+        (WORK / "retried-lock").touch()
     if record.get("reason") == "validation plateau":
         (WORK / "status.json").replace(WORK / "transfer-result.json")
         (WORK / "pooled-requested").touch()

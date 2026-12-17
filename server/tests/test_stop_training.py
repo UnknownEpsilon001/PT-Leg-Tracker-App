@@ -122,6 +122,28 @@ def test_expansion_never_reuses_exam_or_duplicates(tmp_path, monkeypatch):
     assert [int(x[0]) for _, x in pages[0][1]] == [1, 2]
 
 
+def test_status_survives_transient_windows_lock(tmp_path, monkeypatch):
+    from training import run
+    monkeypatch.setattr(run, "WORK", tmp_path)
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    original = run.Path.replace
+    calls = []
+
+    def replace(path, target):
+        calls.append(target)
+        if len(calls) < 3:
+            raise PermissionError
+        return original(path, target)
+
+    monkeypatch.setattr(run.Path, "replace", replace)
+    run.status("failed", reason="PermissionError")
+    assert len(calls) == 3
+    (tmp_path / "expansion-requested").touch()
+    assert stop_training.should_continue(stop_training.report())
+    (tmp_path / "retried-lock").touch()
+    assert not stop_training.should_continue(stop_training.report())
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")
