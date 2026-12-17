@@ -144,6 +144,52 @@ def test_status_survives_transient_windows_lock(tmp_path, monkeypatch):
     assert not stop_training.should_continue(stop_training.report())
 
 
+def test_echo_trial_cannot_repeat_or_touch_exam(tmp_path, monkeypatch):
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    record = {"stage": "rejected", "reason": "public training batches exhausted"}
+    assert stop_training.should_continue(record)
+    (tmp_path / "echo-requested").touch()
+    assert not stop_training.should_continue(record)
+    (tmp_path / "echo-requested").unlink()
+    (tmp_path / "exam-used").touch()
+    assert not stop_training.should_continue(record)
+
+
+def test_replay_delay_and_double_talk():
+    import numpy as np
+    from training import echo_trial
+    rng = np.random.default_rng(33)
+    residual = echo_trial.monitor_filter()
+    speaker = np.repeat(rng.normal(size=21000), 4)
+    near = rng.normal(size=len(speaker)) * .3
+    mic = near + .6 * speaker + .16 * np.roll(speaker, 660)
+    original = mic.copy()
+    for delay in (-1600, 0, 3200, 16000):
+        y = echo_trial.replay(mic, speaker, residual, 2, delay)
+        assert np.linalg.norm(y-near) < .75 * np.linalg.norm(mic-near)
+        assert .96 < np.dot(y, near)/np.dot(near, near) < 1.04
+    unrelated = rng.normal(size=len(speaker))
+    np.testing.assert_allclose(echo_trial.replay(mic, unrelated, residual, 2), mic, atol=1e-6)
+    np.testing.assert_array_equal(echo_trial.replay(mic, None, residual), mic)
+    np.testing.assert_array_equal(mic, original)
+
+
+def test_trial_uses_identical_raw_examples_and_controls():
+    import numpy as np
+    from training import echo_trial, transfer
+    rng = np.random.default_rng(1234)
+    group = {key: [rng.normal(size=8400)] for key in (*recipe.KEYS, "room", "ai", "other")}
+    args = (group, lambda x: x, 602, lambda: None, lambda *a, **k: None, "extract_validation")
+    paired = echo_trial.paired(*args)
+    original = transfer.bags(*args, 1)
+    for rows in paired.values():
+        assert len(rows) == len(original)
+        for (cond, label, x), (c, k, y) in zip(rows, original):
+            assert (cond, label) == (c, k)
+            if rows is paired["raw"] or c in ("quiet", "room"):
+                np.testing.assert_array_equal(x, y)
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")

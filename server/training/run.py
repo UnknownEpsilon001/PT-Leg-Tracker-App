@@ -58,6 +58,10 @@ def install():
     sys.path.insert(0, str(HERE))
     import recipe
     import transfer
+    if (WORK / "echo-requested").exists():
+        import echo_trial
+        echo_trial.train(WORK, idle, status)
+        return
     if not (WORK / "transfer-requested").exists():
         recipe.train(WORK, idle, status)
         result = json.loads((WORK / "status.json").read_text("utf8"))
@@ -73,6 +77,9 @@ def main():
         raise SystemExit("Requires an approved server job")
     idle()
     record = json.loads((WORK / "status.json").read_text("utf8")) if (WORK / "status.json").exists() else {}
+    if record.get("reason") == "public training batches exhausted":
+        (WORK / "expansion-result.json").write_text(json.dumps(record), encoding="utf8")
+        (WORK / "echo-requested").touch()
     if record.get("stage") == "failed" and record.get("reason") == "PermissionError":
         (WORK / "retried-lock").touch()
     if record.get("reason") == "validation plateau":

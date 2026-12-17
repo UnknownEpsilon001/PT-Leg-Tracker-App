@@ -36,7 +36,7 @@ def windows(x):
     return ((z - z.mean(axis=2, keepdims=True)) / 3).reshape(-1, 320).astype("f")
 
 
-def mix(x, group, condition, rng):
+def mix(x, group, condition, rng, *, playback=None):
     def segment(source):
         clips = group[source]
         clip = clips[rng.integers(len(clips))]
@@ -46,6 +46,8 @@ def mix(x, group, condition, rng):
         bg += segment("room") * rng.uniform(0.25, 0.65)
     if condition in ("ai", "both"):
         speaker = segment("ai")
+        if playback is not None:
+            playback.append(speaker)
         bg += speaker * rng.uniform(0.3, 0.75)
         bg += np.roll(speaker, rng.integers(300, 1600)) * 0.12
     return x + bg, bg

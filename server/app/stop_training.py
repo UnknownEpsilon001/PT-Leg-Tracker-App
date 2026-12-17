@@ -43,6 +43,8 @@ def should_continue(record):
     # exam has run (pass or fail), its results must not guide training.
     if (WORK / "exam-used").exists():
         return False
+    if record.get("stage") == "rejected" and record.get("reason") == "public training batches exhausted":
+        return not (WORK / "echo-requested").exists()
     if record.get("stage") == "failed" and record.get("reason") == "PermissionError":
         return (WORK / "expansion-requested").exists() and not (WORK / "retried-lock").exists()
     if record.get("stage") == "rejected" and record.get("reason") == "new training data required":
