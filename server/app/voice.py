@@ -65,6 +65,7 @@ MAX_SESSION_SEC = 600  # matches the controller's MAX_TALK_MS
 # [TH] ลูกข่ายที่ไม่ส่งอะไรเลยนานเกินนี้จะถูกตัด ซ็อกเก็ตที่ค้างเฉยๆ จะได้ไม่กินช่องบทสนทนา
 #      ลูกข่ายจริงส่งเสียงไมค์ตลอดเวลา
 IDLE_SEC = 30
+CONVERSATION_IDLE_SEC = 45.0
 CONNECT_TIMEOUT_SEC = 15
 
 MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
@@ -443,6 +444,22 @@ async def gemini_connect():
         yield session
 
 
+class ConversationIdle:
+    """One deadline per awakened board, independent of the standby socket."""
+    def __init__(self):
+        self.until = time.monotonic() + CONVERSATION_IDLE_SEC
+
+    def activity(self, played_until=0.0):
+        self.until = max(self.until, max(time.monotonic(), played_until) + CONVERSATION_IDLE_SEC)
+
+    def remaining(self):
+        return max(0.0, self.until - time.monotonic())
+
+
+def _conversation(ws):
+    return getattr(getattr(ws, "state", None), "conversation_idle", None)
+
+
 async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
     from google.genai import types
 
@@ -472,6 +489,9 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
             chunk = await asyncio.to_thread(denoise.process, chunk)
             if not chunk:
                 return
+        timer = _conversation(ws)
+        if timer and sum(p >= 0.65 for p in getattr(denoise, "speech_probabilities", ())) >= 3:
+            timer.activity()
         if rec_sent:
             rec_sent.write(chunk)
         livetap.publish(device_id, "sent", chunk)
@@ -512,10 +532,17 @@ def _ready(light):
 
 async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
     while True:
+        timer = _conversation(ws)
+        timeout = timer.remaining() if timer else IDLE_SEC
+        if timeout <= 0:
+            return
         try:
-            msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)
+            msg = await asyncio.wait_for(ws.receive(), timeout)
         except asyncio.TimeoutError:
-            log.info("[VOICE] client idle for %d s, closing", IDLE_SEC)
+            # Playback can extend the deadline while a half-duplex S3 sends nothing.
+            if timer and timer.remaining() > 0:
+                continue
+            log.info("[VOICE] %s idle, closing conversation", device_id)
             return
         if msg["type"] == "websocket.disconnect":
             return
@@ -549,6 +576,8 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                 continue
             if kind == "resume" and watch.active:
                 await watch.reset()
+                if timer:
+                    timer.activity()
                 continue
             if kind == "stop_audio":
                 # The board heard its stop word while a song played.
@@ -610,6 +639,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 continue
             # A stall can empty the device, but cannot earn future burst credit.
             playback_until = max(playback_until, time.monotonic()) + len(item) / (OUT_RATE * 2)
+            timer = _conversation(ws)
+            if timer:
+                timer.activity(playback_until)
             livetap.publish(device_id, "out", item)
 
     def reset_reply() -> None:
@@ -661,6 +693,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 # [TH] คำพูดของผู้ใช้มาก่อน คำสั่งหยุดต้องไม่รอสิ่งใดด้านล่าง
                 if sc is not None and sc.input_transcription and sc.input_transcription.text:
                     heard = sc.input_transcription.text
+                    timer = _conversation(ws)
+                    if timer and heard.strip():
+                        timer.activity()
                     # Checked with the previous piece too: a word can arrive split.
                     # [TH] ตรวจรวมกับชิ้นก่อนหน้าด้วย เพราะคำอาจมาแยกเป็นสองชิ้น
                     if not stop_sent and is_stop_words(last_heard + heard):
@@ -937,6 +972,7 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
                     if _standby_ws.get(device_id) is ws:
                         raise
                     return
+                ws.state.conversation_idle = None
                 if ws.state.light and _standby_ws.get(device_id) is ws and ws.client_state.name == "CONNECTED":
                     await ws.send_json({"type": "light_closed"})
     finally:
@@ -999,6 +1035,8 @@ async def _converse(
         #      จนกว่าเซสชัน Gemini จะเปิด (ราว 0.8 วินาที) เวลาต่อ Gemini จึงไม่คั่นอยู่ระหว่างคำปลุกกับการได้ยินคำแรก
         #      ถ้า Gemini ล้มเหลวก็ยังจบด้วยข้อผิดพลาด ai_unavailable ด้านล่างตามเดิม
         light = keep_open and getattr(ws.state, "light", False)
+        if light:
+            ws.state.conversation_idle = ConversationIdle()
         if not (light and ws.state.monitor):
             await ws.send_json(_ready(light))
         t0 = time.monotonic()
