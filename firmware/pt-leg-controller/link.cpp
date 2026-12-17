@@ -216,7 +216,7 @@ void Link::dispatch(const String& line) {
 
   if (!strcmp(t, "hello")) {
     if (onHello) onHello();
-  } else if (!strcmp(t, "cap")) {
+  } else if (!strcmp(t, "cap2")) {
     if (onCaption && d["a"].is<uint8_t>() && d["a"].as<uint8_t>() <= 1 && d["n"].is<uint8_t>() && d["s"].is<const char*>())
       onCaption(d["a"].as<uint8_t>() == 1, d["n"].as<uint8_t>(), d["s"].as<const char*>());
   } else if (!strcmp(t, "state")) {
@@ -326,7 +326,7 @@ void Link::dispatch(const String& line) {
   } else if (!strcmp(t, "ping")) {
     // _lastRx is already stamped in poll(); the payload is the AI start mode.
     // [TH] เวลารับล่าสุดถูกบันทึกแล้วใน poll() ข้อมูลในข้อความคือโหมดเริ่มของ AI
-    if (onPing) onPing(d["ai"] | false);
+    if (onPing) onPing(d["ai"] | false, d["sound"] | true);
   } else {
     // Parsed, but the type is not one this side handles — counted rather than
     // dropped silently, because a frame arriving with an unexpected type looks
@@ -346,15 +346,15 @@ void Link::sendMic(bool on) {
 void Link::sendMicLevel(uint8_t peak) {
   JsonDocument d; d["t"] = "miclevel"; d["peak"] = peak; emit(_io, d);
 }
-void Link::sendPing(bool aiDirect) {
-  JsonDocument d; d["t"] = "ping";
+void Link::sendPing(bool aiDirect, bool soundOn) {
+  JsonDocument d; d["t"] = "ping"; d["sound"] = soundOn;
   if (aiDirect) d["ai"] = true;  // absent = confirm with button — ไม่มีฟิลด์ = ยืนยันด้วยปุ่ม
   emit(_io, d);
 }
 bool Link::sendCaption(bool ai, uint8_t turn, const char* text) {
   if (!_io) return false;
   JsonDocument d;
-  d["t"] = "cap"; d["a"] = ai ? 1 : 0; d["n"] = turn; d["s"] = text;
+  d["t"] = "cap2"; d["a"] = ai ? 1 : 0; d["n"] = turn; d["s"] = text;
   if (d.overflowed()) return false;
   String line = frame(d);
   if (!line.length() || _io->availableForWrite() < (int)line.length() + 2) return false;

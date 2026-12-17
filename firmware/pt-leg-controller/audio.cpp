@@ -1,4 +1,5 @@
 #include "audio.h"
+#include <atomic>
 
 #include <ESP_I2S.h>
 // Not called yet (the wake word is off), but esp_sr_16 uploads srmodels.bin to
@@ -41,13 +42,28 @@ void say(const char *fmt, ...) {
   Serial.print(line);
 }
 
-void ampRate(uint32_t rate) {
-  ampI2s.configureTX(rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO);
+static uint32_t currentRate = 0;
+static void setRate(uint32_t rate) {
+  if (currentRate == rate) return;
+  if (ampI2s.configureTX(rate, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_MONO)) currentRate = rate;
 }
 
-void ampWrite(int16_t *samples, size_t n) {
+// Never wait for a long WAV on the microphone or motor task.
+static std::atomic_flag cueOwner = ATOMIC_FLAG_INIT;
+bool ampClaimCue(uint32_t rate) {
+  if (cueOwner.test_and_set()) return false;
+  setRate(rate);
+  return true;
+}
+void ampReleaseCue() { cueOwner.clear(); }
+void ampRate(uint32_t rate) {
+  if (ampClaimCue(rate)) ampReleaseCue();
+}
+struct CueRelease { ~CueRelease() { ampReleaseCue(); } };
+
+size_t ampWrite(int16_t *samples, size_t n) {
   for (size_t i = 0; i < n; i++) samples[i] = (int32_t)samples[i] * volume / 256;
-  ampI2s.write((uint8_t *)samples, n * 2);
+  return ampI2s.write((uint8_t *)samples, n * 2) / 2;
 }
 
 // Minimal WAV reader: finds fmt and data, accepts 8-bit unsigned or 16-bit
@@ -90,7 +106,8 @@ void playWav(const char *path) {
         bits, (unsigned long)rate);
     return;
   }
-  ampRate(rate);
+  if (!ampClaimCue(rate)) return;
+  CueRelease release;
   static uint8_t raw[1024];
   static int16_t out[1024];
   while (dataLeft) {
@@ -116,7 +133,8 @@ void playWav(const char *path) {
 // 120 ms of f1, then blocks2 x 10 ms of f2 (0 = f1 alone).
 // [TH] f1 นาน 120 ms แล้วตามด้วย f2 นาน blocks2 x 10 ms (0 = มีแค่ f1)
 static void chirp(float f1, float f2, int blocks2) {
-  ampRate(16000);
+  if (!ampClaimCue(16000)) return;
+  CueRelease release;
   static int16_t buf[160];
   for (int block = 0; block < 12 + blocks2; block++) {
     float f = block < 12 ? f1 : f2;
@@ -131,7 +149,8 @@ void blip() { chirp(660, 0, 0); }
 
 static void tone() {
   say("1 kHz tone, 1 s\n");
-  ampRate(16000);
+  if (!ampClaimCue(16000)) return;
+  CueRelease release;
   static int16_t buf[160];  // one 1 kHz period is 16 samples at 16 kHz
   for (int block = 0; block < 100; block++) {
     for (int i = 0; i < 160; i++) buf[i] = (int16_t)(12000 * sinf(2 * PI * (i % 16) / 16.0f));

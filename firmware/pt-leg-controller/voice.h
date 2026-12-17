@@ -19,4 +19,6 @@ LinkVoice voiceStatus();
 bool voiceTakeCaption(VoiceCaption& out);
 // A session that did reps just ended: the assistant asks about pain next.
 // [TH] รอบที่มีการทำซ้ำเพิ่งจบ ผู้ช่วยจะถามเรื่องความปวดต่อ
+#include "session_cue.h"
+void voiceSessionCue(SessionCue cue);
 void voiceSessionEnded();

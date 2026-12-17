@@ -175,29 +175,42 @@ void uiBegin() {
 
 static lv_obj_t *scrMain, *lblClock, *lblReps, *lblPhase, *lblPhaseTimer, *lblStatus;
 static lv_obj_t* captionLabels[2];
-static char captionText[2][85] = {};
+#include "caption_page.h"
+static char captionText[2][3073] = {};
 static uint8_t captionTurn = 0;
-static uint32_t captionAt = 0;
+static uint32_t captionAt = 0, pageAt[2] = {};
+static size_t pageStart[2] = {}, pageNext[2] = {};
 static bool captionDirty = false;
 
+static void resetPages() {
+  for (int i = 0; i < 2; ++i) {
+    pageStart[i] = pageNext[i] = 0;
+    pageAt[i] = millis();
+  }
+}
+
 void uiCaption(bool ai, uint8_t turn, const char* text) {
-  if (!text || !*text || strlen(text) >= sizeof captionText[0]) return;
+  if (!text || !*text || strlen(text) > 84) return;
   if (turn != captionTurn) {
     captionText[0][0] = captionText[1][0] = 0;
     captionTurn = turn;
+    resetPages();
   }
-  strcpy(captionText[ai], text);
+  char* dst = captionText[ai];
+  size_t n = strlen(dst);
+  if (!n) pageAt[ai] = millis();
+  if (n + strlen(text) >= sizeof captionText[0]) {
+    // Drop only complete clusters on exceptionally long turns.
+    size_t skip = 0;
+    while (skip < 512) skip += captionCluster(dst + skip);
+    memmove(dst, dst + skip, n + 1 - skip);
+    n -= skip;
+    pageStart[ai] = pageStart[ai] > skip ? pageStart[ai] - skip : 0;
+    pageNext[ai] = pageStart[ai];
+  }
+  strcpy(dst + n, text);
   captionAt = millis();
   captionDirty = true;
-}
-
-// Fit the latest text on a single line without cutting Thai UTF-8 bytes.
-static const char* captionTail(const char* s, const lv_font_t* font, int pixels) {
-  while (*s && lv_txt_get_width(s, strlen(s), font, 0, LV_TEXT_FLAG_NONE) > pixels) {
-    ++s;
-    while ((*s & 0xc0) == 0x80) ++s;
-  }
-  return s;
 }
 static lv_obj_t *lblCode, *lblBrand, *btnGear, *btnData, *imgLogo;
 static lv_obj_t *rowTarget, *btnJogExit;
@@ -324,6 +337,8 @@ static void buildMain() {
     auto* label = captionLabels[i] = lv_label_create(scrMain);
     lv_label_set_text(label, "");
     lv_label_set_long_mode(label, LV_LABEL_LONG_CLIP);
+    lv_obj_set_style_text_line_space(label, 1, 0);
+    lv_obj_set_style_text_letter_space(label, 0, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(i ? 0x77E5CC : COL_TEXT), 0);
     lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
   }
@@ -331,7 +346,8 @@ static void buildMain() {
   lv_obj_set_style_text_font(lblStatus, &thai14, 0);
   lv_obj_set_style_text_color(lblStatus, lv_color_hex(COL_MUTED), 0);
   lv_label_set_text(lblStatus, "");
-  lv_obj_align(lblStatus, LV_ALIGN_TOP_LEFT, 8, 10);
+  lv_obj_set_style_text_line_space(lblStatus, 1, 0);
+  lv_obj_align(lblStatus, LV_ALIGN_TOP_LEFT, 8, 3);
 
   btnGear = makeBtn(scrMain, LV_SYMBOL_SETTINGS, COL_SURFACE,
                     &lv_font_montserrat_20, gearClicked);
@@ -486,9 +502,20 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
   // [TH] มุมสถานะแสดงเวลาถึงหลักนาที นาทีที่เปลี่ยนจึงนับเป็นการเปลี่ยนแปลง
   static uint32_t pMinute = 0;
   uint32_t minute = uiNowUtc / 60;
-  if ((!linkUp || voice == LinkVoice::Idle || voice == LinkVoice::Connecting ||
-       millis() - captionAt >= 15000) && (captionText[0][0] || captionText[1][0])) {
+  if (running != pRunning) resetPages();
+  const uint32_t nowPage = millis();
+  for (int i = 0; i < 2; ++i) {
+    if (pageNext[i] > pageStart[i] && captionText[i][pageNext[i]] &&
+        nowPage - pageAt[i] >= (running ? 2200u : i ? 5500u : 3600u)) {
+      pageStart[i] = pageNext[i];
+      pageAt[i] = captionAt = nowPage;
+      captionDirty = true;
+    }
+  }
+  if ((!linkUp || voice == LinkVoice::Connecting || nowPage - captionAt >= 20000) &&
+      (captionText[0][0] || captionText[1][0])) {
     captionText[0][0] = captionText[1][0] = 0;
+    resetPages();
     captionDirty = true;
   }
   if (!captionDirty && !first && running == pRunning && phase == pPhase && elapsedSec == pElapsed &&
@@ -670,10 +697,19 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
   if (running || jogShown) lv_obj_add_state(btnGear, LV_STATE_DISABLED);
   else lv_obj_clear_state(btnGear, LV_STATE_DISABLED);
 
-  // The two compact rows stay inside the 204 x 44 status corner.
+  // Keep the AI state visible above a compact caption during motion.
+  const char* voiceText = "AI Deep Sleep";
+  switch (voice) {
+    case LinkVoice::Connecting: voiceText = "AI Connecting"; break;
+    case LinkVoice::LightSleep: voiceText = "AI Light Sleep"; break;
+    case LinkVoice::Listening: voiceText = "AI Listening"; break;
+    case LinkVoice::Speaking: voiceText = "AI Talking"; break;
+    case LinkVoice::Idle: if (!wifiUp) voiceText = "AI Offline"; break;
+    default: voiceText = "AI --"; break;
+  }
   for (int i = 0; i < 2; ++i) {
     auto* label = captionLabels[i];
-    if (!captionsVisible) {
+    if (!captionsVisible || (running && i != (captionText[1][0] ? 1 : 0))) {
       if (!lv_obj_has_flag(label, LV_OBJ_FLAG_HIDDEN)) {
         lv_obj_add_flag(label, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(label, "");
@@ -682,22 +718,22 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
     }
     const char* title = i ? "AI ตอบ" : "AI ได้ยิน";
     const char* text = captionText[i][0] ? captionText[i] : "...";
-    const lv_font_t* font = running ? &thai14 : &thai20;
-    lv_obj_set_style_text_font(label, font, 0);
-    lv_obj_set_size(label, running ? 198 : 296, running ? 21 : 68);
-    lv_obj_align(label, LV_ALIGN_TOP_LEFT, running ? 6 : 12,
-                 running ? 1 + 21*i : 54 + i*76);
-    if (running) {
-      int available = 188 - lv_txt_get_width(title, strlen(title), font, 0, LV_TEXT_FLAG_NONE);
-      lv_label_set_text_fmt(label, "%s  %s", title, captionTail(text, font, available));
-    } else {
-      lv_label_set_text_fmt(label, "%s\n%s", title, captionTail(text, font, 292));
-    }
+    lv_obj_set_style_text_font(label, &thai14, 0);
+    lv_obj_set_size(label, running ? 196 : 296, running ? 20 : i ? 96 : 58);
+    lv_obj_align(label, LV_ALIGN_TOP_LEFT, running ? 8 : 12, running ? 23 : i ? 110 : 48);
+    static char page[768];
+    int pixels = running ? 188 - lv_txt_get_width(title, strlen(title), &thai14, 0, LV_TEXT_FLAG_NONE) : 290;
+    size_t start = pageStart[i];
+    size_t end = start + captionPage(text + start, page, sizeof page, pixels, running ? 1 : i ? 4 : 2,
+      [](const char* str, size_t n) { return lv_txt_get_width(str, n, &thai14, 0, LV_TEXT_FLAG_NONE); });
+    pageNext[i] = captionText[i][0] ? end : 0;
+    lv_label_set_text_fmt(label, "%s%s%s%s", title, !running && text[end] ? "  ..." : "",
+                          running ? "  " : "\n", page);
     lv_obj_clear_flag(label, LV_OBJ_FLAG_HIDDEN);
   }
-  if (captionsVisible && running) lv_obj_add_flag(lblStatus, LV_OBJ_FLAG_HIDDEN);
-  else lv_obj_clear_flag(lblStatus, LV_OBJ_FLAG_HIDDEN);
-  if (linkUp) {
+  if (captionsVisible && running) {
+    lv_label_set_text(lblStatus, voiceText);
+  } else if (linkUp) {
     // Date and time first, because a machine run offline logs whatever this says.
     // The Wi-Fi and server marks appear only when they are up: with no server the
     // radio switches itself off once the clock is set, and a permanent "-- X"
@@ -714,14 +750,7 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
     } else {
       snprintf(clk, sizeof(clk), "%s", "ไม่ทราบเวลา");
     }
-    const char* voiceText = "";
-    switch (voice) {
-      case LinkVoice::Connecting: voiceText = "\n" LV_SYMBOL_AUDIO " กำลังต่อ AI"; break;
-      case LinkVoice::Listening: voiceText = "\n" LV_SYMBOL_AUDIO " กำลังฟัง"; break;
-      case LinkVoice::Speaking: voiceText = "\n" LV_SYMBOL_VOLUME_MID " AI กำลังพูด"; break;
-      default: break;
-    }
-    lv_label_set_text_fmt(lblStatus, "%s%s%s%s", clk, wifiUp ? "  " LV_SYMBOL_WIFI : "",
+    lv_label_set_text_fmt(lblStatus, "%s%s%s\n%s", clk, wifiUp ? "  " LV_SYMBOL_WIFI : "",
                           serverUp ? " " LV_SYMBOL_OK : "", voiceText);
   } else {
     lv_label_set_text(lblStatus, LV_SYMBOL_WARNING " ไม่พบตัวควบคุม");
@@ -1023,11 +1052,11 @@ static void saveClicked(lv_event_t*) {
   // Strings but leaves every scalar indeterminate — the assignments in this
   // block are the only reason the others hold real values. A soundOn left
   // unassigned here is garbage, not false, and it would go straight into gLast,
-  // into /settings.json and into audioSetEnabled.
+  // into /settings.json and into the S3 ping.
   // [TH] บรรทัดนี้จำเป็น ไม่ใช่ทางเลือก การประกาศ DeviceSettings s; ด้านบนสร้างเฉพาะส่วน String
   //      ส่วนตัวเลขและบูลีนยังไม่มีค่าที่แน่นอน การกำหนดค่าในบล็อกนี้คือเหตุผลเดียวที่ฟิลด์อื่นมีค่าจริง
   //      ถ้าไม่กำหนด soundOn ตรงนี้ ค่าที่ได้คือค่าขยะ ไม่ใช่ค่าเท็จ
-  //      และจะถูกส่งต่อไปยัง gLast ไปยัง /settings.json และไปยัง audioSetEnabled ทันที
+  //      และจะถูกส่งต่อไปยัง gLast ไปยัง /settings.json และไปยัง S3 ทันที
   s.soundOn = lv_obj_has_state(swSound, LV_STATE_CHECKED);
   if (cbSave) cbSave(s);
   hideKeyboard();

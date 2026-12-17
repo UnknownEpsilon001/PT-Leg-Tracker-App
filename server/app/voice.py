@@ -41,6 +41,7 @@ from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
 from . import audio_filter, livetap, music, recorder, voice_watch
 from .auth import authorized
+from .playback_window import PlaybackWindow
 from .service import ConflictError
 
 log = logging.getLogger("uvicorn.error")
@@ -521,8 +522,13 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_
         await watch.reset()
 
 
-def _ready(light):
+def _ready(light, ws=None):
     msg = {"type": "ready"}
+    if getattr(getattr(ws, "state", None), "pcm_enabled", False):
+        seq = getattr(ws.state, "pcm_seq", 0) + 1
+        ws.state.pcm_seq = seq
+        ws.state.pcm_window = PlaybackWindow(seq)
+        msg["pcm_seq"] = seq
     if light:
         msg["light"] = True
     if os.getenv("VOICE_WATCH_MODEL"):
@@ -579,6 +585,11 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                 if timer:
                     timer.activity()
                 continue
+            if kind == "pcm_ack":
+                window = getattr(getattr(ws, "state", None), "pcm_window", None)
+                if window is not None:
+                    window.acknowledge(control)
+                continue
             if kind == "stop_audio":
                 # The board heard its stop word while a song played.
                 # [TH] บอร์ดได้ยินคำว่าหยุดระหว่างเล่นเพลง
@@ -612,25 +623,31 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
 
     # PCM already sent can still be playing across a turn boundary.
     playback_until = 0.0
+    window = getattr(getattr(ws, "state", None), "pcm_window", None)
+    next_pcm = 0.0
     # A frame waiting for its playback deadline has already left outq.
     # Invalidate it as well as queued audio when the user interrupts.
     generation = 0
 
     async def sender() -> None:
-        nonlocal playback_until
+        nonlocal playback_until, next_pcm
         while True:
             item = await outq.get()
             frame_generation = generation
             if isinstance(item, dict):
                 await ws.send_json(item)
                 continue
-            # Sleep while the client already holds OUT_LEAD_SEC of unplayed audio.
-            # [TH] รอถ้าลูกข่ายยังมีเสียงที่ยังไม่ได้เล่นค้างเกิน OUT_LEAD_SEC
-            ahead = playback_until - time.monotonic()
-            if ahead > OUT_LEAD_SEC:
-                await asyncio.sleep(ahead - OUT_LEAD_SEC)
+            # Legacy clients retain time-based pacing. New boards admit
+            # PCM by credit, with a short initial burst then at most 4x
+            # real time so control traffic can interleave with catch-up.
+            now = time.monotonic()
+            delay = next_pcm - now if window else playback_until - now - OUT_LEAD_SEC
+            if delay > 0:
+                await asyncio.sleep(delay)
                 if frame_generation != generation:
                     continue
+            if window and not await window.reserve(len(item), lambda: frame_generation != generation):
+                continue
             await ws.send_bytes(item)
             reference = getattr(getattr(ws, "state", None), "playback", None)
             if reference is not None:
@@ -639,14 +656,19 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 continue
             # A stall can empty the device, but cannot earn future burst credit.
             playback_until = max(playback_until, time.monotonic()) + len(item) / (OUT_RATE * 2)
+            if window and playback_until - time.monotonic() >= 0.4:
+                next_pcm = time.monotonic() + len(item) / (OUT_RATE * 2 * 4)
             timer = _conversation(ws)
             if timer:
                 timer.activity(playback_until)
             livetap.publish(device_id, "out", item)
 
     def reset_reply() -> None:
-        nonlocal generation, playback_until
+        nonlocal generation, playback_until, next_pcm
         generation += 1
+        next_pcm = 0.0
+        if window:
+            window.changed.set()
         pending.clear()
         while not outq.empty():
             outq.get_nowait()
@@ -880,6 +902,7 @@ async def voice(
     if not authorized(ws.headers, ws.query_params):
         await ws.close(code=1008)
         return
+    ws.state.pcm_enabled = ws.query_params.get("pcmWindow") == "1"
     await ws.accept()
     if standby:
         await _standby(ws, deviceId)
@@ -908,7 +931,7 @@ def _watch_for(ws, device_id):
 
 async def _monitor_until_wake(ws: WebSocket, device_id: str) -> bool:
     # Runs even if Gemini is down. A warm connection, if enabled, remains in the pool.
-    await ws.send_json(_ready(True))
+    await ws.send_json(_ready(True, ws))
     watch = _watch_for(ws, device_id)
     try:
         while True:
@@ -1052,7 +1075,7 @@ async def _converse(
         if light:
             ws.state.conversation_idle = ConversationIdle()
         if not (light and ws.state.monitor):
-            await ws.send_json(_ready(light))
+            await ws.send_json(_ready(light, ws))
         t0 = time.monotonic()
         # A session opened ahead of time (app/warm.py) skips the connect. If it
         # turns out dead, fall back to a fresh connect: slower, never an error.
@@ -1083,7 +1106,7 @@ async def _converse(
             if connection and not light:
                 await _begin(session, service, deviceId, checkin)
             if os.getenv("VOICE_WATCH_MODEL"):
-                ws.state.playback = voice_watch.PlaybackReference()
+                ws.state.playback = voice_watch.PlaybackReference(6 if getattr(ws.state, "pcm_window", None) else 4)
             tasks = [
                 asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),

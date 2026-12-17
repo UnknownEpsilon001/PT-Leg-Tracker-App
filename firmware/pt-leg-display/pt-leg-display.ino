@@ -37,7 +37,6 @@
 #include "sdlog.h"     // session rows written to the SD card — บันทึกผลแต่ละรอบลงการ์ด
 #include "settingsfile.h"  // /settings.json on the card — ค่าตั้งค่าบนการ์ด
 #include "uitest.h"        // bench-only serial control of the UI — โหมดทดสอบผ่านสาย
-#include "audio.h"         // spoken cues from /sounds on the card — เสียงพูดจากการ์ด
 #include <driver/gpio.h>
 #include <esp_heap_caps.h>
 #include "build_id.h"
@@ -162,7 +161,6 @@ static void onOpenSettings() {
     if (settingsFileLoad(gLast)) {
       gCardSettings = true;
       uiSetDeviceCode(gLast.deviceCode.c_str());
-      audioSetEnabled(gLast.soundOn);  // a card inserted late carries this too — การ์ดที่เพิ่งเสียบก็พาค่านี้มา
       pushSettingsToController(gLast);
       Serial.println("settings: read the card late and pushed it to the controller");
     } else if (gSettingsKnown) {
@@ -202,7 +200,7 @@ static void dataSetActive(int i) {
 
 static void onSaveFromUi(const DeviceSettings& s) {
   gLast = s;
-  audioSetEnabled(s.soundOn);  // takes effect now, not on the next boot — มีผลทันที ไม่ต้องรอเปิดเครื่องใหม่
+  gLink.sendPing(uiAiDirect(), s.soundOn);
   pushSettingsToController(s);
   uiSetDeviceCode(s.deviceCode.c_str());
 
@@ -309,29 +307,7 @@ static void onLinkDone(const LinkDone& d) {
                 r.reps, r.fault ? 1 : 0, saved ? 1 : 0);
   uiShowFinish(r.patientName.c_str(), r.durationSec, r.reps, r.fault, saved);
 
-  // Stop and target come from `done`, not from the running flag falling.
-  //
-  // This board cannot tell "the session ended" from "the link dropped and the
-  // watchdog cleared the state", and a machine that says หยุดการทำงาน every time
-  // a wire glitches is worse than one that says nothing. `done` is emitted
-  // exactly once per session, is on the retransmit list, and carries the final
-  // rep count — so the split below is decided from the numbers the controller
-  // actually finished with, not from the last snapshot that happened to arrive.
-  // [TH] เสียงหยุดและเสียงครบเป้าหมายมาจากข้อความ done ไม่ใช่จากสถานะกำลังทำงานที่ตกลง
-  //      จอแยกไม่ออกระหว่าง "รอบจบแล้ว" กับ "ลิงก์ขาดจนตัวเฝ้าระวังล้างสถานะ"
-  //      เครื่องที่พูดว่าหยุดการทำงานทุกครั้งที่สายกระตุก แย่กว่าเครื่องที่เงียบ
-  //      ข้อความ done ถูกส่งครั้งเดียวต่อรอบ อยู่ในรายการส่งซ้ำ และพามาทั้งจำนวนครั้งสุดท้าย
-  //      การแยกด้านล่างจึงตัดสินจากตัวเลขที่คอนโทรลเลอร์จบรอบมาจริง ไม่ใช่ภาพสถานะล่าสุดที่บังเอิญมาถึง
-  //
-  // uiTarget is the live target from the state stream. A target of 0 means "run
-  // until STOP", so every end of such a session is a stop, never a target.
-  // [TH] uiTarget คือค่าเป้าหมายสดจากกระแสข้อความสถานะ ค่า 0 แปลว่าทำไปจนกว่าจะกดหยุด
-  //      รอบแบบนั้นจึงจบด้วยเสียงหยุดเสมอ ไม่มีทางเป็นเสียงครบเป้าหมาย
-  //
-  // Adding a fault cue later is one branch here: d.fault is already in hand.
-  // [TH] ถ้าจะเพิ่มเสียงแจ้งความผิดพลาดภายหลัง ก็เพิ่มเงื่อนไขเดียวตรงนี้ เพราะ d.fault มีอยู่แล้ว
-  if (uiTarget != 0 && d.reps >= uiTarget) audioPlay(Cue::Target);
-  else audioPlay(Cue::Stop);
+  // The controller plays the session cue locally, even if this message is retried.
 }
 
 // When the last accepted state frame landed. The seconds shown on screen are
@@ -409,17 +385,10 @@ static void onLinkState(const LinkState& s) {
   uiSetClock(s.now);
 }
 
-// The start cue, from the controller's one-shot `started` message. It used to be
-// guessed from `running` rising in the state stream, but `running` is already
-// true through a recovery lowering and through a jog-exit lowering that is no
-// session at all, so the guess could not tell a start from a lowering.
-// [TH] เสียงเริ่ม มาจากข้อความ started ที่คอนโทรลเลอร์ส่งครั้งเดียว
-//      เดิมเดาจากสถานะกำลังทำงานที่เปลี่ยนเป็นจริง แต่สถานะนั้นเป็นจริงอยู่แล้วตลอดการลดขากู้สถานการณ์
-//      และตลอดการลดขาตอนออกจากโหมดขยับเองซึ่งไม่ใช่รอบการทำงานเลย การเดาจึงแยกการเริ่มออกจากการลดขาไม่ได้
+// Bind the patient only on an actual session start, never a recovery movement.
 static void onLinkStarted() {
   gRunCode = gActiveCode;  // D2: bind the patient to this run — ผูกคนไข้กับรอบนี้
   gRunName = gActiveName;
-  audioPlay(Cue::Start);
 }
 
 // Catch-up sync: rows on the card the server has not confirmed are offered to the
@@ -558,26 +527,7 @@ void setup() {
   //      ตอนนี้ link.cpp ตัดขยะให้แล้ว ส่วนนี้ช่วยไม่ให้เกิดขยะตั้งแต่ต้น
   //      ถ้ายังมีอยู่ ให้ใส่ตัวต้านทาน 10 กิโลโอห์มไป 3.3V จะแน่นอนกว่า
   gpio_set_pull_mode(GPIO_NUM_22, GPIO_PULLUP_ONLY);
-  // Three large heap claims, in this order on purpose: the SD mount, the 48 KB
-  // audio buffer, then the 48 KB LVGL draw buffer. Each needs one contiguous
-  // block, and the ESP32 has only one region big enough for more than one of
-  // them. Measured on the board:
-  //  - LVGL first: audio fell to its 24 KB tier and rejected every cue > 1.11 s.
-  //  - audio, LVGL, then SD: the mount failed ("sd card: absent") with 114 KB
-  //    free. Most likely the FAT driver's file table (~25 KB, one block) no
-  //    longer fit; mounted first it takes ~28 KB of the big block, as the
-  //    "largest free block" lines below show.
-  // The screen and the card are on separate SPI ports (USE_HSPI_PORT in
-  // TFT_eSPI_User_Setup.h), so this order costs the card nothing.
-  // The SD mount is the smallest and the one whose failure costs the most (no
-  // roster, no logging, no cues), so it goes first; LVGL goes last because it is
-  // the only one with a degrade ladder that keeps the screen working.
-  // [TH] การจองหน่วยความจำก้อนใหญ่สามรายการเรียงลำดับนี้โดยตั้งใจ: เมานต์การ์ด บัฟเฟอร์เสียง 48 KB แล้วบัฟเฟอร์วาดภาพ LVGL 48 KB
-  //      แต่ละรายการต้องได้หน่วยความจำก้อนเดียวติดกัน และ ESP32 มีบริเวณที่ใหญ่พอสำหรับมากกว่าหนึ่งรายการอยู่บริเวณเดียว
-  //      วัดบนบอร์ดจริง: จองจอก่อน บัฟเฟอร์เสียงตกไปขั้น 24 KB และปฏิเสธเสียงทุกอันที่ยาวเกิน 1.11 วินาที
-  //      จองเสียงกับจอก่อนการ์ด การเมานต์ล้มเหลวทั้งที่ว่าง 114 KB เพราะตารางไฟล์ของไดรเวอร์ FAT (~25 KB ก้อนเดียว) ไม่พอที่
-  //      การ์ดใช้น้อยที่สุดและเสียหายมากที่สุดถ้าล้มเหลว (ไม่มีทะเบียน ไม่มีบันทึก ไม่มีเสียง) จึงไปก่อน
-  //      LVGL ไปท้ายสุดเพราะเป็นรายการเดียวที่มีขั้นลดขนาดซึ่งยังทำให้จอใช้งานได้
+  // Mount the card before LVGL. All four cues now live on the S3.
   Serial.printf("heap: largest free block %u before the sd mount\n",
                 (unsigned)heap_caps_get_largest_free_block(MALLOC_CAP_8BIT));
   // A missing or unreadable card is not an error worth stopping for: the roster
@@ -588,7 +538,6 @@ void setup() {
                 storePatientCount());
   gCardWasPresent = storeCardPresent();  // boot state, so the first tick is not read as an insertion
   sdlogEnsureHeader();
-  audioBegin();  // prints its own largest-block figure — พิมพ์ขนาดก้อนใหญ่สุดเอง
   uiBegin();
   // Read before the link comes up: the controller's reply is what triggers
   // reconciliation, and this decides which side of it wins.
@@ -596,7 +545,6 @@ void setup() {
   //      และค่าที่อ่านได้ตรงนี้เป็นตัวตัดสินว่าจะยึดฝั่งใด
   gCardSettings = settingsFileLoad(gLast);
   Serial.printf("settings source: %s\n", gCardSettings ? "sd card" : "controller nvs");
-  audioSetEnabled(gLast.soundOn);
   if (gCardSettings) uiSetDeviceCode(gLast.deviceCode.c_str());
   uitestBegin();  // no-op unless UI_TEST_HOOK — ไม่ทำอะไรเลยถ้าไม่ได้เปิดโหมดทดสอบ
   uiSetCallbacks(onOpenSettings, onOpenData);
@@ -620,12 +568,8 @@ void setup() {
   gLink.onStarted = onLinkStarted;
   gLink.onUploaded = onLinkUploaded;
   gLink.onMicLevel = uiMicLevel;
+  gLink.sendPing(uiAiDirect(), gLast.soundOn);
   gLink.sendHello();  // ask controller for current settings + state
-  // Last, so hearing it means the whole init path finished — not merely that the
-  // DAC came up. It is the cheapest end-to-end self-test this board has.
-  // [TH] วางไว้ท้ายสุด การได้ยินเสียงนี้จึงแปลว่าขั้นตอนเริ่มระบบผ่านครบ
-  //      ไม่ใช่แค่ว่า DAC ทำงาน เป็นการทดสอบตั้งแต่ต้นจนจบที่ถูกที่สุดของบอร์ดนี้
-  audioPlay(Cue::Boot);
 }
 
 #if LOOP_DEBUG
@@ -647,24 +591,12 @@ static uint32_t dbgWindowMs = 0;     // start of this window — เวลาเ
 void loop() {
 #if LOOP_DEBUG
   uint32_t dbgT0 = millis();
-  uint32_t dbgUiMs = 0, dbgPollMs = 0, dbgDrawMs = 0, dbgSdMs = 0, dbgAudioMs = 0;
+  uint32_t dbgUiMs = 0, dbgPollMs = 0, dbgDrawMs = 0, dbgSdMs = 0;
 #endif
   uint32_t now = millis();
   uiLoop();
 #if LOOP_DEBUG
   dbgUiMs = millis() - dbgT0;
-  uint32_t dbgTAudio = millis();
-#endif
-  // Timed separately from uiLoop. Folded in with it, a 4 KB card read during a
-  // cue's load phase was billed to LVGL — and this instrumentation exists to
-  // find loop stalls, so a mislabelled millisecond sends the next investigation
-  // to the wrong file.
-  // [TH] จับเวลาแยกจาก uiLoop ถ้ารวมไว้ด้วยกัน การอ่านการ์ด 4 กิโลไบต์ตอนโหลดเสียง
-  //      จะถูกนับเป็นเวลาของ LVGL และเครื่องมือนี้มีไว้หาจุดที่ลูปค้าง
-  //      มิลลิวินาทีที่ติดป้ายผิดจึงพาการตรวจสอบครั้งถัดไปไปผิดไฟล์
-  audioLoop();  // pumps a loading or playing cue — เดินหน้าเสียงที่กำลังโหลดหรือกำลังเล่น
-#if LOOP_DEBUG
-  dbgAudioMs = millis() - dbgTAudio;
   uint32_t dbgTPoll = millis();
 #endif
   gLink.poll();
@@ -768,7 +700,7 @@ void loop() {
   }
   if (now - lastPing >= 1000) {  // keep the controller's UART watchdog fed — ส่ง ping เลี้ยงตัวเฝ้าระวังของคอนโทรลเลอร์
     lastPing = now;
-    gLink.sendPing(uiAiDirect());  // carries the AI start mode — พ่วงโหมดเริ่มของ AI
+    gLink.sendPing(uiAiDirect(), gLast.soundOn);  // carries the AI start mode — พ่วงโหมดเริ่มของ AI
   }
   // Re-ask for settings if the controller was not listening at our boot (it may
   // power up later, or the cable may be reconnected).
@@ -867,9 +799,9 @@ void loop() {
   uint32_t dbgIter = millis() - dbgT0;
   if (dbgIter > dbgMaxIterMs) dbgMaxIterMs = dbgIter;
   if (dbgIter >= LOOP_DEBUG_SLOW_MS)
-    Serial.printf("[loop %lu] SLOW iter=%lums ui=%lu audio=%lu poll=%lu draw=%lu sd=%lu\n",
+    Serial.printf("[loop %lu] SLOW iter=%lums ui=%lu poll=%lu draw=%lu sd=%lu\n",
                   (unsigned long)millis(), (unsigned long)dbgIter, (unsigned long)dbgUiMs,
-                  (unsigned long)dbgAudioMs, (unsigned long)dbgPollMs, (unsigned long)dbgDrawMs,
+                  (unsigned long)dbgPollMs, (unsigned long)dbgDrawMs,
                   (unsigned long)dbgSdMs);
   // The summary is what answers the question. frames≈4/s with a small gap means
   // the link is healthy and the stutter is in the UI; frames far below 4 or a gap

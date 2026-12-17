@@ -47,5 +47,11 @@ int main() {
   guard.stop(s, 501);
   s.tick(30000);
   assert(s.faulted() && guard.locked() && !guard.panelStart(s, false));
+  assert(!s.finalReachedTarget());
+  SessionSM completed;
+  completed.start(0);
+  completed.setSessionTarget(1);
+  for (uint32_t t = 100; t <= 41000; t += 100) completed.tick(t);
+  assert(completed.finalReachedTarget() && completed.finalReps() == 1 && !completed.finalFaulted());
   puts("motion guard passed");
 }

@@ -78,8 +78,28 @@ class VoicePreroll {
   size_t count = 0, head = 0;
 };
 
-// The player owns this state. Add two network frames after a gap,
-// then reduce by one after three uninterrupted replies.
+// All counters are bytes of PCM16 on this conversation. Discarded audio
+// (interrupt or mute) releases capacity too. Only the socket task writes.
+struct PlaybackCredit {
+  uint32_t seq = 0, received = 0, reported = 0, seen = 0, lastMs = 0;
+  void reset(uint32_t id) {
+    seq = id;
+    received = reported = seen = lastMs = 0;
+  }
+  bool due(uint32_t now, size_t queued) const {
+    if (!seq || queued > received || now - lastMs < 160) return false;
+    uint32_t retired = received - queued;
+    return retired > reported || received > seen;
+  }
+  void sent(uint32_t now, uint32_t bytes) {
+    lastMs = now;
+    reported = bytes;
+    seen = received;
+  }
+};
+
+// The player adds two network frames after a gap and reduces the reserve
+// by one after three uninterrupted replies.
 class PlaybackTiming {
  public:
   static constexpr uint32_t ConversationIdleMs = 300000;
@@ -92,6 +112,13 @@ class PlaybackTiming {
   // Allow queued PCM, maximum prebuffer, echo tail and scheduler slack.
   static bool draining(uint32_t start, uint32_t now, uint32_t pcmMs, uint32_t tailMs) {
     return now - start < pcmMs + 480 + tailMs + 500;
+  }
+  // One server frame is 40 ms of 24 kHz PCM16 plus a four-byte WS header.
+  // Never start another read solely for a partial frame, or wait for more data.
+  static constexpr size_t FrameBytes = 1920;
+  static bool catchUp(bool playing, unsigned frames, uint32_t elapsed, int available, size_t queued, bool credit = false) {
+    return playing && frames < 4 && elapsed < 3 && available >= int(FrameBytes + 4) &&
+           queued < (credit ? 95 : 4) * FrameBytes;
   }
   uint32_t target() const { return ms; }
   void gap() {

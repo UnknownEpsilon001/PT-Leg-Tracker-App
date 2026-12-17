@@ -289,33 +289,47 @@ it on a PC, and accepted for a clinic LAN.
      โดยยึดค่าจากการ์ดเป็นหลัก แก้รหัสผ่าน WiFi จากคอมพิวเตอร์ได้ และเปลี่ยนบอร์ดคอนโทรลเลอร์
      ได้โดยไม่ต้องพิมพ์ใหม่ รหัสผ่านเก็บเป็นข้อความธรรมดาบนการ์ด ยอมรับได้สำหรับเครือข่ายในคลินิก
 
-## Spoken cues from the card (`/sounds`)
+## Buffering AI speech on the S3
 
-The display board plays a spoken Thai prompt on four events, through the CYD's
-speaker output on GPIO 26. The switch labelled **เสียง** on the settings screen
-turns them off; the state is the `soundOn` key in `/settings.json`.
+The controller requests `pcmWindow=1` on both direct and standby voice sockets.
+A compatible server returns `pcm_seq` with each ready message. Without it the
+controller sends no acknowledgements and the server keeps its legacy pacing.
 
-| File | Spoken | Fires when |
+During a reply the controller reports cumulative PCM bytes received (`rx`) and
+removed from the ring (`bytes`) in `pcm_ack` messages no more often than once
+per 160 ms. Removed bytes include discarded audio on an interruption. The
+server limits outstanding PCM to 3.8 seconds including at most one second
+in transit. It does not require a full ring before playing the first word.
+Only the audio sender waits for credit. Stop messages bypass that queue.
+
+Run `firmware/tests/run-tests.ps1` to compare 12-second simulated replies.
+The window test models two outages per reply, 16/32/45 ms mic polling, a
+local announcement and both fast and real-time generation. Its zero window
+column represents the legacy one-second sender. The simulation keeps the
+socket open. A disconnected socket or a model generating speech in real
+time cannot supply missing future samples.
+
+## Spoken cues on the S3
+
+The S3 plays all four announcements through the MAX98357A. The **เสียง** switch is stored in
+`/settings.json` on the CYD and sent to the controller on save and in each ping.
+
+| Source | Spoken | Trigger |
 |---|---|---|
-| `/sounds/boot.wav` | เครื่องพร้อมใช้งาน | End of `setup()`, so hearing it means the whole init path finished |
-| `/sounds/start.wav` | เริ่มการทำงาน | The controller's one-shot `started` message, when a session's lift begins |
-| `/sounds/stop.wav` | หยุดการทำงาน | A `done` message with the target unmet, or no target set |
-| `/sounds/target.wav` | ครบตามเป้าหมายแล้ว | A `done` message with the rep target reached |
+| boot.wav | เครื่องพร้อมใช้งาน | First local CYD ping after S3 startup, if idle and ready |
+| start.wav | เริ่มการทำงาน | S3 starts the first lift |
+| stop.wav | หยุดการทำงาน | S3 ends a session early, with no target, or on fault |
+| target.wav | ครบตามเป้าหมายแล้ว | S3 finishes at the requested count without a fault |
 
-Stop and target are taken from the one-shot `done` message rather than from the
-`running` flag falling, because this board cannot tell a finished session from a
-dropped link — and a machine that says หยุดการทำงาน every time a jumper glitches
-is worse than one that says nothing. Start has no such message, so it edge-detects
-with two guards: the link must be up, and the first state frame after boot only
-seeds the previous value. Without the second, a display restarted beside a running
-machine announces a start that already happened.
+The session clips are compiled into the controller. No SD card, LittleFS
+upload or internet connection is needed for these four clips. The controller waits for the local display switch before announcing readiness. Reconnecting Wi-Fi or restarting only the display does not repeat the announcement. After replacing
+the WAV files in `firmware/sd/sounds`, run `node firmware/tools/embed-session-cues.cjs`
+from the repository root and rebuild the controller. The script resamples to
+24 kHz to match AI playback. The CYD keeps logging completed sessions.
 
-**The one accepted format**, and nothing else: RIFF WAV, uncompressed PCM,
-8-bit unsigned, mono, 22050 Hz, at most 49152 bytes of samples (2.23 s). The rate
-is not a preference — `dac_continuous_config_t::freq_hz` has a 19.6 kHz floor on
-the ESP32 with the default clock source. A file that fails any of these is
-rejected with a serial line naming the file and the field, because a silent
-speaker and a rejected file have to be distinguishable without an oscilloscope.
+### Source WAVs
+
+The embed script accepts canonical 44-byte RIFF WAV headers and unsigned 8-bit mono PCM at 22050 Hz, up to 49152 bytes per clip.
 
 Produce files with the tool rather than by hand:
 
@@ -342,30 +356,10 @@ python firmware/tools/make-cues.py --voice th-TH-NiwatNeural  # male voice
 It passes its mix through `make-sounds.ps1`, so the checks below still apply.
 
 `make-sounds.ps1` normalises, converts, strips metadata chunks, pads 20 ms of silence at both
-ends, and refuses to write a file over the buffer size. **Loudness is decided
-there or not at all** — there is no gain stage anywhere in the firmware, so a
-quiet recording is a quiet machine and the fix is to re-run the tool, not to
-change a constant.
+ends, and refuses to write a file over the buffer size. The S3 applies its speaker volume to announcements and AI speech.
 
-The padding matters more than it looks. The DAC holds the last code written to
-it, so a clip ending on a loud sample leaves the output there; disabling the
-channel then steps it audibly. Both ends sit at `0x80`, which is silence for
-unsigned 8-bit and the converter's rest value.
-
-Clips are loaded whole into RAM before the first sample is emitted, 4 KB per
-`loop()`, so the card is never read while audio is playing. That is deliberate:
-the stop cue and the `sessions.csv` append are triggered by the same message, and
-streaming would have put an SD read in the middle of the one moment of a session
-anyone is watching.
-
-[TH] บอร์ดจอเล่นเสียงพูดภาษาไทยสี่รายการจากการ์ด ผ่านลำโพงที่ขา 26
-     สวิตช์ "เสียง" บนหน้าตั้งค่าใช้ปิดเสียง โดยเก็บสถานะเป็นคีย์ soundOn ใน /settings.json
-     เสียงหยุดและเสียงครบเป้าหมายมาจากข้อความ done ที่ส่งครั้งเดียวต่อรอบ ไม่ใช่จากสถานะกำลังทำงานที่ตกลง
-     เพราะบอร์ดนี้แยกไม่ออกว่ารอบจบแล้วหรือลิงก์ขาด
-     รูปแบบไฟล์ที่ยอมรับมีแบบเดียว คือ RIFF WAV แบบ PCM 8 บิตไม่มีเครื่องหมาย โมโน 22050 เฮิรตซ์
-     ข้อมูลเสียงไม่เกิน 49152 ไบต์ (2.23 วินาที) ให้สร้างไฟล์ด้วย tools/make-sounds.ps1 ไม่ใช่ทำเอง
-     ความดังถูกกำหนดที่เครื่องมือนั้นที่เดียว เพราะเฟิร์มแวร์ไม่มีการปรับความดังเลย
-     คลิปถูกโหลดเข้าหน่วยความจำจนครบก่อนเล่น การ์ดจึงไม่ถูกอ่านระหว่างมีเสียง
+[TH] S3 เล่นเสียงเปิดเครื่อง เริ่ม หยุด และครบเป้าหมายจากเฟิร์มแวร์ผ่านลำโพง AI
+จอ CYD ส่งสถานะสวิตช์เสียงผ่าน UART โดยไม่ต้องต่ออินเทอร์เน็ต
 
 ## ESP32-S3 offline mic and speaker test (`s3-audio-test/`)
 
@@ -487,17 +481,11 @@ run prints a `SKIP:` line and is one check shorter.
 
 `UI_TEST_HOOK` cannot hear anything, so every row here needs ears on the bench.
 
-**Do this one first, with no speaker connected.** Some CYD revisions leave the
-amp pads empty and wire the speaker JST straight to GPIO 26. Run `dacWrite(26,
-128)` and measure: the pin reads about 1.65 V on every board, but the JST should
-read near 0 V DC if an amp is present. If the JST reads that same 1.65 V there is
-no amp — do not connect the 8 Ω speaker, fit an external PAM8403 or MAX98357A
-between pin and speaker instead. The firmware is identical either way.
+Use the S3 and MAX98357A speaker for this checklist. The CYD only controls the sound switch.
 
 | Check | Passes when |
 |---|---|
-| Touch after `audioBegin()` | Every settings-screen control still responds. Proves the CH1-only channel mask left GPIO 25 alone. |
-| Boot cue | Plays once on a real power cycle, after the UI is up. |
+| Boot cue | With Wi-Fi down, power up both boards. The S3 announces readiness once. A CYD-only reset does not repeat it. |
 | Start cue | Fires on the panel START button, once. |
 | Stop cue | Fires on a STOP before the target, once; the target clip does not. |
 | Target cue | With a target of 2, the target clip plays and the stop clip does not. |
@@ -509,14 +497,14 @@ between pin and speaker instead. The firmware is identical either way.
 | Cue against the SD write | Stop cue and the `sessions.csv` append fire together: audio must not stutter **and** the row must still be written. |
 | Back-to-back cues | Start then stop in quick succession: the second interrupts the first cleanly, no noise, no freeze. |
 | Heap | `ESP.getFreeHeap()` after 20 cues equals the value after the first. |
-| Bad file | A 16-bit WAV in place of a good one prints `rejected — not 8-bit` and makes no noise. |
-| No card | Every cue is a no-op; the machine runs normally. |
+| Bad file | The embed script rejects a 16-bit WAV. |
+| No card | All four S3 clips work with sound enabled. |
 | Sound switch | Off silences all cues and survives a power cycle; check `"soundOn": false` in the file on a PC. |
 | Five settings opens | Open and close the settings screen five times with no freeze. The switch row must be built once, in `buildSettings()`. |
 | Pop | No click at the start or end of any clip. |
 
 [TH] โหมด UI_TEST_HOOK ไม่ได้ยินเสียง ทุกข้อในรายการนี้จึงต้องใช้คนฟังที่หน้าเครื่อง
-     ให้ตรวจว่ามีวงจรขยายเสียงหรือไม่ก่อนเป็นข้อแรก โดยยังไม่ต้องต่อลำโพง
+     ใช้ลำโพงที่ต่อกับ MAX98357A ของ S3 ในการทดสอบ
 
 ## Thai keyboard
 

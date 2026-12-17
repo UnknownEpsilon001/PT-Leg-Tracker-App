@@ -1,10 +1,59 @@
 #include "../pt-leg-controller/voice_timing.h"
 #include "../pt-leg-controller/voice_caption.h"
+#include "../pt-leg-controller/session_cue.h"
 #include <cassert>
 #include <cstdio>
 #include <vector>
+#include <string>
+#include "../pt-leg-display/caption_page.h"
 
 int main() {
+  BootAnnouncement boot, muted, fault, late;
+  for (int i = 0; i < 10000; ++i) assert(!boot.take(false, true, true));
+  assert(boot.take(true, true, true));
+  assert(!muted.take(true, false, true));
+  assert(!fault.take(true, true, false));
+  late.cancel();
+  for (int i = 0; i < 10000; ++i) {
+    assert(!boot.take(true, true, true));
+    assert(!muted.take(true, true, true));
+    assert(!fault.take(true, true, true));
+    assert(!late.take(true, true, true));
+  }
+  SessionPlayer player;
+  int16_t cuePcm[480];
+  for (auto cue : {SessionCue::Boot, SessionCue::Start, SessionCue::Stop, SessionCue::Target}) {
+    auto clip = sessionClip(cue);
+    assert(clip.size > 24000 && clip.size < 48000);
+    player.request(cue);
+    size_t total = 0;
+    int peak = 0;
+    while (player.busy()) {
+      size_t n = player.render(cuePcm, 480);
+      assert(n <= 480 && total + n <= clip.size);
+      for (size_t i=0; i<n; ++i) {
+        assert(cuePcm[i] == (int(clip.data[total+i])-128)*256);
+        if (cuePcm[i] > peak) peak = cuePcm[i];
+      }
+      total += n;
+    }
+    assert(total == clip.size && peak > 5000);
+  }
+  player.request(SessionCue::Boot);
+  assert(player.render(cuePcm, 480) == 480);
+  player.request(SessionCue::Start);
+  assert(player.render(cuePcm, 480) == 480);
+  for (int j=0; j<480; ++j)
+    assert(cuePcm[j] == (int(sessionClip(SessionCue::Start).data[j])-128)*256);
+  for (int i=0; i<10000; ++i) {
+    player.request(SessionCue::Start);
+    assert(player.render(cuePcm, 480) == 480);
+    player.request(SessionCue::Stop);
+    assert(player.render(cuePcm, 480) == 480);
+    const auto clip = sessionClip(SessionCue::Stop);
+    for (int j=0; j<480; ++j) assert(cuePcm[j] == (int(clip.data[j])-128)*256);
+  }
+  puts("One-shot boot, four embedded cues and 10000 start/stop interruptions passed");
   CaptionPair pair;
   VoiceCaption out;
   pair.add(false, "เจ็");
@@ -16,8 +65,33 @@ int main() {
   assert(!pair.take(out));
   pair.nextTurn = true;
   for (int i=0; i<200; ++i) pair.add(false, "หยุด");
-  assert(pair.take(out) && out.turn != id && strlen(out.text) == 84);
-  assert((out.text[0] & 0xc0) != 0x80 && !strcmp(out.text+72, "หยุด"));
+  std::string expected, received;
+  for (int i=0; i<200; ++i) expected += "หยุด";
+  while (pair.take(out)) {
+    assert(out.turn != id && strlen(out.text) <= 84 && (out.text[0] & 0xc0) != 0x80);
+    received += out.text;
+  }
+  assert(received == expected);
+  pair.add(true, expected.c_str());
+  pair.nextTurn = true;
+  pair.add(false, "ใหม่");
+  received.clear();
+  while (pair.take(out) && out.ai) received += out.text;
+  assert(received == expected && !strcmp(out.text, "ใหม่"));
+  auto width = [](const char*, size_t) { return 8; };
+  char page[768];
+  assert(captionPage("กิ่น", page, sizeof page, 8, 1, width) == strlen("กิ่"));
+  assert(!strcmp(page, "กิ่"));
+  for (int rows : {1, 2, 4}) {
+    received.clear();
+    for (size_t pos = 0; pos < expected.size();) {
+      size_t n = captionPage(expected.c_str()+pos, page, sizeof page, 136, rows, width);
+      assert(n > 0);
+      for (char* p = page; *p; ++p) if (*p != '\n') received += *p;
+      pos += n;
+    }
+    assert(received == expected);
+  }
   pair.add(true, "a\\b\\\"c\\nd");
   pair.clear();
   assert(!pair.take(out));

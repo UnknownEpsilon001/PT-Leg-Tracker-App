@@ -612,7 +612,11 @@ static constexpr uint32_t AI_BOOT_GUARD_MS = 10000;
 static bool gAiDirect = false;     // mirrors the CYD toggle via ping — ตามสวิตช์บนจอผ่าน ping
 static uint32_t gAutoConfirmAt = 0;  // 0 = no countdown running — 0 = ไม่ได้นับถอยหลัง
 
-static void onLinkPing(bool aiDirect) {
+static bool sessionSound = true, receivedSoundSetting = false;
+static BootAnnouncement bootAnnouncement;
+static void onLinkPing(bool aiDirect, bool soundOn) {
+  sessionSound = soundOn;
+  receivedSoundSetting = true;
   if (aiDirect != gAiDirect)
     Serial.printf("voice: AI start mode -> %s\n", aiDirect ? "direct (countdown)" : "confirm");
   gAiDirect = aiDirect;
@@ -1400,6 +1404,7 @@ void loop() {
   // [TH] ขอบสัญญาณหยุดใช้บันทึกสองที่ที่ไม่ขึ้นต่อกัน: เหตุการณ์ฝั่งเซิร์ฟเวอร์ (ตอนออนไลน์)
   //      กับแถวข้อมูลใน SD ของจอ (ตอนออฟไลน์)
   if (gSession.takeStoppedEdge()) {
+    bootAnnouncement.cancel();
     netQueueEvent("stopped", gSession.finalElapsedSec(), gSession.finalReps(), gSessionUid);
     // The clock chip first, then NTP. Taking the epoch from the DS3231 alone meant
     // that on a machine with no chip fitted — which is every machine until the RTC
@@ -1413,6 +1418,7 @@ void loop() {
     uint32_t epoch = clockNow();
     LinkDone d{gSession.finalElapsedSec(), gSession.finalReps(), epoch, gSession.finalFaulted(),
                gSessionUid};
+    if (sessionSound) voiceSessionCue(gSession.finalReachedTarget() ? SessionCue::Target : SessionCue::Stop);
     gLink.sendDone(d);
     // The assistant asks how the leg feels, but only after a session that moved it.
     // [TH] ผู้ช่วยถามอาการขา เฉพาะหลังรอบที่ได้ขยับขาจริง
@@ -1420,9 +1426,18 @@ void loop() {
   }
   // [TH] ส่งเหตุการณ์ "เพิ่งเริ่ม" (ตรวจจับขอบสัญญาณครั้งเดียว)
   if (gSession.takeStartedEdge()) {
+    bootAnnouncement.cancel();
     gSessionUid = newSessionUid();
     netQueueEvent("started", gSession.elapsedSec(now), gSession.reps(), gSessionUid);
-    gLink.sendStarted();  // the CYD's start cue — เสียงเริ่มการทำงานบนจอ
+    if (sessionSound) voiceSessionCue(SessionCue::Start);
+    gLink.sendStarted();
+  }
+
+  if (bootAnnouncement.pending() && bootAnnouncement.take(receivedSoundSetting, sessionSound,
+          gLink.connectedWithin(2001) && gSession.phase() == Phase::Idle && !gJogMode &&
+          !motionGuard.locked() && !buttonStartStuck() && !buttonStopHeld() &&
+          actuatorCapTimerReady() && actuatorPwmReady())) {
+    voiceSessionCue(SessionCue::Boot);
   }
 
   // Settings that arrived mid-session land here, once the motor is stopped. After
@@ -1495,7 +1510,7 @@ void loop() {
     LD_END(st, dSeg_state);
 #endif
   }
-  // Let state and control frames drain first. One replaceable caption per slot.
+  // Let state and control frames drain first. One queued caption fragment per slot.
   static uint32_t lastCaption = 0;
   static VoiceCaption pendingCaption;
   static bool captionPending = false;

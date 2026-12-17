@@ -313,6 +313,7 @@ class SessionSM {
   // Whether the session that just ended ended in a fault. Use this and not
   // faulted() when reporting a finished session: faulted() reads the live phase.
   // [TH] รอบที่เพิ่งจบจบเพราะความผิดพลาดหรือไม่ ตอนรายงานรอบที่จบแล้วให้ใช้ค่านี้ ไม่ใช่ faulted()
+  bool finalReachedTarget() const { return reachedTarget; }
   bool finalFaulted() const { return finalFault; }
   // One-shot: a new stroke has begun that may drive the same direction as the
   // last one, so the actuator's energize clock has to be restarted. Read once per
@@ -382,6 +383,7 @@ class SessionSM {
   uint16_t sessionTargetReps = 0;
   uint32_t finalElapsed = 0;
   uint16_t finalRepCount = 0;
+  bool reachedTarget = false;
   bool finalFault = false;
   // This SafeLower is bringing the leg down rather than ending a session — set
   // from Fault (that session was reported when it faulted) and from a start out

@@ -2,62 +2,60 @@
 #include <stdint.h>
 #include <string.h>
 
-// One self-contained UTF-8 tail per speaker. Replace line breaks and JSON
-// escapes with spaces to bound the entire frame below the UART FIFO size.
+// Keep each JSON frame within the UART FIFO, including CRC.
 struct VoiceCaption {
   char text[85] = {};
   uint8_t turn = 0;
   bool ai = false;
-
-  void append(const char* part) {
-    while (*part) {
-      unsigned char ch = *part++;
-      if (ch < 32 || ch == '"' || ch == '\\') ch = ' ';
-      size_t n = strlen(text);
-      if (n == sizeof(text)-1) {
-        size_t skip = 1;
-        while ((text[skip] & 0xc0) == 0x80) ++skip;
-        memmove(text, text + skip, n + 1 - skip);
-        n -= skip;
-      }
-      text[n] = ch;
-      text[n+1] = 0;
-    }
-  }
 };
 
+// Pack consecutive deltas into fragments. Preserve unsent turns in order.
 struct CaptionPair {
-  VoiceCaption user, reply;
-  bool dirty[2] = {};
+  static constexpr unsigned capacity = 32;
+  VoiceCaption queue[capacity];
+  unsigned head = 0, count = 0;
   bool nextTurn = true;
   uint8_t id = 0;
-  bool nextAI = false;
 
   void clear() {
-    user = reply = VoiceCaption{};
+    head = count = 0;
     nextTurn = true;
-    dirty[0] = dirty[1] = false;
-    nextAI = false;
   }
 
   void add(bool ai, const char* part) {
     if (!part || !*part) return;
     if (nextTurn) {
-      clear();
+      ++id;
       nextTurn = false;
-      user.turn = reply.turn = ++id;
-      reply.ai = true;
     }
-    (ai ? reply : user).append(part);
-    dirty[ai] = true;
+    auto* tail = &queue[(head + count + capacity - 1) % capacity];
+    size_t n = count ? strlen(tail->text) : 0;
+    while (*part) {
+      size_t bytes = 1;
+      while (bytes < 4 && (part[bytes] & 0xc0) == 0x80) ++bytes;
+      if (!count || tail->ai != ai || tail->turn != id || n + bytes >= sizeof tail->text) {
+        if (count == capacity) {
+          head = (head + 1) % capacity;
+          --count;
+        }
+        tail = &queue[(head + count++) % capacity];
+        tail->ai = ai;
+        tail->turn = id;
+        n = 0;
+      }
+      for (size_t i = 0; i < bytes; ++i) {
+        unsigned char ch = *part++;
+        tail->text[n++] = ch < 32 || ch == 34 || ch == 92 ? ' ' : ch;
+      }
+      tail->text[n] = 0;
+    }
   }
 
   bool take(VoiceCaption& out) {
-    if (!dirty[0] && !dirty[1]) return false;
-    bool ai = dirty[nextAI] ? nextAI : !nextAI;
-    out = ai ? reply : user;
-    dirty[ai] = false;
-    nextAI = !ai;
+    if (!count) return false;
+    out = queue[head];
+    head = (head + 1) % capacity;
+    --count;
     return true;
   }
 };

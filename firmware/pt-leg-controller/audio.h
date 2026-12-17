@@ -9,7 +9,9 @@ void audioBegin();  // I2S ports + LittleFS; prints what failed — เริ่
 void say(const char *fmt, ...);  // printf to the serial monitor — พิมพ์ออกพอร์ตอนุกรม
 
 void ampRate(uint32_t rate);
-void ampWrite(int16_t *samples, size_t n);  // scales by the volume in place
+bool ampClaimCue(uint32_t rate);
+void ampReleaseCue();
+size_t ampWrite(int16_t *samples, size_t n);  // scales by the volume in place
 void playWav(const char *path);
 void beep();      // short rising beep: "the AI is ready, talk now"
 void beepDown();  // falling beep: "the conversation closed"

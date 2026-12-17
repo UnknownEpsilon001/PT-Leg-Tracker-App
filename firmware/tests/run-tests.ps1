@@ -72,10 +72,12 @@ Write-Host "buffer cap agrees: $fw bytes" -ForegroundColor Green
 $repoRoot = (Resolve-Path (Join-Path $here "..\..")).Path
 & $exe $repoRoot
 if ($LASTEXITCODE -ne 0) { throw "tests failed" }
-foreach ($test in @("motion_guard_test", "voice_timing_test", "network_stress_test")) {
+foreach ($test in @("motion_guard_test", "voice_timing_test", "playback_jitter_test", "playback_window_test", "network_stress_test")) {
     $binary = Join-Path $outDir "$test.exe"
     $inputs = @(Join-Path $here "$test.cpp")
-    if ($test -ne "voice_timing_test") {
+    if ($test -eq "voice_timing_test") {
+        $inputs += Join-Path $here "..\pt-leg-controller\session_pcm.cpp"
+    } elseif ($test -notin @("playback_jitter_test", "playback_window_test")) {
         $inputs += Join-Path $here "..\pt-leg-controller\session.cpp"
     }
     & $Compiler @flags @inputs -o $binary

@@ -53,13 +53,14 @@ def preload():
 
 
 class PlaybackReference:
-    """Four seconds of outbound audio on this socket, never shared across devices."""
-    def __init__(self):
+    """Keep enough history for the send window and two seconds of mic audio."""
+    def __init__(self, seconds=4):
+        self.capacity = seconds * 24000 * 2
         self.data = bytearray()
 
     def add(self, pcm):
         self.data.extend(pcm)
-        del self.data[:-4 * 24000 * 2]
+        del self.data[:-self.capacity]
 
 
 def residual(samples, reference):

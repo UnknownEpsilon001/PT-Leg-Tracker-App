@@ -97,6 +97,7 @@ void SessionSM::finish(uint32_t nowMs, Phase to, bool fault) {
   // [TH] ปิดรอบ: เก็บเวลารวมและจำนวนครั้งไว้เป็นค่าสุดท้าย แล้วตั้งสัญญาณ "หยุด"
   finalElapsed = (ph == Phase::Idle) ? 0 : (nowMs - sessionStart) / 1000;
   finalRepCount = repCount;
+  reachedTarget = !fault && sessionTargetReps && repCount >= sessionTargetReps;
   // Latched with the other totals, not read back off the live phase later: a stop
   // press taken in the same loop iteration as the fault that ended the session
   // would otherwise let faulted() answer "no" for a session that tripped a net.

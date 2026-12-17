@@ -30,10 +30,10 @@
 #endif
 
 // The server sends 16-bit mono at 24 kHz in 40 ms frames, paced to stay at most
-// 1 s ahead of playback (plus the adaptive prebuffer), so 2 s of buffer never fills in normal use.
+// 1 s ahead of playback (plus the adaptive prebuffer), with extra headroom for local announcements.
 // [TH] เซิร์ฟเวอร์ส่งเสียง 24 kHz เป็นเฟรมละ 40 ms และคุมให้นำหน้าการเล่นไม่เกิน 1 วินาที (บวกบัฟเฟอร์ก่อนเล่นแบบปรับได้)
 static constexpr uint32_t PLAY_RATE = 24000;
-static constexpr size_t PLAY_BUF_BYTES = PLAY_RATE * 2 * 2;
+static constexpr size_t PLAY_BUF_BYTES = PLAY_RATE * 2 * 4;  // room for replies during a local cue
 static constexpr size_t SEND_SAMPLES = 800;  // 50 ms of 16 kHz mic audio per message
 static constexpr uint32_t SILENCE_CLOSE_MS = 5000;
 // Before anyone has spoken (user or AI), the patient gets this long to start.
@@ -162,7 +162,8 @@ static void captionBoundary(bool clear) {
   else captions.nextTurn = true;
   portEXIT_CRITICAL(&captionMux);
 }
-static bool monitorAvailable = false, watching = false, watchAudio = false;
+static bool monitorAvailable = false, watchAudio = false;
+static std::atomic<bool> watching{false};
 static bool watchCapable = false, turnDone = false, monitorFirst = false;
 static uint32_t watchAt = 0, keepAt = 0, watchRetry = 0;
 static int16_t watchBuf[800];
@@ -172,6 +173,9 @@ static std::atomic<State> state{State::Idle};
 // as a generic disconnect. Capture the error before the client is destroyed.
 class VoiceSocket : public WebSocketsClient {
  public:
+  int pendingBytes() {
+    return _client.status == WSC_CONNECTED && _client.tcp ? _client.tcp->available() : 0;
+  }
   void poll() {
     const uint32_t start = millis();
     WebSocketsClient::loop();
@@ -186,14 +190,19 @@ class VoiceSocket : public WebSocketsClient {
   }
 };
 static VoiceSocket ws;
+static PlaybackCredit playbackCredit;
 static StreamBufferHandle_t playBuf;
 static std::atomic<uint32_t> lastPlayMs{0}, lastReplyPlayedMs{0};
+static std::atomic<bool> drainingReply{false};
 static std::atomic<bool> replyEnded{true}, writingAudio{false};
-// Playback health, printed when a conversation ends: bytes dropped because the
-// buffer was full, and gaps where the buffer ran dry mid-reply (heard as
-// crackle). Each reply's normal end counts as one gap.
-// [TH] สถานะการเล่นเสียง พิมพ์ตอนจบบทสนทนา: ไบต์ที่ทิ้งเพราะบัฟเฟอร์เต็ม และช่วงที่บัฟเฟอร์ว่างกลางคำตอบ (ได้ยินเป็นเสียงแตก)
-static volatile uint32_t playDropped = 0, playGaps = 0;
+// Count queue starvation, upstream interruption and I2S loss separately.
+static std::atomic<uint32_t> playGaps{0}, shortWrites{0};
+static uint32_t playDropped = 0, interruptions = 0, lastPacket = 0, worstGap = 0, extraFrames = 0;
+static void resetPlaybackStats() {
+  playGaps.store(0);
+  shortWrites.store(0);
+  playDropped = interruptions = lastPacket = worstGap = extraFrames = 0;
+}
 static uint32_t lastActivityMs = 0;
 // Timing of one connect, for the log: wake word -> socket open -> server ready.
 // [TH] เวลาของการเชื่อมต่อหนึ่งครั้งสำหรับบันทึก: คำปลุก -> socket เปิด -> เซิร์ฟเวอร์พร้อม
@@ -250,7 +259,12 @@ static void recStop() {
   recOn = false;
   while (recBusy) vTaskDelay(1);
 }
-static volatile bool checkinWanted = false;
+static std::atomic<bool> checkinWanted{false};
+static SessionPlayer sessionPlayer;
+void voiceSessionCue(SessionCue cue) {
+  if (cue == SessionCue::Start) checkinWanted.store(false);
+  sessionPlayer.request(cue);
+}
 
 // Where to connect, from the controller's own settings. Written by loop() on
 // core 1, read by the voice task, so it sits behind a lock.
@@ -315,6 +329,7 @@ LinkVoice voiceStatus() {
   State current = state.load();
   if (current == State::Idle) return LinkVoice::Idle;
   if (current == State::Connecting) return LinkVoice::Connecting;
+  if (watching.load()) return LinkVoice::LightSleep;
   uint32_t played = lastReplyPlayedMs.load();
   return PlaybackTiming::speaking(millis(), played, replyEnded.load())
       ? LinkVoice::Speaking : LinkVoice::Listening;
@@ -358,7 +373,28 @@ static void playTask(void*) {
   static int16_t buf[480];  // 20 ms at 24 kHz
   bool running = false;
   PlaybackTiming timing;
+  bool awaitingRefill = false;
+  bool ownsCue = false;
   for (;;) {
+    // Play local events at the reply rate, one block at a time. Preserve
+    // queued AI audio and feed the same echo reference as normal speech.
+    if (sessionPlayer.busy()) {
+      if (!ownsCue && !ampClaimCue(PLAY_RATE)) {
+        vTaskDelay(pdMS_TO_TICKS(5));
+        continue;
+      }
+      ownsCue = true;
+      wakeDing.cancel();
+      size_t n = sessionPlayer.render(buf, sizeof buf / sizeof buf[0]);
+      if (n) {
+        ampWrite(buf, n);
+        pushRef(buf, n);
+        lastPlayMs.store(millis());
+        continue;
+      }
+      ampReleaseCue();
+      ownsCue = false;
+    }
     // A cue is not a reply: updating lastPlayMs would discard the start
     // of a question. Yield to real speech, cancellation and stop requests.
     if (state != State::Listening || stopAudio.load() || xStreamBufferBytesAvailable(playBuf))
@@ -369,17 +405,29 @@ static void playTask(void*) {
       continue;
     }
     if (!running) {
+      if (awaitingRefill && replyEnded.load() && !xStreamBufferBytesAvailable(playBuf)) {
+        // A delayed turn_complete with no further PCM is a normal ending.
+        awaitingRefill = false;
+        timing.complete();
+      }
       if (!xStreamBufferBytesAvailable(playBuf)) {
         vTaskDelay(pdMS_TO_TICKS(5));
         continue;
       }
+      if (awaitingRefill) {
+        awaitingRefill = false;
+        timing.gap();
+        ++playGaps;
+      }
       uint32_t bufferMs = timing.target();
       size_t bufferBytes = PLAY_RATE * 2 * bufferMs / 1000;
       uint32_t started = millis();
-      while (!replyEnded.load() && xStreamBufferBytesAvailable(playBuf) < bufferBytes &&
+      while (!sessionPlayer.busy() && !replyEnded.load() && xStreamBufferBytesAvailable(playBuf) < bufferBytes &&
              millis() - started < bufferMs)
         vTaskDelay(pdMS_TO_TICKS(5));
+      if (sessionPlayer.busy()) continue;
       running = true;
+      drainingReply.store(true);
     }
     // Wait outside the stream so a concurrent interrupt can reset it.
     uint32_t waitStart = millis();
@@ -389,9 +437,9 @@ static void playTask(void*) {
     writingAudio.store(true);
     size_t got = xStreamBufferReceive(playBuf, buf, sizeof buf, 0);
     if (got >= 2) {
-      ampWrite(buf, got / 2);  // scales buf to the volume in place
-      // Keep a local reference even without a server guard or upstream barge-in.
-      pushRef(buf, got / 2);
+      size_t written = ampWrite(buf, got / 2);
+      if (written != got / 2) ++shortWrites;
+      if (written) pushRef(buf, written);
       uint32_t playedAt = millis();
       lastPlayMs.store(playedAt);
       lastReplyPlayedMs.store(playedAt);
@@ -399,11 +447,9 @@ static void playTask(void*) {
     } else {
       writingAudio.store(false);
       running = false;
+      drainingReply.store(false);
       if (replyEnded.load()) timing.complete();
-      else {
-        timing.gap();
-        playGaps++;
-      }
+      else awaitingRefill = true;
     }
   }
 }
@@ -436,8 +482,9 @@ static void finish(bool offline, bool sendEnd = true, bool discard = false) {
   }
   convOnStandby = false;
   micStatsReport("[VOICE] mic sent");
-  say("[VOICE] speaker: %lu mid-reply gaps, %lu bytes dropped\n", (unsigned long)playGaps,
-      (unsigned long)playDropped);
+  say("[VOICE] speaker: %lu mid-reply gaps, %lu bytes dropped, maxRxGap=%lums catchup=%lu interrupted=%lu i2sShort=%lu RSSI=%d\n",
+      (unsigned long)playGaps.load(), (unsigned long)playDropped, (unsigned long)worstGap,
+      (unsigned long)extraFrames, (unsigned long)interruptions, (unsigned long)shortWrites.load(), WiFi.RSSI());
   // Let a reply still in the buffer finish before the cue changes the rate.
   // [TH] ให้เสียงตอบที่ค้างในบัฟเฟอร์เล่นจบก่อน แล้วค่อยเปลี่ยนอัตราสุ่มสำหรับเสียงแจ้ง
   replyEnded.store(true);
@@ -504,6 +551,7 @@ static void onText(const uint8_t* payload, size_t len) {
     return;
   }
   if (!strcmp(type, "ready")) {
+    playbackCredit.reset(doc["pcm_seq"] | 0u);
     say("[VOICE] ready after %lu ms (TLS+socket %lu ms, server %lu ms)\n",
         (unsigned long)(millis() - connectT0), (unsigned long)(socketT - connectT0),
         (unsigned long)(millis() - socketT));
@@ -520,7 +568,7 @@ static void onText(const uint8_t* payload, size_t len) {
       sendGain = SEND_BOOST;
       noiseFloor = 400.0f;
       micStatsReset();
-      playGaps = playDropped = 0;
+      resetPlaybackStats();
       setState(State::Listening);
       enterWatch();
       return;
@@ -549,7 +597,7 @@ static void onText(const uint8_t* payload, size_t len) {
     if (dingOnReady && recKeep) wakeDing.request();  // otherwise beep() already played
     dingOnReady = false;
     micStatsReset();
-    playGaps = playDropped = 0;
+    resetPlaybackStats();
   } else if (!strcmp(type, "light_closed") && watchCapable) {
     // Back to local wake only. A running cycle independently re-arms monitoring.
     finish(false, false);
@@ -568,11 +616,6 @@ static void onText(const uint8_t* payload, size_t len) {
     const char* role = doc["role"] | "";
     const char* part = doc["text"] | "";
     if (!watching && (!strcmp(role, "ai") || !strcmp(role, "user"))) {
-      size_t length = strlen(part);
-      if (length > 84) {
-        part += length - 84;
-        while ((*part & 0xc0) == 0x80) ++part;
-      }
       portENTER_CRITICAL(&captionMux);
       captions.add(role[0] == 'a', part);
       portEXIT_CRITICAL(&captionMux);
@@ -591,6 +634,7 @@ static void onText(const uint8_t* payload, size_t len) {
     muteReply = false;
     replyEnded.store(true);
   } else if (!strcmp(type, "interrupted")) {
+    ++interruptions;
     captionBoundary(false);
     wakeDing.cancel();
     lastReplyPlayedMs.store(0);
@@ -614,8 +658,15 @@ static void onEvent(WStype_t type, uint8_t* payload, size_t len) {
       onText(payload, len);
       break;
     case WStype_BIN:
-      if (state == State::Idle || watching || muteReply || len < 2) break;
+      if (state == State::Idle || len < 2) break;
+      playbackCredit.received += len & ~1u;
+      if (watching || muteReply) break;
       turnDone = false;
+      {
+        uint32_t now = millis();
+        if (!replyEnded.load() && lastPacket && now - lastPacket > worstGap) worstGap = now - lastPacket;
+        lastPacket = now;
+      }
       replyEnded.store(false);
       // Drops what does not fit rather than block the socket task.
       // [TH] ส่วนที่ไม่พอที่ใส่จะถูกทิ้ง ดีกว่าทำให้งานซ็อกเก็ตค้าง
@@ -724,6 +775,7 @@ static void start(bool checkin, bool monitor = false, bool fromWake = false) {
   say("[VOICE] %s://%s:%u, heap %lu B free, largest block %lu B\n", tls ? "wss" : "ws", host.c_str(), port,
       (unsigned long)ESP.getFreeHeap(), (unsigned long)heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL));
   String path = "/api/voice?deviceId=" + netUrlEncode(device);
+  path += "&pcmWindow=1";
   if (checkin) path += "&checkin=1";
   // The token goes only to the project's own server over TLS with the
   // certificate checked, and in a header, never the URL. Same rule as net.cpp.
@@ -771,7 +823,7 @@ static void standbyTick() {
   static const Url home = parseUrl(DEFAULT_SERVER_URL);
   bool sendToken = tls && SERVER_TOKEN[0] && host == home.host;
   ws.setExtraHeaders(sendToken ? "Authorization: Bearer " SERVER_TOKEN : "");
-  String path = "/api/voice?deviceId=" + netUrlEncode(device) + "&standby=1";
+  String path = "/api/voice?deviceId=" + netUrlEncode(device) + "&standby=1&pcmWindow=1";
   standbyStart = millis();
   standbyTrying = true;
   if (tls) ws.beginSslWithCA(host.c_str(), port, path.c_str(), SERVER_ROOT_CA);
@@ -973,7 +1025,18 @@ static void gateSend() {
 
 static void tick() {
   if (state == State::Idle) return;
+  const uint32_t pollStarted = millis();
   ws.poll();
+  // WebSocketsClient handles one message per loop. Drain ready bursts before
+  // another blocking mic read, but give control and microphone work priority.
+  for (unsigned frames = 1; drainingReply.load() && state == State::Listening && !watching && !stopAudio.load() &&
+       frames < 4 && millis() - pollStarted < 3; ++frames) {
+    int available = ws.pendingBytes();
+    if (!PlaybackTiming::catchUp(drainingReply.load(), frames, millis() - pollStarted, available,
+                                 xStreamBufferBytesAvailable(playBuf), playbackCredit.seq != 0)) break;
+    ws.poll();
+    ++extraFrames;
+  }
   if (state == State::Idle) return;
   if (stopAudio.exchange(false)) {
     wakeDing.cancel();
@@ -983,6 +1046,19 @@ static void tick() {
     replyEnded.store(true);
     xStreamBufferReset(playBuf);
     if (ws.isConnected()) ws.sendTXT("{\"type\":\"stop_audio\"}");
+  }
+  // Credit follows local stop handling, never precedes it. Older servers
+  // omit pcm_seq and get no new control traffic.
+  if (state == State::Listening && playbackCredit.seq && !stopAudio.load()) {
+    uint32_t now = millis();
+    size_t queued = xStreamBufferBytesAvailable(playBuf);
+    if (playbackCredit.due(now, queued)) {
+      uint32_t retired = playbackCredit.received - queued;
+      char ack[96];
+      snprintf(ack, sizeof ack, R"({"type":"pcm_ack","seq":%lu,"bytes":%lu,"rx":%lu})",
+               (unsigned long)playbackCredit.seq, (unsigned long)retired, (unsigned long)playbackCredit.received);
+      if (ws.sendTXT(ack)) playbackCredit.sent(now, retired);
+    }
   }
   if (state == State::Connecting) {
     if (millis() - startedMs > CONNECT_TIMEOUT_MS) {
@@ -1540,7 +1616,7 @@ static void voiceTask(void*) {
       wakeHeard = false;
       say("[VOICE] wake word heard\n");
     }
-    if (c < 0 && state == State::Idle && checkinWanted) {
+    if (c < 0 && state == State::Idle && checkinWanted && !sessionPlayer.busy() && !playing()) {
       checkinWanted = false;
       say("[VOICE] session finished, starting check-in\n");
       audioMeterOff();
