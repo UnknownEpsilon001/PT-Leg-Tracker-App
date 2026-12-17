@@ -103,6 +103,25 @@ def test_pooled_retry_cannot_repeat_or_reuse_exam(tmp_path, monkeypatch):
     assert not stop_training.should_continue(previous)
 
 
+def test_expansion_never_reuses_exam_or_duplicates(tmp_path, monkeypatch):
+    import numpy as np
+    from training import corpus
+    (tmp_path / "cv17-test-stop.json").write_text('[{"row":{"sentence":"หยุดก่อน"}}]', encoding="utf8")
+    class Answer:
+        def raise_for_status(self):
+            pass
+
+        def json(self):
+            return {"rows": [{"row_idx": i, "row": {"sentence": word}}
+                             for i, word in enumerate(("หยุดก่อน", "เจ็บ", "หยุด", "เจ็บ"))]}
+
+    monkeypatch.setattr(corpus.requests, "get", lambda *args, **kwargs: Answer())
+    monkeypatch.setattr(corpus, "cached", lambda root, key, fetch: np.array([int(key[-1])]))
+    pages = list(corpus.extra_training(tmp_path, lambda: None, lambda *a, **k: None, []))
+    assert len(pages) == 1
+    assert [int(x[0]) for _, x in pages[0][1]] == [1, 2]
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")

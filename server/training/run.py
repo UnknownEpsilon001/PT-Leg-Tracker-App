@@ -68,6 +68,9 @@ def main():
     if record.get("reason") == "validation plateau":
         (WORK / "status.json").replace(WORK / "transfer-result.json")
         (WORK / "pooled-requested").touch()
+    if record.get("reason") == "new training data required":
+        (WORK / "status.json").replace(WORK / "pooled-result.json")
+        (WORK / "expansion-requested").touch()
     if record.get("stage") == "insufficient_data":
         (WORK / "retried-source").touch()
     if record.get("reason") == "validation below target":

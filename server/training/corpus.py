@@ -80,12 +80,72 @@ def rows_for(root, split, label, params, idle):
             time.sleep(3 * (2 ** attempt))
 
 
-def collect(root, idle, status):
+def retry_source(idle, fetch):
+    for attempt in range(4):
+        idle()
+        try:
+            return fetch()
+        except requests.RequestException:
+            if attempt == 3:
+                raise
+            time.sleep(3 * (2 ** attempt))
+
+
+def extra_training(root, idle, status, groups, phrases=()):
+    # Reuse the frozen dev/test manifests. New examples come from train only.
+    seen = set()
+    known = set(phrases)
+    exhausted = set()
+    for group in groups:
+        for clips in group.values():
+            seen.update(hashlib.sha256(x.tobytes()).hexdigest() for x in clips)
+    for manifest in root.glob("cv17-*.json"):
+        for row in json.loads(manifest.read_text("utf8")):
+            known.add(row["row"]["sentence"])
+    for page in range(10):
+        extra = []
+        for key, word in zip(("pain", "stop"), WORDS):
+            if key in exhausted:
+                continue
+            status("expanding", page=page, kind=key, added=len(extra))
+            params = dict(dataset=DATASET, config="default", split="train", length=100,
+                          offset=page * 100, where='"sentence" LIKE ' + "'%" + word + "%'")
+            def fetch():
+                result = requests.get(HF + "/filter", params=params, timeout=(12, 120))
+                result.raise_for_status()
+                return result.json()
+
+            data = retry_source(idle, fetch)
+            rows = data["rows"]
+            if len(rows) < 100 or page * 100 + len(rows) >= data.get("num_rows_total", 1000):
+                exhausted.add(key)
+            for row in rows:
+                idle()
+                item = row["row"]
+                text = "".join(item["sentence"].split())
+                if text in known or word not in text or any(w in text for w in WORDS if w != word):
+                    continue
+                x = cached(root, f"cv17-train-{row['row_idx']}",
+                           lambda: retry_source(idle, lambda: public_audio(item["audio"][0]["src"])))
+                digest = hashlib.sha256(x.tobytes()).hexdigest()
+                if digest in seen:
+                    continue
+                seen.add(digest)
+                known.add(text)
+                extra.append((key, x))
+        if extra:
+            yield page, extra
+        if len(exhausted) == len(WORDS):
+            return
+
+
+def collect(root, idle, status, phrases=None):
     root.mkdir(exist_ok=True)
     sets = [{k: [] for k in ("pain", "stop", "other", "room", "ai")} for _ in VOICES]
     errors = {}
     seen = set()
-    phrases = set()
+    if phrases is None:
+        phrases = set()
 
     def progress():
         status("collecting", counts=[{k: len(v) for k, v in g.items()} for g in sets], errors=errors)

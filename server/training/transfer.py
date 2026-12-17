@@ -163,8 +163,7 @@ def refine(root, training, dev, center, spread, idle, status):
                 if passes(metrics, 5):
                     return total, width, w, b - margin
             status("validation", epoch=total, metrics=best_metrics, encoder="base-pooled")
-    status("rejected", reason="new training data required", epoch=total,
-           metrics=best_metrics, encoder="base-pooled")
+    status("validation", epoch=total, metrics=best_metrics, encoder="base-pooled")
     return None
 
 
@@ -175,7 +174,8 @@ def train(root, idle, status):
         return
     status("loading_encoder")
     encode = embedder(root, idle)
-    groups, counts, errors = collect(root / "audio", idle, status)
+    phrases = set()
+    groups, counts, errors = collect(root / "audio", idle, status, phrases)
     if any(not g[k] for g in groups for k in (*KEYS, "room", "ai", "other")):
         status("insufficient_data", human=counts, errors=errors)
         return
@@ -191,9 +191,41 @@ def train(root, idle, status):
     best, stale = -1, 0
     width = 1
     if (root / "pooled-requested").exists():
-        refined = refine(root, training, dev, center, spread, idle, status)
-        if refined is None:
-            return
+        if (root / "expansion-requested").exists():
+            from corpus import extra_training
+            import json
+            previous = json.loads((root / "pooled-result.json").read_text("utf8"))
+            metrics = previous["metrics"]
+            added = {key: 0 for key in KEYS}
+            refined = None
+            for page, clips in extra_training(root / "audio", idle, status, groups, phrases):
+                more = []
+                for i, (key, clip) in enumerate(clips):
+                    if i % 10 == 0:
+                        status("extract_train", done=i, page=page, added=added)
+                    added[key] += 1
+                    more.append(("quiet", key, encode(clip)))
+                    cond = ("room", "both", "ai", "both")[i % 4]
+                    mixed, bg = mix(clip, groups[0], cond, rng)
+                    more.extend([(cond, key, encode(mixed)), (cond, "control", encode(bg))])
+                scale(more, center, spread)
+                training.extend(more)
+                refined = refine(root, training, dev, center, spread, idle, status)
+                if refined is not None:
+                    break
+                metrics = json.loads((root / "status.json").read_text("utf8"))["metrics"]
+            if refined is None:
+                status("rejected", reason="public training batches exhausted",
+                       metrics=metrics, added=added, encoder="base-pooled")
+                return
+        else:
+            refined = refine(root, training, dev, center, spread, idle, status)
+            if refined is None:
+                import json
+                metrics = json.loads((root / "status.json").read_text("utf8"))["metrics"]
+                status("rejected", reason="new training data required", epoch=48,
+                       metrics=metrics, encoder="base-pooled")
+                return
         epoch, width, w, b = refined
     for epoch in range(1, 201) if width == 1 else ():
         optimize(training, w, b, rng, 0.8 / (1 + epoch/100), idle)
