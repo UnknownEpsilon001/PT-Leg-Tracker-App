@@ -335,6 +335,26 @@ def test_stop_after_device_fetched_start_sends_stop(clock):
     assert svc.current()["state"] == "idle"
 
 
+@pytest.mark.parametrize("command", ["start", "voice_start"])
+@pytest.mark.parametrize("poll_first", [False, True])
+def test_new_start_cannot_replace_unconfirmed_stop(clock, command, poll_first):
+    svc = make_service(clock)
+    svc.queue_start()
+    assert svc.fetch_command() == "start"
+    svc.queue_stop()
+    stop_id = svc.command_id()
+    if poll_first:
+        assert svc.fetch_command() == "stop"
+    with pytest.raises(ConflictError, match="stop"):
+        svc.queue_start(target_reps=37, command=command)
+    assert svc.fetch_command() == "stop"
+    assert svc.command_id() == stop_id
+    assert svc.fetch_target() is None
+    svc.handle_event("stopped", 0, 0)
+    svc.queue_start(command=command)
+    assert svc.fetch_command() == command
+
+
 def test_each_queued_command_gets_a_new_id(clock):
     svc = make_service(clock)
     svc.queue_start()

@@ -297,6 +297,8 @@ class SessionService:
     ) -> None:
         dev = self._device(device_id)
         dev.start_block = start_block
+        if start_block in ("panel_required", "fault"):
+            dev.cancel_start()  # no replay after a local safety stop, preserve pending STOP
         prev_elapsed = dev.live_elapsed_sec
         prev_reps = dev.live_reps
         dev.heartbeat(state, elapsed_sec, reps, target=target)
@@ -343,6 +345,12 @@ class SessionService:
             raise ConflictError("server is restarting for an update")
         if db.get_open_session(device_id) is not None:
             raise ConflictError("session already running")
+        if dev.start_block in ("panel_required", "fault"):
+            raise ConflictError("remote start blocked until the machine is checked at the panel")
+        # A fetched start can be cancelled before the first session event.
+        # Preserve its stop across retries, even when the session still looks idle.
+        if dev.pending_command() == "stop":
+            raise ConflictError("stop pending")
         if dev.start_pending():
             raise ConflictError("start already queued")
         if dev.start_in_flight():

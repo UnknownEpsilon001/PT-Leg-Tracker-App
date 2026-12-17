@@ -123,7 +123,7 @@ def test_rnnoise_cuts_hiss_and_never_grows_the_stream(monkeypatch):
     monkeypatch.setenv("NOISE_MIX", "1")  # full suppression
     f = audio_filter.make_noise_filter()
     data = noisy_speech()
-    out = b"".join(f.process(data[i : i + 3200]) for i in range(0, len(data), 3200))
+    out = b"".join(f.process(data[i : i + 1600]) for i in range(0, len(data), 1600))
     assert len(out) <= len(data) and len(out) % 2 == 0
     assert len(out) > len(data) - 3200  # lag stays under one 100 ms chunk
     assert rms(out[2000:14000]) < rms(data[2000:14000]) * 0.3  # hiss-only lead-in
@@ -159,3 +159,30 @@ def test_deepfilter_that_cannot_load_falls_back_to_rnnoise(monkeypatch):
     f = audio_filter.make_noise_filter()
     inner = getattr(f, "_inner", f)
     assert isinstance(inner, audio_filter.RNNoiseFilter)
+
+
+def test_voice_resampling_preserves_onsets_and_bandwidth():
+    import numpy as np
+
+    def convert(parts):
+        up = audio_filter._VoiceRate(True)
+        down = audio_filter._VoiceRate(False)
+        return np.concatenate([down.resample_chunk(up.resample_chunk(x)) for x in parts])
+
+    impulse = np.zeros(800, dtype=np.int16)
+    impulse[0] = 12000
+    assert np.argmax(convert([impulse])) == 64
+    for hz in (250, 1000, 4000, 6500, 7000):
+        x = np.frombuffer(tone(hz, 8000), dtype="<i2")
+        y = convert(np.split(x, 10))
+        assert len(y) == len(x)
+        assert np.max(np.abs(y.astype(int) - convert([x]))) <= 1
+        gain = np.linalg.norm(y[200:]) / np.linalg.norm(x[136:-64])
+        assert 0.9 < gain < 1.02
+
+
+def test_filter_produces_every_50ms_frame(monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    f = audio_filter.make_noise_filter()
+    for _ in range(10):
+        assert len(f.process(tone(600, 800))) == 1600

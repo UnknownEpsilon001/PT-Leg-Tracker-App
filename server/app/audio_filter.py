@@ -20,6 +20,7 @@ import math
 import os
 import sys
 from array import array
+from functools import lru_cache
 
 CUTOFF_HZ = 120.0
 
@@ -150,6 +151,7 @@ class Blend:
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
 
 
+@lru_cache(maxsize=8)
 def _resampler_lag(rate: int) -> int:
     """Samples at `rate` that an up-and-back resample delays an impulse by."""
     import numpy as np
@@ -161,6 +163,47 @@ def _resampler_lag(rate: int) -> int:
     x[rate // 2] = 20000
     out = np.concatenate([down.resample_chunk(up.resample_chunk(x[i : i + 1600])) for i in range(0, rate, 1600)])
     return max(0, int(np.argmax(np.abs(out))) - rate // 2)
+
+
+@lru_cache(maxsize=1)
+def _voice_kernel():
+    """48 kHz low-pass for 16 kHz speech, 2 ms of delay per direction."""
+    import numpy as np
+
+    ticks = np.arange(-96, 97)
+    kernel = np.sinc(ticks * (2 * 7400 / NOISE_RATE)) * np.kaiser(len(ticks), 8)
+    return (kernel / kernel.sum()).astype(np.float32)
+
+
+class _VoiceRate:
+    """Exact 3:1 conversion without waiting for a second network frame."""
+
+    def __init__(self, up):
+        import numpy as np
+
+        self.up = up
+        self.kernel = _voice_kernel() * (3 if up else 1)
+        self.history = np.zeros(len(self.kernel) - 1, dtype=np.float32)
+
+    def resample_chunk(self, samples):
+        import numpy as np
+
+        if not len(samples):
+            return samples
+        if self.up:
+            expanded = np.zeros(len(samples) * 3, dtype=np.float32)
+            expanded[::3] = samples
+            samples = expanded
+        else:
+            # RNNoise emits whole 480-sample frames.
+            if len(samples) % 3:
+                raise ValueError("incomplete 48 kHz frame")
+        x = np.concatenate((self.history, samples))
+        self.history[:] = x[-len(self.history):]
+        y = np.convolve(x, self.kernel, mode="valid")
+        if not self.up:
+            y = y[::3]
+        return np.clip(np.rint(y), -32768, 32767).astype(np.int16)
 
 
 class _Resampled:
@@ -189,7 +232,15 @@ class RNNoiseFilter(_Resampled):
     """RNNoise: small and fast, good on steady noise (fans, hum, hiss)."""
 
     def __init__(self, rate: int = 16000):
-        super().__init__(rate)
+        if rate == 16000:
+            import numpy as np
+
+            self._np = np
+            self._up = _VoiceRate(True)
+            self._down = _VoiceRate(False)
+            self.lag = (len(_voice_kernel()) - 1) // 3
+        else:
+            super().__init__(rate)
         from pyrnnoise import rnnoise
 
         self._rn = rnnoise

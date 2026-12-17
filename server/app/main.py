@@ -1,5 +1,6 @@
 # จุดประกอบแอป FastAPI: เปิด CORS, ผูก service, และรวม router ทั้งฝั่งอุปกรณ์และฝั่งแอป
 # FastAPI app factory: enables CORS, wires the service, mounts device + app routers.
+import asyncio
 import logging
 import os
 import re
@@ -17,7 +18,7 @@ from .admin import router as admin_router
 from .admin import start_auto_update
 from .auth import authorized
 from .routes_app import pain_router
-from . import logring
+from . import logring, voice_watch
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
@@ -79,11 +80,19 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         warm = app.state.voice_warm
         if warm:
             warm.start()
-        yield
-        if warm:
-            await warm.close()
-        if stop:
-            stop.set()
+        preload = None
+        if voice_connect is None and os.getenv("VOICE_WATCH_MODEL"):
+            preload = asyncio.create_task(asyncio.to_thread(voice_watch.preload))
+        try:
+            yield
+        finally:
+            if preload:
+                preload.cancel()
+                await asyncio.gather(preload, return_exceptions=True)
+            if warm:
+                await warm.close()
+            if stop:
+                stop.set()
 
     app = FastAPI(title="Med-Flex Auto Smart Server", lifespan=lifespan)
 

@@ -96,7 +96,7 @@ def test_tool_call_audio_frames_and_mic_chunks(clock):
     client = make_client(clock, session)
     with client.websocket_connect("/api/voice?deviceId=d1") as ws:
         assert ws.receive_json() == {"type": "ready"}
-        ws.send_bytes(b"\x01\x00" * 1700)  # 3400 bytes: one 100 ms chunk + 200 left
+        ws.send_bytes(b"\x01\x00" * 1700)  # 3400 bytes: two 50 ms chunks + 200 left
         out = read_until_turn_complete(ws)
         ws.send_text('{"type": "end"}')
         assert ws.receive()["type"] == "websocket.close"
@@ -107,7 +107,7 @@ def test_tool_call_audio_frames_and_mic_chunks(clock):
     assert '{"type":"transcript","role":"ai","text":"ยังไม่เริ่มค่ะ"}' in [
         o.replace(" ", "") for o in out if isinstance(o, str)
     ]
-    assert [len(a) for a in session.audio] == [voice.IN_CHUNK_BYTES, 3400 - voice.IN_CHUNK_BYTES]
+    assert [len(a) for a in session.audio] == [1600, 1600, 200]
     status = session.tool_responses[0][0]
     assert status.id == "c1"
     assert status.response["state"] == "idle"
@@ -383,11 +383,16 @@ def test_checkin_without_a_recent_session_claims_no_exercise():
     assert "12 รอบ" in voice.checkin_message({"reps": 12, "minutes": 10})
 
 
-def test_stop_word_is_queued_before_the_reply_audio_goes_out(clock, monkeypatch):
+@pytest.mark.parametrize(
+    ("words", "server_has_session"),
+    [(("หยุด",), True), (("เจ็บ",), True), (("เจ็", "บ"), True), (("เ", "จ็", "บ"), True), (("เจ็บ",), False)],
+)
+def test_stop_word_is_sent_before_the_reply_audio_finishes(clock, monkeypatch, words, server_has_session):
     monkeypatch.setattr(voice, "OUT_LEAD_SEC", 0.1)
     one_second = b"\x00\x00" * voice.OUT_RATE
     svc = SessionService(now=clock)
-    svc.handle_event("started", 0, 0, "d1", uid="u1")
+    if server_has_session:
+        svc.handle_event("started", 0, 0, "d1", uid="u1")
     queued_at = []
     real_stop = svc.queue_stop
 
@@ -400,7 +405,7 @@ def test_stop_word_is_queued_before_the_reply_audio_goes_out(clock, monkeypatch)
         [
             [
                 msg(data=one_second),
-                msg(server_content=content(input_transcription=NS(text="หยุด"))),
+                *(msg(server_content=content(input_transcription=NS(text=word))) for word in words),
                 msg(server_content=content(turn_complete=True)),
             ]
         ]
@@ -414,9 +419,12 @@ def test_stop_word_is_queued_before_the_reply_audio_goes_out(clock, monkeypatch)
     with client.websocket_connect("/api/voice?deviceId=d1") as ws:
         ws.receive_json()
         began = time.monotonic()
-        read_until_turn_complete(ws)
+        output = read_until_turn_complete(ws)
         ws.send_text('{"type": "end"}')
-    # the audio takes ~0.9 s to pace out; the stop must not wait for it
+    stop = '{"type":"stop_motion"}'
+    heard = f'{{"type":"transcript","role":"user","text":"{words[-1]}"}}'
+    assert output.count(stop) == 1
+    assert output.index(stop) < output.index(heard)
     assert queued_at and queued_at[0] - began < 0.3
 
 
@@ -507,7 +515,7 @@ def test_admin_can_listen_live_and_others_cannot(clock, monkeypatch):
             "/api/admin/listen?deviceId=d1&stream=in", headers={"x-admin-key": "admin-s3cret"}
         ) as tap:
             assert tap.receive_json() == {"type": "format", "rate": 16000, "stream": "in"}
-            board.send_bytes(b"\x07\x00" * 1700)  # one 100 ms chunk plus change
+            board.send_bytes(b"\x07\x00" * 1700)  # two 50 ms chunks plus change
             assert tap.receive_bytes() == b"\x07\x00" * 1700  # as received, unbatched
         board.send_text('{"type": "end"}')
 
@@ -748,3 +756,264 @@ def test_plain_connection_still_closes_after_the_conversation(clock):
         assert ws.receive_json() == {"type": "ready"}
         ws.send_text('{"type": "end"}')
         assert ws.receive()["type"] == "websocket.close"
+
+
+@pytest.mark.parametrize(("words", "action"), [
+    ("น้อง MedFlex", "wake"), ("น้องเมดเฟล็กซ์", "wake"),
+    ("น้อง MedFlex เจ็บ", "stop_motion"), ("หยุด", "stop_motion"),
+    ("ช่วยด้วย", "stop_motion"), ("ไม่ไหว", "stop_motion"),
+    ("วันนี้กินข้าวกันไหม", None), ("จุดนัดพบ", None),
+])
+def test_monitor_keywords(words, action):
+    assert voice.voice_watch.classify(words) == action
+
+
+def test_monitor_blocks_room_audio_and_resumes_same_session(clock, monkeypatch):
+    monitor = voice.voice_watch
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
+    monkeypatch.setenv("VOICE_GREETING", "hello")
+    monkeypatch.setattr(monitor, "load_detector", lambda: None)
+    results = iter(["stop_motion", "wake"])
+    monkeypatch.setattr(monitor, "recognize", lambda pcm: next(results))
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=watch&standby=1") as ws:
+        ws.send_json({"type": "capabilities"})
+        assert ws.receive_json() == {"type": "capabilities", "light": True}
+        ws.send_json({"type": "monitor"})
+        assert ws.receive_json() == {"type": "ready", "light": True, "guard_pcm": True}
+        ws.send_json({"type": "watch"})
+        assert ws.receive_json() == {"type": "watch_ready", "audio": True}
+        ws.send_bytes(bytes(16000))
+        assert ws.receive_json() == {"type": "stop_motion"}
+        ws.send_json({"type": "keep"})
+        ws.send_bytes(bytes(16000))
+        assert ws.receive_json() == {"type": "wake"}
+        assert session.audio == [] and session.texts == []
+        ws.send_json({"type": "resume"})
+        question = b"x" * voice.IN_CHUNK_BYTES
+        ws.send_bytes(question)
+        ws.send_json({"type": "watch"})
+        assert ws.receive_json() == {"type": "watch_ready", "audio": True}
+        assert session.audio == [question]
+        ws.send_json({"type": "end"})
+        assert ws.receive_json() == {"type": "light_closed"}
+
+
+def test_monitor_without_local_model_never_forwards_audio(clock, monkeypatch):
+    monkeypatch.delenv("VOICE_WATCH_MODEL", raising=False)
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=quiet&standby=1") as ws:
+        ws.send_json({"type": "begin", "light": True})
+        assert ws.receive_json()["light"]
+        ws.send_json({"type": "watch"})
+        assert ws.receive_json() == {"type": "watch_ready", "audio": False}
+        ws.send_bytes(bytes(16000))
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+        assert not session.audio
+
+
+def test_light_sleep_danger_does_not_require_gemini(clock, monkeypatch):
+    monitor = voice.voice_watch
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
+    monkeypatch.setattr(monitor, "load_detector", lambda: None)
+    monkeypatch.setattr(monitor, "recognize", lambda pcm: monitor.classify("เจ็บ"))
+    client = make_client(clock, fail=True)
+    with client.websocket_connect("/api/voice?deviceId=nokey&standby=1") as ws:
+        ws.send_json({"type": "monitor"})
+        assert ws.receive_json()["light"]
+        ws.send_json({"type": "watch"})
+        assert ws.receive_json()["audio"]
+        ws.send_bytes(bytes(16000))
+        assert ws.receive_json() == {"type": "stop_motion"}
+        assert "nokey" not in voice._open
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+
+
+def test_monitor_model_failure_keeps_local_wake_available(clock, monkeypatch):
+    def fail():
+        raise RuntimeError("model missing")
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "missing")
+    monkeypatch.setattr(voice.voice_watch, "load_detector", fail)
+    client = make_client(clock, FakeSession([]))
+    with client.websocket_connect("/api/voice?deviceId=missing&standby=1") as ws:
+        ws.send_json({"type": "monitor"})
+        assert ws.receive_json()["light"]
+        ws.send_json({"type": "watch"})
+        assert ws.receive_json() == {"type": "watch_ready", "audio": False, "failed": True}
+        ws.send_json({"type": "resume"})
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+
+
+@pytest.mark.parametrize("block", ["panel_required", "fault"])
+def test_motion_stop_withdraws_remote_start_and_blocks_replay(clock, block):
+    svc = SessionService(now=clock)
+    svc.queue_start("d1")
+    assert svc.poll_command("d1")["command"] == "start"
+    svc.handle_heartbeat("idle", 0, 0, 10, "d1", start_block=block)
+    assert svc.poll_command("d1")["command"] is None
+    assert not voice.run_tool(svc, "d1", "request_session_start", {})["ok"]
+    with pytest.raises(ConflictError, match="panel"):
+        svc.queue_start("d1")
+    svc.handle_heartbeat("idle", 0, 0, 10, "d1", start_block="")
+    assert svc.poll_command("d1")["command"] is None
+
+def test_one_board_frame_reaches_ai_before_the_next_read(clock, monkeypatch):
+    monkeypatch.setenv("NOISE_FILTER", "off")
+    session = FakeSession([])
+    frame = bytes(1600)
+
+    class Socket:
+        count = 0
+
+        async def receive(self):
+            self.count += 1
+            if self.count == 1:
+                return {"type": "websocket.receive", "bytes": frame}
+            assert session.audio == [frame]
+            return {"type": "websocket.disconnect"}
+
+    asyncio.run(voice._uplink(Socket(), session, "single-frame"))
+
+
+def test_interrupt_drops_frame_that_already_left_queue(clock, monkeypatch):
+    monkeypatch.setattr(voice, "OUT_LEAD_SEC", 0.0)
+    old = b"a" * voice.OUT_FRAME_BYTES
+    new = b"b" * voice.OUT_FRAME_BYTES
+
+    class InterruptedSession(FakeSession):
+        async def receive(self):
+            if not self.turns:
+                await asyncio.sleep(3600)
+                return
+            self.turns.pop()
+            yield msg(data=old * 3)
+            # Let sender send frame one and wait on the second frame.
+            await asyncio.sleep(0.01)
+            yield msg(server_content=content(interrupted=True))
+            yield msg(data=new)
+            yield msg(server_content=content(turn_complete=True))
+
+    client = make_client(clock, InterruptedSession([[]]))
+    with client.websocket_connect("/api/voice") as ws:
+        ws.receive_json()
+        output = read_until_turn_complete(ws)
+        ws.send_json({"type": "end"})
+    assert [x for x in output if isinstance(x, bytes)] == [old, new]
+
+
+@pytest.mark.parametrize("boundary", ["pause", "turn"])
+def test_downlink_keeps_playback_lead_bounded(monkeypatch, boundary):
+    # Simulate an empty device after a long stall, or queued PCM across turns.
+    now = [100.]
+    sent = []
+    frame = b"a" * voice.OUT_FRAME_BYTES
+    duration = len(frame) / (2 * voice.OUT_RATE)
+    monkeypatch.setattr(voice, "time", NS(monotonic=lambda: now[0]))
+    monkeypatch.setattr(voice, "OUT_LEAD_SEC", 0.)
+
+    async def sleep(seconds):
+        now[0] += seconds
+        await asyncio.sleep(0)
+
+    class Clock:
+        def __getattr__(self, name):
+            return getattr(asyncio, name)
+
+    clock = Clock()
+    clock.sleep = sleep
+    monkeypatch.setattr(voice, "asyncio", clock)
+
+    async def run():
+        done = asyncio.Event()
+
+        async def send_bytes(data):
+            sent.append(now[0])
+            if len(sent) == 3:
+                done.set()
+
+        async def send_json(data):
+            pass
+
+        async def receive():
+            yield msg(data=frame)
+            if boundary == "pause":
+                await asyncio.sleep(0)
+                now[0] += 2
+            if boundary == "turn":
+                yield msg(server_content=content(turn_complete=True))
+            yield msg(data=frame * 2)
+            await asyncio.Event().wait()
+
+        task = asyncio.create_task(voice._downlink(
+            NS(send_bytes=send_bytes, send_json=send_json), NS(receive=receive), None, "pace"))
+        try:
+            await asyncio.wait_for(done.wait(), 2)
+        finally:
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+
+    asyncio.run(run())
+    assert sent[2] - sent[1] == pytest.approx(duration)
+    if boundary == "turn":
+        assert sent[1] - sent[0] == pytest.approx(duration)
+
+
+def test_downlink_send_failure_cancels_idle_receiver():
+    async def run():
+        closed = asyncio.Event()
+
+        async def receive():
+            try:
+                yield msg(data=bytes(voice.OUT_FRAME_BYTES))
+                await asyncio.Event().wait()
+            finally:
+                closed.set()
+
+        async def fail(data):
+            raise ConnectionError("socket closed")
+
+        with pytest.raises(ConnectionError, match="socket closed"):
+            await asyncio.wait_for(voice._downlink(
+                NS(send_bytes=fail), NS(receive=receive), None, "broken"), 2)
+        assert closed.is_set()
+
+    asyncio.run(run())
+
+
+def test_monitor_preserves_audio_arriving_during_stop_notification(monkeypatch):
+    monitor = voice.voice_watch
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
+    monkeypatch.setattr(monitor, "load_detector", lambda: None)
+    windows = []
+
+    def recognize(pcm):
+        windows.append(pcm)
+        return "stop_motion" if len(windows) == 1 else "wake"
+
+    monkeypatch.setattr(monitor, "recognize", recognize)
+
+    async def run():
+        actions = []
+
+        async def send_json(message):
+            actions.append(message["type"])
+            if message["type"] == "stop_motion":
+                watch.feed(b"b" * 16000)
+                await asyncio.sleep(0)
+
+        watch = monitor.Watch(NS(send_json=send_json))
+        await watch.start()
+        try:
+            watch.feed(b"a" * 64000)
+            await asyncio.wait_for(watch.task, 2)
+            assert actions == ["watch_ready", "stop_motion", "wake"]
+            assert windows == [b"a" * 64000, b"b" * 16000]
+        finally:
+            await watch.reset()
+
+    asyncio.run(run())

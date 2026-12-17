@@ -10,6 +10,7 @@ def isolated_db(tmp_path, monkeypatch):
     # Audio relay tests compare exact bytes; the noise filter tests turn it on themselves.
     # [TH] เทสส่งต่อเสียงเทียบไบต์ตรงตัว จึงปิดตัวตัดเสียงรบกวนไว้ เทสของตัวกรองเปิดเอง
     monkeypatch.setenv("NOISE_FILTER", "off")
+    monkeypatch.delenv("VOICE_WATCH_MODEL", raising=False)
 
 
 class FakeClock:

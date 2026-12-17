@@ -7,12 +7,16 @@ mic audio up and plays the reply that comes down. The Gemini key stays here.
 
 Client -> server
   binary  16-bit mono PCM at 16 kHz, any frame size
+  binary  when ready.guard_pcm is true, odd-length MFG1 + NUL + 16 kHz PCM
+          carries echo-cancelled playback monitoring to the local detector only
   text    {"type": "end"}   the client is done (it owns the silence timer)
 
 Server -> client
   binary  16-bit mono PCM at 24 kHz, in OUT_FRAME_BYTES frames, paced
   text    {"type": "ready"}
           {"type": "transcript", "role": "user" | "ai", "text": "..."}
+          {"type": "guard_failed"}  playback detector timeout or error
+          {"type": "stop_motion"}  recognized stop/pain during a conversation
           {"type": "interrupted"}     drop any reply audio still buffered
           {"type": "turn_complete"}   also sent, without audio, after a tool call
           {"type": "close"}           the goodbye after {"type":"idle"} is done; close now
@@ -35,7 +39,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect
 
-from . import audio_filter, livetap, music, recorder
+from . import audio_filter, livetap, music, recorder, voice_watch
 from .auth import authorized
 from .service import ConflictError
 
@@ -44,17 +48,15 @@ router = APIRouter()
 
 IN_RATE = 16000
 OUT_RATE = 24000
-# Mic audio is forwarded in 100 ms chunks: the device may send tiny frames, and
-# one Gemini message per 10 ms frame wastes the link.
-# [TH] รวมเสียงไมค์เป็นก้อนละ 100 ms ก่อนส่งต่อ อุปกรณ์อาจส่งเฟรมเล็กมาก
-IN_CHUNK_BYTES = IN_RATE * 2 // 10
+# One S3 frame per batch. Shorter echo-canceller frames still get coalesced.
+IN_CHUNK_BYTES = IN_RATE * 2 // 20
 # Reply audio goes down in 40 ms frames, paced so the client never holds more
 # than OUT_LEAD_SEC ahead of what it has played. Gemini sends faster than real
 # time, and the ESP32 has a small buffer.
 # [TH] เสียงตอบส่งลงเป็นเฟรมละ 40 ms และคุมจังหวะไม่ให้ลูกข่ายมีเสียงค้างเกิน OUT_LEAD_SEC
 #      Gemini ส่งเร็วกว่าเวลาจริง แต่ ESP32 มีบัฟเฟอร์เล็ก
 OUT_FRAME_BYTES = OUT_RATE * 2 * 40 // 1000
-OUT_LEAD_SEC = 1.0  # the device buffers 0.6 s before it plays, so this must stay above that
+OUT_LEAD_SEC = 1.0  # enough lead for devices with the older 600 ms buffer
 # A conversation that outlives this is closed whatever the client does.
 # [TH] บทสนทนาที่นานเกินนี้จะถูกปิดเสมอ
 MAX_SESSION_SEC = 600  # matches the controller's MAX_TALK_MS
@@ -302,6 +304,7 @@ def is_stop_words(text: str) -> bool:
 # Why the device says it cannot start, as the model should explain it.
 # [TH] เหตุผลที่อุปกรณ์รายงานว่าเริ่มไม่ได้ ในแบบที่โมเดลควรอธิบาย
 START_BLOCKS = {
+    "panel_required": "remote start blocked after a stop. Ask staff to inspect the machine at the panel",
     "no_display": "the machine's screen is not connected, so it cannot start. Ask staff to check the screen and its cable",
     "fault": "the machine is in a fault state. A person must reset it at the panel before it can start",
     "start_stuck": "the RUN button reads as pressed, so starting is blocked. Ask staff to check its wiring",
@@ -449,7 +452,7 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
     highpass = audio_filter.HighPass(IN_RATE) if audio_filter.enabled() else None
     # NOISE_FILTER (rnnoise by default). Runs in a thread so the model never
     # blocks the event loop. [TH] ตัวตัดเสียงรบกวน รันในเธรดแยกไม่ให้ลูปหลักค้าง
-    denoise = audio_filter.make_noise_filter(IN_RATE)
+    denoise = await asyncio.to_thread(audio_filter.make_noise_filter, IN_RATE)
 
     # VOICE_RECORD=1: "in" is the board's audio as received, "sent" is what goes to
     # Gemini after the server filter. [TH] "in" คือเสียงจากบอร์ดตามที่รับ "sent" คือเสียงที่ส่งให้ Gemini หลังตัวกรอง
@@ -491,6 +494,23 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
 
 
 async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_idle=None) -> None:
+    watch = _watch_for(ws, device_id)
+    try:
+        await _receive_audio(ws, buf, flush, device_id, on_idle, watch)
+    finally:
+        await watch.reset()
+
+
+def _ready(light):
+    msg = {"type": "ready"}
+    if light:
+        msg["light"] = True
+    if os.getenv("VOICE_WATCH_MODEL"):
+        msg["guard_pcm"] = True
+    return msg
+
+
+async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
     while True:
         try:
             msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)
@@ -501,8 +521,17 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_
             return
         _last_rx[device_id] = time.monotonic()
         if msg.get("bytes"):
-            # Straight to a live listener, before the 100 ms batching below.
-            # [TH] ส่งให้ผู้ฟังสดทันที ก่อนรวมเป็นก้อน 100 ms ด้านล่าง
+            data = msg["bytes"]
+            if len(data) % 2 and data.startswith(voice_watch.GUARD_TAG):
+                if not watch.active:
+                    await watch.start(guard_only=True)
+                watch.feed(data[len(voice_watch.GUARD_TAG):])
+                continue
+            if watch.active and not watch.guard_only:
+                watch.feed(data)
+                continue
+            # Straight to a live listener, before the 50 ms batching below.
+            # [TH] ส่งให้ผู้ฟังสดทันที ก่อนรวมเป็นก้อน 50 ms ด้านล่าง
             livetap.publish(device_id, "in", msg["bytes"])
             buf += msg["bytes"]
             while len(buf) >= IN_CHUNK_BYTES:
@@ -511,6 +540,13 @@ async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_
             try:
                 kind = json.loads(msg["text"]).get("type")
             except (ValueError, AttributeError):
+                continue
+            if kind == "watch":
+                buf.clear()
+                await watch.start()
+                continue
+            if kind == "resume" and watch.active:
+                await watch.reset()
                 continue
             if kind == "stop_audio":
                 # The board heard its stop word while a song played.
@@ -543,35 +579,44 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
     #      turn_complete ใช้คิวเดียวกันจึงยังตามหลังเสียงของรอบนั้น
     outq: asyncio.Queue = asyncio.Queue()
 
-    # played_from: when the current reply's first frame went out; sent: reply
-    # audio sent since then, in seconds. [TH] จุดเริ่มเล่นของคำตอบนี้ และเสียงที่ส่งไปแล้ว (วินาที)
-    pace = {"played_from": 0.0, "sent": 0.0}
+    # PCM already sent can still be playing across a turn boundary.
+    playback_until = 0.0
+    # A frame waiting for its playback deadline has already left outq.
+    # Invalidate it as well as queued audio when the user interrupts.
+    generation = 0
 
     async def sender() -> None:
+        nonlocal playback_until
         while True:
             item = await outq.get()
+            frame_generation = generation
             if isinstance(item, dict):
                 await ws.send_json(item)
-                if item.get("type") == "turn_complete":
-                    pace["sent"] = 0.0
                 continue
-            now = time.monotonic()
-            if pace["sent"] == 0.0:
-                pace["played_from"] = now
             # Sleep while the client already holds OUT_LEAD_SEC of unplayed audio.
             # [TH] รอถ้าลูกข่ายยังมีเสียงที่ยังไม่ได้เล่นค้างเกิน OUT_LEAD_SEC
-            ahead = pace["sent"] - (now - pace["played_from"])
+            ahead = playback_until - time.monotonic()
             if ahead > OUT_LEAD_SEC:
                 await asyncio.sleep(ahead - OUT_LEAD_SEC)
+                if frame_generation != generation:
+                    continue
             await ws.send_bytes(item)
-            pace["sent"] += len(item) / (OUT_RATE * 2)
+            reference = getattr(getattr(ws, "state", None), "playback", None)
+            if reference is not None:
+                reference.add(item)
+            if frame_generation != generation:
+                continue
+            # A stall can empty the device, but cannot earn future burst credit.
+            playback_until = max(playback_until, time.monotonic()) + len(item) / (OUT_RATE * 2)
             livetap.publish(device_id, "out", item)
 
     def reset_reply() -> None:
+        nonlocal generation, playback_until
+        generation += 1
         pending.clear()
         while not outq.empty():
             outq.get_nowait()
-        pace["sent"] = 0.0
+        playback_until = 0.0
 
     song = {"task": None, "next": None}  # the feeder task, and a song waiting for turn_complete
 
@@ -605,8 +650,8 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
             if music.active.get(device_id) == stop_song:
                 music.active.pop(device_id, None)
 
-    send_task = asyncio.create_task(sender())
-    try:
+    async def receiver():
+        nonlocal last_heard, stop_sent, pending
         while True:  # receive() ends after each turn, so loop it
             async for msg in session.receive():
                 sc = msg.server_content
@@ -619,12 +664,16 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     if not stop_sent and is_stop_words(last_heard + heard):
                         stop_sent = True
                         stop_song()
+                        # Give the board the earliest possible signal. Retain the
+                        # HTTP fallback even if the socket fails during this send.
                         try:
-                            service.queue_stop(device_id)
-                            log.info("[VOICE] %s stop word heard, stop queued", device_id)
-                        except ConflictError:
-                            pass  # nothing running: an ordinary word
-                    last_heard = heard
+                            await ws.send_json({"type": "stop_motion"})
+                        finally:
+                            try:
+                                service.queue_stop(device_id)
+                            except ConflictError:
+                                pass  # the local round may not have reached the server yet
+                    last_heard = "".join((last_heard + heard).split())[-32:]
                     await ws.send_json({"type": "transcript", "role": "user", "text": heard})
                 if msg.tool_call:
                     replies = []
@@ -644,6 +693,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                             if call.name == "stop_session":
                                 stop_song()
                             result = run_tool(service, device_id, call.name, call.args or {})
+                            if call.name == "stop_session" and result.get("ok") and not stop_sent:
+                                stop_sent = True
+                                await ws.send_json({"type": "stop_motion"})
                         log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
                         replies.append(
                             types.FunctionResponse(id=call.id, name=call.name, response=result)
@@ -661,6 +713,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
                     )
                 if sc.interrupted:
+                    last_heard = ""
                     _closing.discard(device_id)  # the user spoke over the goodbye
                     reset_reply()
                     await ws.send_json({"type": "interrupted"})
@@ -668,7 +721,8 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     if len(pending) >= 2:
                         outq.put_nowait(bytes(pending[: len(pending) - len(pending) % 2]))
                     pending.clear()
-                    outq.put_nowait({"type": "turn_complete"})
+                    if song["next"] is None or not getattr(getattr(ws, "state", None), "light", False):
+                        outq.put_nowait({"type": "turn_complete"})
                     if device_id in _closing:
                         _closing.discard(device_id)
                         outq.put_nowait({"type": "close"})
@@ -677,15 +731,21 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     if song["next"] is not None:
                         song["task"] = asyncio.create_task(feed_song(song["next"]))
                         song["next"] = None
-            if send_task.done():
-                send_task.result()  # a failed send ends the conversation
+
+    # A broken socket must also end an idle receive with no next turn.
+    tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
+    try:
+        done, _ = await asyncio.wait(tasks, return_when=asyncio.FIRST_COMPLETED)
+        for task in done:
+            task.result()
     finally:
         _closing.discard(device_id)
-        stop_song()
         if song["task"]:
-            song["task"].cancel()
-        send_task.cancel()
-        await asyncio.gather(send_task, return_exceptions=True)
+            tasks.append(song["task"])
+        stop_song()
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 # The server has no login, so anyone who reaches it can open a conversation and
@@ -786,16 +846,59 @@ async def voice(
 _standby_ws: dict[str, WebSocket] = {}
 
 
+def _watch_for(ws, device_id):
+    def fallback():
+        try:
+            ws.app.state.service.queue_stop(device_id)
+        except ConflictError:
+            pass  # the device can already be moving before its started event arrives
+    return voice_watch.Watch(ws, fallback, getattr(getattr(ws, "state", None), "playback", None))
+
+
+async def _monitor_until_wake(ws: WebSocket, device_id: str) -> bool:
+    # Runs even if Gemini is down. A warm connection, if enabled, remains in the pool.
+    await ws.send_json(_ready(True))
+    watch = _watch_for(ws, device_id)
+    try:
+        while True:
+            try:
+                msg = await asyncio.wait_for(ws.receive(), IDLE_SEC)
+            except asyncio.TimeoutError:
+                return False
+            if msg["type"] == "websocket.disconnect":
+                raise WebSocketDisconnect()
+            if msg.get("bytes"):
+                if watch.active:
+                    watch.feed(msg["bytes"])
+                continue
+            try:
+                kind = json.loads(msg.get("text") or "").get("type")
+            except (ValueError, AttributeError):
+                continue
+            if kind == "watch":
+                await watch.start()
+            elif kind == "resume" and watch.active:
+                return True
+            elif kind == "end":
+                return False
+    finally:
+        await watch.reset()
+
+
 async def _standby(ws: WebSocket, device_id: str) -> None:
     old = _standby_ws.get(device_id)
     _standby_ws[device_id] = ws
-    if old is not None:
-        try:
-            await old.close()
-        except Exception:
-            pass
     try:
-        while True:
+        if old is not None:
+            try:
+                await old.close()
+            except (WebSocketDisconnect, RuntimeError, OSError):
+                pass
+            previous = getattr(old.state, "relay", None)
+            if previous and not previous.done():
+                previous.cancel()
+                await asyncio.gather(previous, return_exceptions=True)
+        while _standby_ws.get(device_id) is ws:
             try:
                 msg = await ws.receive()
             except (RuntimeError, WebSocketDisconnect):
@@ -806,8 +909,32 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
                 m = json.loads(msg.get("text") or "")
             except ValueError:
                 continue
-            if isinstance(m, dict) and m.get("type") == "begin":
-                await _serve(ws, device_id, bool(m.get("checkin")), keep_open=True)
+            if not isinstance(m, dict):
+                continue
+            if m.get("type") == "capabilities":
+                await ws.send_json({"type": "capabilities", "light": True})
+            elif m.get("type") in ("begin", "monitor"):
+                ws.state.monitor = m["type"] == "monitor"
+                ws.state.light = ws.state.monitor or m.get("light") is True
+                if ws.state.monitor:
+                    try:
+                        if not await _monitor_until_wake(ws, device_id):
+                            await ws.send_json({"type": "light_closed"})
+                            continue
+                    except WebSocketDisconnect:
+                        return
+                if _standby_ws.get(device_id) is not ws:
+                    return
+                relay = asyncio.create_task(_serve(ws, device_id, bool(m.get("checkin")), keep_open=True))
+                ws.state.relay = relay
+                try:
+                    await relay
+                except asyncio.CancelledError:
+                    if _standby_ws.get(device_id) is ws:
+                        raise
+                    return
+                if ws.state.light and _standby_ws.get(device_id) is ws and ws.client_state.name == "CONNECTED":
+                    await ws.send_json({"type": "light_closed"})
     finally:
         if _standby_ws.get(device_id) is ws:
             _standby_ws.pop(device_id, None)
@@ -867,7 +994,9 @@ async def _converse(
         # [TH] ส่ง "ready" ก่อนต่อ Gemini บอร์ดอัดเสียงอยู่แล้วและเริ่มส่งได้ทันที เสียงจะรออยู่ใน socket
         #      จนกว่าเซสชัน Gemini จะเปิด (ราว 0.8 วินาที) เวลาต่อ Gemini จึงไม่คั่นอยู่ระหว่างคำปลุกกับการได้ยินคำแรก
         #      ถ้า Gemini ล้มเหลวก็ยังจบด้วยข้อผิดพลาด ai_unavailable ด้านล่างตามเดิม
-        await ws.send_json({"type": "ready"})
+        light = keep_open and getattr(ws.state, "light", False)
+        if not (light and ws.state.monitor):
+            await ws.send_json(_ready(light))
         t0 = time.monotonic()
         # A session opened ahead of time (app/warm.py) skips the connect. If it
         # turns out dead, fall back to a fresh connect: slower, never an error.
@@ -878,7 +1007,8 @@ async def _converse(
         if taken:
             session, release = taken
             try:
-                await _begin(session, service, deviceId, checkin)
+                if not light:
+                    await _begin(session, service, deviceId, checkin)
             except Exception as exc:
                 log.warning("[VOICE] %s warm session failed (%s), connecting fresh", deviceId, exc)
                 release()
@@ -894,19 +1024,30 @@ async def _converse(
                 deviceId, " (check-in)" if checkin else "", time.monotonic() - t0,
                 "warm" if release else "cold",
             )
-            if connection:
+            if connection and not light:
                 await _begin(session, service, deviceId, checkin)
+            if os.getenv("VOICE_WATCH_MODEL"):
+                ws.state.playback = voice_watch.PlaybackReference()
             tasks = [
                 asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),
             ]
-            done, pending = await asyncio.wait(
-                tasks, timeout=MAX_SESSION_SEC, return_when=asyncio.FIRST_COMPLETED
-            )
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
+            try:
+                done, _ = await asyncio.wait(
+                    tasks, timeout=MAX_SESSION_SEC, return_when=asyncio.FIRST_COMPLETED
+                )
+            finally:
+                # A network disconnect can cancel the parent while both children
+                # still own the old socket. Stop both before releasing the slot.
+                for task in tasks:
+                    if not task.done():
+                        task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
+                if getattr(getattr(ws, "state", None), "playback", None) is not None:
+                    ws.state.playback = None
             for task in done:
+                if task.cancelled():
+                    continue
                 exc = task.exception()
                 if exc is not None and not isinstance(exc, WebSocketDisconnect):
                     raise exc
