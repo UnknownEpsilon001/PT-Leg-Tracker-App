@@ -38,6 +38,14 @@ def child_env():
             "PYTHONUTF8": "1", "HF_HUB_DISABLE_TELEMETRY": "1"}
 
 
+def should_continue(record):
+    # Only a failed development run can start a second recipe. Once the
+    # exam has run (pass or fail), its results must not guide training.
+    return (record.get("stage") == "rejected"
+            and record.get("reason") == "validation below target"
+            and not (WORK / "exam-used").exists())
+
+
 async def supervise(occupied):
     proc = None
     lease = WORK / "idle"
@@ -54,8 +62,10 @@ async def supervise(occupied):
             if occupied():
                 lease.unlink(missing_ok=True)
                 continue
-            if proc is None and report().get("stage") in TERMINAL:
-                return
+            if proc is None:
+                record = report()
+                if record.get("stage") in TERMINAL and not should_continue(record):
+                    return
             lease.touch()
             if proc is None:
                 (WORK / "cancel").unlink(missing_ok=True)

@@ -49,13 +49,25 @@ def install():
     site.addsitedir(str(WORK / "venv" / "Lib" / "site-packages"))
     sys.path.insert(0, str(HERE))
     import recipe
-    recipe.train(WORK, idle, status)
+    import transfer
+    if not (WORK / "transfer-requested").exists():
+        recipe.train(WORK, idle, status)
+        result = json.loads((WORK / "status.json").read_text("utf8"))
+        if result.get("reason") != "validation below target":
+            return
+        (WORK / "transfer-requested").touch()
+    idle()
+    transfer.train(WORK, idle, status)
 
 
 def main():
     if os.name != "nt" or Path.cwd() != WORK or not (WORK / "requested").is_file():
         raise SystemExit("Requires an approved server job")
     idle()
+    record = json.loads((WORK / "status.json").read_text("utf8")) if (WORK / "status.json").exists() else {}
+    if record.get("reason") == "validation below target":
+        (WORK / "status.json").replace(WORK / "first-result.json")
+        (WORK / "transfer-requested").touch()
     install()
 
 

@@ -51,6 +51,27 @@ def test_queue_admin_only(tmp_path, monkeypatch):
     assert not (stop_training.WORK / "venv").exists()
 
 
+def test_transfer_only_after_development_failure(monkeypatch, tmp_path):
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    previous = {"stage": "rejected", "reason": "validation below target"}
+    assert stop_training.should_continue(previous)
+    for stage in ("qualified", "failed", "rejected", "insufficient_data"):
+        assert not stop_training.should_continue({"stage": stage})
+    (tmp_path / "exam-used").touch()
+    assert not stop_training.should_continue(previous)
+
+
+def test_transfer_scores_require_correct_word_without_false_alarm():
+    from training import transfer
+    import numpy as np
+    features = np.array([[1., -1.]])
+    rows = [("room", "pain", features), ("room", "stop", features),
+            ("room", "control", features)]
+    result = transfer.measure(rows, np.eye(2), np.zeros(2))
+    assert result["room"] == {"pain": [1, 1], "stop": [0, 1], "negative": [1, 1]}
+    assert not transfer.passes(result)
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")
