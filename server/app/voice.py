@@ -529,6 +529,7 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                 continue
             if watch.active and not watch.guard_only:
                 watch.feed(data)
+                livetap.publish_watch(device_id, data)
                 continue
             # Straight to a live listener, before the 50 ms batching below.
             # [TH] ส่งให้ผู้ฟังสดทันที ก่อนรวมเป็นก้อน 50 ms ด้านล่าง
@@ -538,12 +539,13 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                 await flush(IN_CHUNK_BYTES)
         elif msg.get("text"):
             try:
-                kind = json.loads(msg["text"]).get("type")
+                control = json.loads(msg["text"])
+                kind = control.get("type")
             except (ValueError, AttributeError):
                 continue
             if kind == "watch":
                 buf.clear()
-                await watch.start()
+                await watch.start(wake_kws=control.get("wake_kws") is True)
                 continue
             if kind == "resume" and watch.active:
                 await watch.reset()
@@ -870,13 +872,15 @@ async def _monitor_until_wake(ws: WebSocket, device_id: str) -> bool:
             if msg.get("bytes"):
                 if watch.active:
                     watch.feed(msg["bytes"])
+                    livetap.publish_watch(device_id, msg["bytes"])
                 continue
             try:
-                kind = json.loads(msg.get("text") or "").get("type")
+                control = json.loads(msg.get("text") or "")
+                kind = control.get("type")
             except (ValueError, AttributeError):
                 continue
             if kind == "watch":
-                await watch.start()
+                await watch.start(wake_kws=control.get("wake_kws") is True)
             elif kind == "resume" and watch.active:
                 return True
             elif kind == "end":

@@ -9,9 +9,11 @@ RATES = {"in": 16000, "sent": 16000, "out": 24000}
 _taps: dict[tuple[str, str], set[asyncio.Queue]] = {}
 
 
-def subscribe(device: str, kind: str) -> asyncio.Queue:
+def subscribe(device: str, kind: str, preview=False) -> asyncio.Queue:
     q: asyncio.Queue = asyncio.Queue(maxsize=200)
     _taps.setdefault((device, kind), set()).add(q)
+    if preview:
+        _taps.setdefault((device, "watch-" + kind), set()).add(q)
     return q
 
 
@@ -21,6 +23,12 @@ def unsubscribe(device: str, kind: str, q: asyncio.Queue) -> None:
         taps.discard(q)
         if not taps:
             _taps.pop((device, kind), None)
+
+
+def publish_watch(device: str, pcm: bytes) -> None:
+    # Separate opt-in subscription, never delivered to normal conversation taps.
+    for stream in ("in", "sent"):
+        publish(device, "watch-" + stream, (pcm,))
 
 
 def publish(device: str, kind: str, pcm: bytes) -> None:

@@ -1,4 +1,4 @@
-"""Light sleep. Only the local recognizer sees these frames, never Gemini or live taps."""
+"""Light sleep. Local recognition and opt-in admin preview only, never Gemini."""
 import asyncio
 import logging
 import os
@@ -143,7 +143,7 @@ class Watch:
         self.updated.clear()
         self.new_bytes = 0
 
-    async def start(self, guard_only=False):
+    async def start(self, guard_only=False, *, wake_kws=False):
         # Keep the tail of a word spoken across the last frame of a reply.
         if self.guard_only and self.task and not self.task.done() and not guard_only:
             self.guard_only = False
@@ -154,7 +154,10 @@ class Watch:
         await self.reset()
         self.guard_only = guard_only
         self.active = True
-        if os.getenv("VOICE_WATCH_MODEL"):
+        # Only updated boards explicitly requesting wake-only mode use this
+        # fallback. It cannot provide playback protection or detect pain.
+        self.kws = wake_kws and not guard_only and not os.getenv("VOICE_WATCH_MODEL")
+        if self.kws or os.getenv("VOICE_WATCH_MODEL"):
             self.task = asyncio.create_task(self.run())
         elif guard_only:
             await self.ws.send_json({"type": "guard_failed"})
@@ -168,12 +171,17 @@ class Watch:
         self.pcm.extend(data)
         del self.pcm[:-64000]
         self.new_bytes += len(data)
-        if self.new_bytes >= 16000:
+        if self.new_bytes >= (8000 if self.kws else 16000):
             self.updated.set()
 
     async def run(self):
         try:
-            await asyncio.wait_for(asyncio.to_thread(load_detector), DETECT_TIMEOUT)
+            detector = recognize
+            loader = load_detector
+            if self.kws:
+                from . import wake_kws
+                loader, detector = wake_kws.weights, wake_kws.recognize
+            await asyncio.wait_for(asyncio.to_thread(loader), DETECT_TIMEOUT)
             self.loaded = True
             if not self.guard_only:
                 await self.ws.send_json({"type": "watch_ready", "audio": True})
@@ -186,7 +194,7 @@ class Watch:
                 if guard_only and self.reference and len(self.reference.data) >= 12000:
                     args.append(bytes(self.reference.data))
                 action = await asyncio.wait_for(
-                    asyncio.to_thread(recognize, *args), DETECT_TIMEOUT
+                    asyncio.to_thread(detector, *args), DETECT_TIMEOUT
                 )
                 if guard_only and action == "wake":
                     continue

@@ -3,7 +3,7 @@
   .venv\\Scripts\\python scripts\\listen_live.py
 
 Always on: it reconnects by itself, so leave it running, wake the board, speak.
-Two meters stay on screen the whole time:
+Three meters stay on screen the whole time:
   RAW    the board's mic as received (the board's own noise suppression is already applied)
   CLEAN  the same audio after the server's noise filter, which is what Gemini hears
 and one of the streams is audible. Press  r = hear RAW,  c = hear CLEAN,  a = hear the AI
@@ -20,6 +20,8 @@ import asyncio
 import json
 import math
 import msvcrt
+import queue
+import threading
 import os
 import re
 import sys
@@ -31,9 +33,56 @@ import numpy as np
 import sounddevice as sd
 import websockets
 
-MAX_BEHIND = 0.35  # seconds of audio allowed to queue before skipping ahead
+MAX_BEHIND = 1.2  # hard bound for a frozen device or network
+CATCH_UP = 0.24  # drop quiet frames first when the network delivers a burst
 STREAMS = {"raw": "in", "clean": "sent", "ai": "out"}
-state = {"hear": "raw", "level": {}, "last": {}}
+state = {"hear": "raw", "level": {}, "last": {}, "status": {}, "frames": {}}
+audio = queue.Queue(maxsize=32)
+
+
+def playback():
+    """One output for the selected stream. PortAudio writes must not stall WebSockets."""
+    out = None
+    rate = retry = last_write = 0
+    try:
+        while True:
+            frame = audio.get()
+            if frame is None:
+                break
+            name, hz, received, data = frame
+            now = time.monotonic()
+            if name != state["hear"] or now < retry:
+                continue
+            age = now - received
+            if age > MAX_BEHIND or (age > CATCH_UP and measure(data)[1] < -52):
+                state["skipped"] = state.get("skipped", 0) + 1
+                continue
+            # Absorb jitter only at the start of a talk spurt, never per frame.
+            if now - last_write > 0.35 and age < 0.08 and audio.empty():
+                time.sleep(0.08 - age)
+                if name != state["hear"]:
+                    continue
+            try:
+                if out is None or rate != hz:
+                    if out is not None:
+                        out.close()
+                    out = sd.RawOutputStream(samplerate=hz, channels=1, dtype="int16", latency="low")
+                    out.start()
+                    rate = hz
+                out.write(data)
+                last_write = time.monotonic()
+                state["played"] = state.get("played", 0) + 1
+                state.pop("output_error", None)
+            except Exception as exc:
+                state["output_error"] = type(exc).__name__
+                if out is not None:
+                    out.close(ignore_errors=True)
+                out = None
+                retry = now + 1
+    finally:
+        if out is not None:
+            out.close(ignore_errors=True)
+
 
 
 def load_env_file() -> None:
@@ -66,40 +115,43 @@ async def follow(url: str, headers: dict, name: str, gain: float) -> None:
     delay = 1
     while True:
         try:
-            async with websockets.connect(f"{url}&stream={kind}", additional_headers=headers, max_size=None) as ws:
+            state["status"][name] = "connecting"
+            async with websockets.connect(
+                f"{url}&stream={kind}", additional_headers=headers, max_size=131072,
+                ping_interval=10, ping_timeout=10, open_timeout=10, close_timeout=2,
+            ) as ws:
+                fmt = json.loads(await asyncio.wait_for(ws.recv(), 5))
+                rate = int(fmt["rate"])
+                if fmt.get("stream") != kind or rate not in (16000, 24000):
+                    raise ValueError("unexpected audio format")
                 delay = 1
-                out = None
+                state["status"][name] = "ready"
                 async for msg in ws:
-                    if isinstance(msg, str):
-                        rate = json.loads(msg).get("rate", 16000)
-                        out = sd.RawOutputStream(samplerate=rate, channels=1, dtype="int16", latency="low")
-                        out.start()
-                        play_end, bps = 0.0, rate * 2
+                    if not isinstance(msg, bytes) or not msg or len(msg) % 2:
                         continue
+                    now = time.monotonic()
                     state["level"][name] = measure(msg)
-                    state["last"][name] = time.monotonic()
-                    if out is not None and state["hear"] == name:
-                        # The board sends what it recorded while connecting faster than real
-                        # time. Playing all of it in order would keep this PC that far behind
-                        # for the whole talk, so skip ahead when more than MAX_BEHIND is queued.
-                        # [TH] บอร์ดส่งเสียงที่อัดไว้ระหว่างต่อเน็ตมาเร็วกว่าเวลาจริง ถ้าเล่นทั้งหมดจะช้าไปตลอดทั้งการคุย จึงข้ามเมื่อค้างมากเกินไป
-                        now = time.monotonic()
-                        play_end = max(play_end, now)
-                        if play_end - now > MAX_BEHIND:
-                            state["skipped"] = state.get("skipped", 0) + len(msg) / bps
-                            continue
-                        play_end += len(msg) / bps
-                        data = msg
-                        if gain != 1.0:
-                            pcm = np.frombuffer(msg, dtype=np.int16).astype(np.float32) * gain
-                            data = np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
-                        out.write(data)
+                    state["last"][name] = now
+                    state["frames"][name] = state["frames"].get(name, 0) + 1
+                    if state["hear"] != name:
+                        continue
+                    if gain != 1.0:
+                        pcm = np.frombuffer(msg, dtype=np.int16).astype(np.float32) * gain
+                        msg = np.clip(pcm, -32768, 32767).astype(np.int16).tobytes()
+                    if audio.full():
+                        try:
+                            audio.get_nowait()
+                            state["skipped"] = state.get("skipped", 0) + 1
+                        except queue.Empty:
+                            pass
+                    audio.put_nowait((name, rate, now, msg))
+                state["status"][name] = "closed, retrying"
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            state["error"] = str(exc)[:60]
+            state["status"][name] = "retry " + type(exc).__name__
         await asyncio.sleep(delay)
-        delay = min(delay * 2, 15)
+        delay = min(delay * 2, 5)
 
 
 async def screen() -> None:
@@ -108,15 +160,24 @@ async def screen() -> None:
         parts = []
         for name, label in (("raw", "RAW "), ("clean", "CLEAN"), ("ai", "AI  ")):
             lv = state["level"].get(name)
-            live = lv is not None and now - state["last"].get(name, 0) < 0.6
+            status = state["status"].get(name, "connecting")
+            age = now - state["last"].get(name, 0)
             mark = ">" if state["hear"] == name else " "
-            if live:
-                parts.append(f"{mark}{label} {lv[0]:5.0f} dB pk{lv[1]:4.0f} [{bar(lv[0], 10)}]")
+            if status != "ready":
+                info = status
+            elif lv is None:
+                info = "ready, waiting"
+            elif age < 0.8:
+                info = f"{lv[0]:.0f}dB [{bar(lv[0], 8)}]"
             else:
-                parts.append(f"{mark}{label}   (quiet){' ' * 20}")
-        skipped = state.get("skipped", 0)
-        tail = f" skipped {skipped:.1f}s" if skipped else ""
-        sys.stdout.write("\r" + " | ".join(parts) + tail + "  ")
+                info = f"ready, last {int(age)}s"
+            parts.append(f"{mark}{label} {info[:21]:21} {state['frames'].get(name, 0)}")
+        tail = state.get("output_error") or f"played {state.get('played', 0)}"
+        if state.get("skipped"):
+            tail += f" skip {state['skipped']}"
+        line = " | ".join(parts) + " | " + tail
+        width = os.get_terminal_size().columns - 1 if sys.stdout.isatty() else 140
+        sys.stdout.write("\r" + line[:width].ljust(width))
         sys.stdout.flush()
         await asyncio.sleep(0.1)
 
@@ -134,6 +195,8 @@ async def keys() -> None:
 
 
 async def run(args, url: str, headers: dict) -> None:
+    player = threading.Thread(target=playback, daemon=True)
+    player.start()
     tasks = [
         asyncio.create_task(follow(url, headers, "raw", args.gain)),
         asyncio.create_task(follow(url, headers, "clean", args.gain)),
@@ -146,6 +209,8 @@ async def run(args, url: str, headers: dict) -> None:
     finally:
         for t in tasks:
             t.cancel()
+        await asyncio.to_thread(audio.put, None)
+        await asyncio.to_thread(player.join, 2)
 
 
 def main() -> int:
@@ -153,6 +218,7 @@ def main() -> int:
     ap.add_argument("--device", default="default", help="device code, default 'default'")
     ap.add_argument("--hear", default="raw", choices=["raw", "clean", "ai"], help="which stream is audible at start")
     ap.add_argument("--gain", type=float, default=1.0, help="volume multiplier, e.g. 3 for a quiet mic")
+    ap.add_argument("--watch", action="store_true", help="Include Light Sleep preview on RAW and CLEAN")
     args = ap.parse_args()
     load_env_file()
     key = os.environ.get("MEDFLEX_ADMIN_KEY")
@@ -162,10 +228,13 @@ def main() -> int:
     state["hear"] = args.hear
     base = os.environ.get("MEDFLEX_SERVER", "https://medflex.dpdns.org").rstrip("/")
     url = re.sub(r"^http", "ws", base) + f"/api/admin/listen?deviceId={quote(args.device)}"
+    if args.watch:
+        url += "&watch=1"
+        print("Light Sleep preview enabled. Only conversation audio goes to the AI.")
     headers = {"X-Admin-Key": key}
     if os.environ.get("MEDFLEX_API_TOKEN"):
         headers["Authorization"] = f"Bearer {os.environ['MEDFLEX_API_TOKEN']}"
-    print("Always on. Wake the board and speak.  r=hear RAW  c=hear CLEAN  a=hear AI  m=mute  q=quit")
+    print("Live monitor. Wake the board and speak.  r=hear RAW  c=hear CLEAN  a=hear AI  m=mute  q=quit")
     try:
         asyncio.run(run(args, url, headers))
     except KeyboardInterrupt:

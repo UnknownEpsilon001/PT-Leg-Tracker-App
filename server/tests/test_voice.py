@@ -506,6 +506,35 @@ def test_vad_config_is_valid_and_tuned():
     assert "LOW" in str(cfg.start_of_speech_sensitivity)
 
 
+@pytest.mark.parametrize("stream", ["in", "sent"])
+def test_sleep_preview_is_opt_in_and_never_sent_to_ai(clock, monkeypatch, stream):
+    monkeypatch.setenv("ADMIN_TOKEN", "test-key")
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
+    monkeypatch.setattr(voice.voice_watch, "load_detector", lambda: None)
+    monkeypatch.setattr(voice.voice_watch, "recognize", lambda data: "wake")
+    session = FakeSession([])
+    client = make_client(clock, session)
+    url = "/api/admin/listen?deviceId=preview&stream=" + stream
+    with client.websocket_connect("/api/voice?deviceId=preview&standby=1") as board:
+        board.send_json({"type": "monitor"})
+        assert board.receive_json()["light"]
+        board.send_json({"type": "watch"})
+        assert board.receive_json()["audio"]
+        with client.websocket_connect(url + "&watch=1", headers={"x-admin-key": "test-key"}) as tap:
+            assert tap.receive_json()["stream"] == stream
+            normal = voice.livetap.subscribe("preview", stream)
+            try:
+                board.send_bytes(bytes(16000))
+                assert board.receive_json()["type"] == "wake"
+                assert tap.receive_bytes() == bytes(16000)
+                assert normal.empty()
+                assert not session.audio
+            finally:
+                voice.livetap.unsubscribe("preview", stream, normal)
+        board.send_json({"type": "end"})
+        assert board.receive_json()["type"] == "light_closed"
+
+
 def test_admin_can_listen_live_and_others_cannot(clock, monkeypatch):
     monkeypatch.setenv("ADMIN_TOKEN", "admin-s3cret")
     client = make_client(clock, FakeSession([]))
@@ -798,6 +827,26 @@ def test_monitor_blocks_room_audio_and_resumes_same_session(clock, monkeypatch):
         assert session.audio == [question]
         ws.send_json({"type": "end"})
         assert ws.receive_json() == {"type": "light_closed"}
+
+
+def test_wake_only_requires_opt_in_and_stays_local(clock, monkeypatch):
+    from app import wake_kws
+    assert wake_kws.recognize(bytes(64000)) is None
+    monkeypatch.setattr(wake_kws, "recognize", lambda data: "wake")
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=kws&standby=1") as ws:
+        ws.send_json({"type": "monitor"})
+        assert ws.receive_json() == {"type": "ready", "light": True}
+        for _ in range(2):
+            ws.send_json({"type": "watch", "wake_kws": True})
+            assert ws.receive_json() == {"type": "watch_ready", "audio": True}
+            ws.send_bytes(bytes(8000))
+            assert ws.receive_json()["type"] == "wake"
+            assert not session.audio
+            ws.send_json({"type": "resume"})
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
 
 
 def test_monitor_without_local_model_never_forwards_audio(clock, monkeypatch):

@@ -170,7 +170,11 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
         await ws.close(code=1008)
         return
     await ws.accept()
-    q = livetap.subscribe(deviceId, stream)
+    preview = ws.query_params.get("watch") == "1" and stream in ("in", "sent")
+    watch_key = "watch-" + stream
+    q = livetap.subscribe(deviceId, stream, preview)
+    denoise = highpass = None
+    initialized = False
     await ws.send_json({"type": "format", "rate": livetap.RATES[stream], "stream": stream})
     try:
         while True:
@@ -183,10 +187,26 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
                     return
                 continue
             gone.cancel()
-            await ws.send_bytes(get.result())
+            frame = get.result()
+            if isinstance(frame, tuple):
+                frame = frame[0]
+                if stream == "sent":
+                    if not initialized:
+                        highpass = audio_filter.HighPass(16000) if audio_filter.enabled() else None
+                        denoise = await asyncio.to_thread(audio_filter.make_noise_filter, 16000)
+                        initialized = True
+                    if highpass:
+                        frame = highpass.process(frame)
+                    if denoise:
+                        frame = await asyncio.to_thread(denoise.process, frame)
+                    if not frame:
+                        continue
+            await ws.send_bytes(frame)
     except WebSocketDisconnect:
         pass
     finally:
+        if preview:
+            livetap.unsubscribe(deviceId, watch_key, q)
         livetap.unsubscribe(deviceId, stream, q)
 
 
@@ -208,6 +228,9 @@ def status(request: Request):
         "closing": getattr(service, "closing", False),
         "busy": busy(service),
         "voiceRecord": recorder.enabled(),
+        "wakeKws": True,
+        "watchConfigured": bool(os.getenv("VOICE_WATCH_MODEL")),
+        "watchLoaded": voice.voice_watch._model is not None,
         "env": voice.env_report(),
         "noiseFilter": {
             "configured": audio_filter.noise_filter_name(),
