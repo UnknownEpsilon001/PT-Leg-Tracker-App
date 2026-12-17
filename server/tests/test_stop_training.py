@@ -190,6 +190,39 @@ def test_trial_uses_identical_raw_examples_and_controls():
                 np.testing.assert_array_equal(x, y)
 
 
+def test_monitor_replay_windows_and_timeout(monkeypatch):
+    import numpy as np
+    from training import monitor_trial
+    frames = []
+
+    class Monitor:
+        DETECT_TIMEOUT = 2
+
+        @staticmethod
+        def recognize(frame, ref):
+            frames.append((len(frame), len(ref) if ref else 0))
+            return "stop_motion" if len(frames) == 5 else None
+
+    x = np.ones(80000)
+    times = []
+    assert monitor_trial.detect(Monitor, x, x, lambda: None, times) == "stop_motion"
+    assert len(times) == 5
+    assert frames[0] == (16000, 33600)
+    assert frames[-1] == (64000, 129600)
+    Monitor.DETECT_TIMEOUT = -1
+    assert monitor_trial.detect(Monitor, x, None, lambda: None, times) == "timeout"
+    assert frames[-1] == (16000, 0)
+
+
+def test_monitor_replay_does_not_repeat(tmp_path, monkeypatch):
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    record = {"stage": "rejected", "reason": "echo validation below target"}
+    assert stop_training.should_continue(record)
+    (tmp_path / "monitor-requested").touch()
+    assert not stop_training.should_continue(record)
+    assert not stop_training.should_continue({"stage": "rejected", "reason": "offline monitor diagnostics only"})
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")

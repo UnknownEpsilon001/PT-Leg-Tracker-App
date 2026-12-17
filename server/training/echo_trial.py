@@ -13,12 +13,16 @@ else:
     import transfer
 
 
-def monitor_filter():
+def monitor_module():
     spec = importlib.util.spec_from_file_location(
         "monitor_replay", Path(__file__).resolve().parents[1] / "app" / "voice_watch.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    return module.residual
+    return module
+
+
+def monitor_filter():
+    return monitor_module().residual
 
 
 def replay(mic, speaker, residual, passes=1, delay=3200):
