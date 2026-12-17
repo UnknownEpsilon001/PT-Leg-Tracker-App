@@ -105,6 +105,69 @@ def optimize(data, w, b, rng, rate, idle):
         b -= rate * db / 32
 
 
+def smooth(features, width):
+    # Keep context windows separate. Never pool across the overlap boundary.
+    frames = features.reshape(-1, 20, features.shape[-1])
+    return np.lib.stride_tricks.sliding_window_view(frames, width, axis=1).mean(-1).reshape(-1, features.shape[-1])
+
+
+def pooled(data, width):
+    return [(c, label, smooth(x, width)) for c, label, x in data]
+
+
+def hard_pass(data, w, b, rng, idle):
+    # Re-select the strongest positive or hardest negative segment for
+    # each keyword and utterance. Fit a regularized classifier per word.
+    for j, key in enumerate(KEYS):
+        idle()
+        x, y = [], []
+        for i, (_, label, f) in enumerate(data):
+            if i % 128 == 0:
+                idle()
+            logits = f @ w[:, j]
+            x.append(f[logits.argmax()])
+            y.append(1 if label == key else -1)
+        x = np.array(x)
+        y = np.array(y, dtype="f")
+        weights = np.where(y > 0, 3., 1.).astype("f")
+        weights *= rng.uniform(.75, 1.25, len(y))
+        x = np.column_stack((x, np.ones(len(y), dtype="f")))
+        xt = x.T * weights
+        coef = np.linalg.solve(xt @ x + np.eye(x.shape[1], dtype="f") * .3, xt @ y)
+        w[:, j] = coef[:-1]
+        b[j] = coef[-1]
+
+
+def refine(root, training, dev, center, spread, idle, status):
+    rng = np.random.default_rng(817)
+    best = -float("inf")
+    with np.load(root / "transfer.npz", allow_pickle=False) as previous:
+        seed = previous["w"]
+    for width in (2, 3, 4, 5):
+        train_rows, dev_rows = pooled(training, width), pooled(dev, width)
+        w, b = seed.copy(), np.zeros(2, "f")
+        for step in range(1, 13):
+            hard_pass(train_rows, w, b, rng, idle)
+            total = (width - 2) * 12 + step
+            for margin in (0., .1, .2, .3):
+                metrics = measure(dev_rows, w, b - margin)
+                # Penalize every control alarm, without pooling easy and noisy cases.
+                rates = [row[k][0]/row[k][1] for row in metrics.values() for k in KEYS]
+                risk = max(row["negative"][0]/row["negative"][1] for row in metrics.values())
+                score = np.mean(rates) + min(rates) - 2 * risk
+                if passes(metrics, 5) or score > best:
+                    best = score
+                    best_metrics = metrics
+                    np.savez(root / "pooled.npz", w=w, b=b-margin, center=center,
+                             spread=spread, width=width, epoch=total)
+                if passes(metrics, 5):
+                    return total, width, w, b - margin
+            status("validation", epoch=total, metrics=best_metrics, encoder="base-pooled")
+    status("rejected", reason="new training data required", epoch=total,
+           metrics=best_metrics, encoder="base-pooled")
+    return None
+
+
 def train(root, idle, status):
     from corpus import collect
     if (root / "exam-used").exists():
@@ -126,7 +189,13 @@ def train(root, idle, status):
     w = np.zeros((len(center), 2), dtype="f")
     b = np.zeros(2, dtype="f")
     best, stale = -1, 0
-    for epoch in range(1, 201):
+    width = 1
+    if (root / "pooled-requested").exists():
+        refined = refine(root, training, dev, center, spread, idle, status)
+        if refined is None:
+            return
+        epoch, width, w, b = refined
+    for epoch in range(1, 201) if width == 1 else ():
         optimize(training, w, b, rng, 0.8 / (1 + epoch/100), idle)
         metrics = measure(dev, w, b)
         score = sum(row[k][0]/row[k][1] for row in metrics.values() for k in KEYS)
@@ -150,6 +219,9 @@ def train(root, idle, status):
     (root / "exam-used").touch(exist_ok=False)
     exam = bags(groups[2], encode, 1451, idle, status, "exam", 1)
     scale(exam, center, spread)
+    if width != 1:
+        exam = pooled(exam, width)
     final = measure(exam, w, b)
+    model = root / ("pooled.npz" if width != 1 else "transfer.npz")
     status("qualified" if passes(final) else "rejected", metrics=final, human=counts,
-           sha256=hashlib.sha256((root / "transfer.npz").read_bytes()).hexdigest(), epoch=epoch)
+           sha256=hashlib.sha256(model.read_bytes()).hexdigest(), epoch=epoch)

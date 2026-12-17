@@ -85,6 +85,24 @@ def test_retry_cached_dataset_without_reusing_exam(monkeypatch, tmp_path):
     assert path == manifest and rows == [{"row_idx": 33}]
 
 
+def test_pooling_never_bridges_overlapping_contexts():
+    from training import transfer
+    import numpy as np
+    frames = np.repeat([1., 3.], 20).reshape(-1, 1)
+    for width in range(2, 6):
+        result = transfer.smooth(frames, width)
+        assert result.shape == (2 * (21 - width), 1)
+        assert set(result.ravel()) == {1., 3.}
+
+
+def test_pooled_retry_cannot_repeat_or_reuse_exam(tmp_path, monkeypatch):
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    previous = {"stage": "rejected", "reason": "validation plateau"}
+    assert stop_training.should_continue(previous)
+    (tmp_path / "pooled-requested").touch()
+    assert not stop_training.should_continue(previous)
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")

@@ -43,6 +43,8 @@ def should_continue(record):
     # exam has run (pass or fail), its results must not guide training.
     if (WORK / "exam-used").exists():
         return False
+    if record.get("stage") == "rejected" and record.get("reason") == "validation plateau":
+        return not (WORK / "pooled-requested").exists()
     if record.get("stage") == "insufficient_data":
         return (any(key.startswith("cv:") for key in record.get("errors", {}))
                 and not (WORK / "retried-source").exists())

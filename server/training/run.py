@@ -65,6 +65,9 @@ def main():
         raise SystemExit("Requires an approved server job")
     idle()
     record = json.loads((WORK / "status.json").read_text("utf8")) if (WORK / "status.json").exists() else {}
+    if record.get("reason") == "validation plateau":
+        (WORK / "status.json").replace(WORK / "transfer-result.json")
+        (WORK / "pooled-requested").touch()
     if record.get("stage") == "insufficient_data":
         (WORK / "retried-source").touch()
     if record.get("reason") == "validation below target":
