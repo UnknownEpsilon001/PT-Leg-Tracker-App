@@ -186,3 +186,31 @@ def test_filter_produces_every_50ms_frame(monkeypatch):
     f = audio_filter.make_noise_filter()
     for _ in range(10):
         assert len(f.process(tone(600, 800))) == 1600
+
+
+def test_clean_gain_preserves_pcm_and_limits_loud_peaks(monkeypatch):
+    import numpy as np
+
+    class Identity:
+        lag = 0
+        def __init__(self, rate):
+            pass
+
+        def process(self, pcm):
+            return pcm
+
+    monkeypatch.setattr(audio_filter, "RNNoiseFilter", Identity)
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    monkeypatch.delenv("VOICE_CLEAN_GAIN_DB", raising=False)
+    monkeypatch.setenv("NOISE_MAKEUP_DB", "0")
+    raw = np.array([-32768, -12000, -2000, 0, 2000, 12000, 32767], dtype="<i2").tobytes()
+    clean = audio_filter.make_noise_filter().process(raw)
+    y = np.frombuffer(clean, dtype="<i2").astype(int)
+    assert len(clean) == len(raw) and y[3] == 0
+    assert 5635 <= y[4] <= 5638 and y[2] == -y[4]
+    assert max(abs(y)) <= 32000 and np.all(np.diff(y) > 0)
+    monkeypatch.setenv("NOISE_MAKEUP_DB", "6")
+    assert audio_filter.make_noise_filter().process(raw) == clean
+    monkeypatch.setenv("NOISE_MAKEUP_DB", "0")
+    monkeypatch.setenv("VOICE_CLEAN_GAIN_DB", "0")
+    assert audio_filter.make_noise_filter().process(raw) == raw

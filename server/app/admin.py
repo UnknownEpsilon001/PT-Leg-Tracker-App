@@ -213,6 +213,7 @@ def status(request: Request):
             "configured": audio_filter.noise_filter_name(),
             "mix": audio_filter.noise_mix(),
             "makeupDb": audio_filter.noise_makeup_db(),
+            "cleanGainDb": max(audio_filter.noise_makeup_db(), audio_filter.clean_gain_db()),
             "deepfilterLoaded": audio_filter._df_model is not None,
         },
         "recordings": len(recorder.listing()),

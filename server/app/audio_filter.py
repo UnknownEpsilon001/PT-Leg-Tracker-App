@@ -100,6 +100,15 @@ def noise_makeup_db() -> float:
         return 0.0
 
 
+def clean_gain_db() -> float:
+    """Desired total speech boost in dB, including any existing makeup."""
+    try:
+        value = float(os.environ.get("VOICE_CLEAN_GAIN_DB", "9"))
+        return max(0.0, min(12.0, value)) if math.isfinite(value) else 9.0
+    except ValueError:
+        return 9.0
+
+
 def make_noise_filter(rate: int = 16000):
     """A fresh noise filter for one conversation, or None when off or unavailable."""
     name = noise_filter_name()
@@ -110,7 +119,7 @@ def make_noise_filter(rate: int = 16000):
         try:
             if candidate in ("rnnoise", "deepfilter"):
                 inner = RNNoiseFilter(rate) if candidate == "rnnoise" else DeepFilter(rate)
-                mix, makeup = noise_mix(), noise_makeup_db()
+                mix, makeup = noise_mix(), max(noise_makeup_db(), clean_gain_db())
                 log.info("[VOICE] noise filter %s on, mix %.2f, makeup %.0f dB", candidate, mix, makeup)
                 if mix >= 1.0 and makeup == 0.0:
                     return inner
@@ -148,6 +157,13 @@ class Blend:
         dry = self._dry[: len(wet)].astype(np.float32)
         self._dry = self._dry[len(wet) :]
         out = (self._mix * wet + (1 - self._mix) * dry) * self._gain
+        # Linear gain for ordinary speech, smooth peaks above -3 dBFS.
+        # No per-frame normalization, no added delay or gain jumps at boundaries.
+        if self._gain > 1:
+            peaks = np.abs(out) > 23000
+            if peaks.any():
+                loud = out[peaks]
+                out[peaks] = np.copysign(23000 + 9000 * np.tanh((np.abs(loud) - 23000) / 9000), loud)
         return np.clip(out, -32768, 32767).astype("<i2").tobytes()
 
 
