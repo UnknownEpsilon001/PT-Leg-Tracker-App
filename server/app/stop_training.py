@@ -41,9 +41,12 @@ def child_env():
 def should_continue(record):
     # Only a failed development run can start a second recipe. Once the
     # exam has run (pass or fail), its results must not guide training.
-    return (record.get("stage") == "rejected"
-            and record.get("reason") == "validation below target"
-            and not (WORK / "exam-used").exists())
+    if (WORK / "exam-used").exists():
+        return False
+    if record.get("stage") == "insufficient_data":
+        return (any(key.startswith("cv:") for key in record.get("errors", {}))
+                and not (WORK / "retried-source").exists())
+    return record.get("stage") == "rejected" and record.get("reason") == "validation below target"
 
 
 async def supervise(occupied):

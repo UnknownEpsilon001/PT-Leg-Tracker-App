@@ -2,6 +2,8 @@
 import asyncio
 import hashlib
 import io
+import json
+import time
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -58,6 +60,26 @@ def public_audio(url):
     return r.content
 
 
+def rows_for(root, split, label, params, idle):
+    manifest = root / f"cv17-{split}-{label}.json"
+    if manifest.exists():
+        return json.loads(manifest.read_text("utf8")), manifest
+    for attempt in range(4):
+        idle()
+        try:
+            url = HF + ("/rows" if label == "room" else "/filter")
+            result = requests.get(url, params=params, timeout=(12, 120))
+            result.raise_for_status()
+            rows = result.json()["rows"]
+            if not rows:
+                raise ValueError("empty split")
+            return rows, manifest
+        except (requests.RequestException, ValueError):
+            if attempt == 3:
+                raise
+            time.sleep(3 * (2 ** attempt))
+
+
 def collect(root, idle, status):
     root.mkdir(exist_ok=True)
     sets = [{k: [] for k in ("pain", "stop", "other", "room", "ai")} for _ in VOICES]
@@ -90,13 +112,12 @@ def collect(root, idle, status):
             if word:
                 params["where"] = '"sentence" LIKE ' + "'%" + word + "%'"
             try:
-                result = requests.get(HF + ("/filter" if word else "/rows"), params=params, timeout=60)
-                result.raise_for_status()
-                rows = result.json()["rows"]
+                rows, manifest = rows_for(root, split, label, params, idle)
             except Exception as exc:
                 failure("cv", exc)
                 continue
             failures = 0
+            accepted = []
             for row in rows:
                 idle()
                 try:
@@ -109,6 +130,11 @@ def collect(root, idle, status):
                     key = f"cv17-{split}-{row['row_idx']}"
                     x = cached(root, key, lambda: public_audio(item["audio"][0]["src"]))
                     add(i, label, x)
+                    accepted.append({"row_idx": row["row_idx"],
+                                     "sha256": hashlib.sha256(x.tobytes()).hexdigest(),
+                                     "row": {"sentence": text}})
+                    if "sha256" in row and row["sha256"] != accepted[-1]["sha256"]:
+                        raise ValueError("audio changed")
                     phrases.add(text)
                     if len(sets[i][label]) % 10 == 0:
                         progress()
@@ -119,6 +145,12 @@ def collect(root, idle, status):
                     failures += 1
                     if failures >= 4:
                         break
+            if manifest.exists() and len(accepted) != len(rows):
+                raise ValueError("incomplete manifest")
+            if not manifest.exists() and accepted and not failures:
+                tmp = manifest.with_suffix(".tmp")
+                tmp.write_text(json.dumps(accepted), encoding="utf8")
+                tmp.replace(manifest)
     human = [{key: len(g[key]) for key in ("pain", "stop", "room")} for g in sets]
     for i, voices in enumerate(VOICES):
         for voice in voices:

@@ -72,6 +72,19 @@ def test_transfer_scores_require_correct_word_without_false_alarm():
     assert not transfer.passes(result)
 
 
+def test_retry_cached_dataset_without_reusing_exam(monkeypatch, tmp_path):
+    from training import corpus
+    monkeypatch.setattr(stop_training, "WORK", tmp_path)
+    result = {"stage": "insufficient_data", "errors": {"cv:ReadTimeout": 1}}
+    assert stop_training.should_continue(result)
+    (tmp_path / "exam-used").touch()
+    assert not stop_training.should_continue(result)
+    manifest = tmp_path / "cv17-test-stop.json"
+    manifest.write_text('[{"row_idx": 33}]')
+    rows, path = corpus.rows_for(tmp_path, "test", "stop", {}, lambda: None)
+    assert path == manifest and rows == [{"row_idx": 33}]
+
+
 def test_fixed_recipe_syntax():
     for source in (stop_training.ROOT / "training").glob("*.py"):
         compile(source.read_bytes(), str(source), "exec")
