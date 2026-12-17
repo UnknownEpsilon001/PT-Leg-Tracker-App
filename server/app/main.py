@@ -18,7 +18,7 @@ from .admin import router as admin_router
 from .admin import start_auto_update
 from .auth import authorized
 from .routes_app import pain_router
-from . import logring, voice_watch
+from . import logring, voice_watch, admin, stop_training
 from .routes_app import router as app_router
 from .routes_device import router as device_router
 from .service import SessionService
@@ -80,12 +80,20 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         warm = app.state.voice_warm
         if warm:
             warm.start()
+        trainer = None
+        if (voice_connect is None and admin.supervised() and os.name == "nt"
+                and "PYTEST_CURRENT_TEST" not in os.environ):
+            trainer = asyncio.create_task(stop_training.supervise(
+                lambda: admin.busy(app.state.service) or admin.pending_request() or getattr(app.state.service, "closing", False)))
         preload = None
         if voice_connect is None and os.getenv("VOICE_WATCH_MODEL"):
             preload = asyncio.create_task(asyncio.to_thread(voice_watch.preload))
         try:
             yield
         finally:
+            if trainer:
+                trainer.cancel()
+                await asyncio.gather(trainer, return_exceptions=True)
             if preload:
                 preload.cancel()
                 await asyncio.gather(preload, return_exceptions=True)

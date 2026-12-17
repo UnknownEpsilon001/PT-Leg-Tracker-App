@@ -1,0 +1,56 @@
+import os
+
+from fastapi.testclient import TestClient
+
+from app import admin, stop_training
+from app.main import create_app
+from training import recipe
+
+
+def test_strict_qualification():
+    metrics = {condition: {"pain": [20, 20], "stop": [20, 20], "negative": [0, 40]}
+               for condition in recipe.CONDITIONS}
+    assert recipe.passes(metrics)
+    for condition in recipe.CONDITIONS:
+        for name in recipe.KEYS:
+            for bad in ([19, 20], [19, 19], [0, 0], [21, 20]):
+                metrics[condition][name] = bad
+                assert not recipe.passes(metrics)
+            metrics[condition][name] = [20, 20]
+        metrics[condition]["negative"] = [1, 40]
+        assert not recipe.passes(metrics)
+        metrics[condition]["negative"] = [0, 40]
+    assert not recipe.passes({})
+
+
+def test_worker_has_no_app_credentials(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "example")
+    monkeypatch.setenv("ADMIN_TOKEN", "example")
+    assert not {"GEMINI_API_KEY", "ADMIN_TOKEN"} & stop_training.child_env().keys()
+
+
+def test_queue_admin_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(stop_training, "WORK", tmp_path / "job")
+    monkeypatch.setenv("ADMIN_TOKEN", "fixture")
+    monkeypatch.setattr(admin, "supervised", lambda: False)
+    key = {"X-Admin-Key": "fixture"}
+    client = TestClient(create_app(voice_connect=object()))
+    assert client.post("/api/admin/train-stop").status_code == 401
+    assert client.post("/api/admin/train-stop", headers=key).status_code == 503
+    assert stop_training.report()["stage"] == "disabled"
+    if os.name != "nt":
+        return
+    monkeypatch.setattr(admin, "supervised", lambda: True)
+    monkeypatch.setattr(admin, "pending_request", lambda: None)
+    monkeypatch.setattr(admin, "busy", lambda service: True)
+    assert client.post("/api/admin/train-stop", headers=key).status_code == 409
+    monkeypatch.setattr(admin, "busy", lambda service: False)
+    assert client.post("/api/admin/train-stop", headers=key).status_code == 202
+    assert stop_training.report()["stage"] == "queued"
+    assert client.post("/api/admin/train-stop", headers=key).status_code == 409
+    assert not (stop_training.WORK / "venv").exists()
+
+
+def test_fixed_recipe_syntax():
+    for source in (stop_training.ROOT / "training").glob("*.py"):
+        compile(source.read_bytes(), str(source), "exec")

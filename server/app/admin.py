@@ -36,7 +36,7 @@ from pydantic import BaseModel
 
 from fastapi.responses import FileResponse
 
-from . import audio_filter, livetap, logring, recorder, voice
+from . import audio_filter, livetap, logring, recorder, voice, stop_training
 from .auth import authorized
 
 router = APIRouter(prefix="/api/admin")
@@ -234,6 +234,7 @@ def status(request: Request):
         "closing": getattr(service, "closing", False),
         "busy": busy(service),
         "voiceRecord": recorder.enabled(),
+        "stopTraining": stop_training.report(),
         "wakeKws": True,
         "watchConfigured": bool(os.getenv("VOICE_WATCH_MODEL")),
         "watchLoaded": voice.voice_watch._model is not None,
@@ -249,6 +250,19 @@ def status(request: Request):
         "pending": pending_request(),
         "lastFailed": failed_update(),
     }
+
+
+@router.post("/train-stop", status_code=202)
+def train_stop(request: Request):
+    """Queue the fixed training recipe once on the supervised server."""
+    require_admin(request)
+    if not supervised() or os.name != "nt":
+        raise HTTPException(503, "requires the supervised Windows server")
+    if busy(request.app.state.service) or pending_request():
+        raise HTTPException(409, "wait for idle")
+    if not stop_training.request():
+        raise HTTPException(409, "job already requested, see status")
+    return {"stage": "queued"}
 
 
 @router.get("/recordings")

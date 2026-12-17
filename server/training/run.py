@@ -1,0 +1,69 @@
+"""Server-only Windows worker launched by app.stop_training."""
+import json
+import os
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+import time
+import venv
+
+HERE = Path(__file__).resolve().parent
+WORK = HERE.parent / ".stop-training"
+PYTHON = WORK / "venv" / "Scripts" / "python.exe"
+
+
+def status(stage, **fields):
+    record = dict(stage=stage, updated=int(time.time()), **fields)
+    tmp = WORK / "status.tmp"
+    tmp.write_text(json.dumps(record, allow_nan=False), encoding="utf8")
+    tmp.replace(WORK / "status.json")
+
+
+def idle():
+    while True:
+        if (WORK / "cancel").exists():
+            raise SystemExit(0)
+        try:
+            if time.time() - (WORK / "idle").stat().st_mtime < 8:
+                return
+        except FileNotFoundError:
+            pass
+        time.sleep(1)
+
+
+def install():
+    status("installing")
+    if shutil.disk_usage(WORK).free < 4 * 1024**3:
+        raise RuntimeError("low disk space")
+    if not PYTHON.exists():
+        venv.EnvBuilder(with_pip=True).create(WORK / "venv")
+    idle()
+    subprocess.run([str(PYTHON), "-I", "-m", "pip", "install", "--disable-pip-version-check",
+                    "--only-binary=:all:", "--retries", "3", "-r", str(HERE / "requirements.txt")],
+                   check=True, timeout=1200)
+    idle()
+    # Load the isolated packages only in this low-priority worker.
+    sys.path[:] = [p for p in sys.path if "site-packages" not in p.lower()]
+    import site
+    site.addsitedir(str(WORK / "venv" / "Lib" / "site-packages"))
+    sys.path.insert(0, str(HERE))
+    import recipe
+    recipe.train(WORK, idle, status)
+
+
+def main():
+    if os.name != "nt" or Path.cwd() != WORK or not (WORK / "requested").is_file():
+        raise SystemExit("Requires an approved server job")
+    idle()
+    install()
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except Exception as exc:
+        import traceback
+        frame = traceback.extract_tb(exc.__traceback__)[-1]
+        status("failed", reason=type(exc).__name__, location=Path(frame.filename).name, line=frame.lineno)
+        raise
