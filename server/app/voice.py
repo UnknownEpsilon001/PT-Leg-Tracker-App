@@ -712,7 +712,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                             except ConflictError:
                                 pass  # the local round may not have reached the server yet
                     last_heard = "".join((last_heard + heard).split())[-32:]
-                    await ws.send_json({"type": "transcript", "role": "user", "text": heard})
+                    part = {"type": "transcript", "role": "user", "text": heard}
+                    await ws.send_json(part)
+                    livetap.publish(device_id, "text", part)
                 if msg.tool_call:
                     replies = []
                     for call in msg.tool_call.function_calls:
@@ -754,9 +756,11 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                 if sc is None:
                     continue
                 if sc.output_transcription and sc.output_transcription.text:
-                    await ws.send_json(
-                        {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
-                    )
+                    part = {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
+                    await ws.send_json(part)
+                    livetap.publish(device_id, "text", part)
+                if sc.interrupted or sc.turn_complete:
+                    livetap.publish(device_id, "text", {"type": "interrupted" if sc.interrupted else "turn_complete"})
                 if sc.interrupted:
                     stop_sent = False
                     last_heard = ""
@@ -785,6 +789,7 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
         for task in done:
             task.result()
     finally:
+        livetap.publish(device_id, "text", {"type": "session_end"})
         _closing.discard(device_id)
         if song["task"]:
             tasks.append(song["task"])

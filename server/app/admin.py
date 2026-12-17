@@ -153,11 +153,12 @@ def require_admin(request: Request) -> None:
 
 @router.websocket("/listen")
 async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
-    """Live audio of a device's voice conversation, for an admin.
+    """Live audio or transcript of a device's voice conversation, for an admin.
 
     Sends {"type":"format","rate":N} then raw 16-bit mono PCM frames. The admin
     key goes in the X-Admin-Key header or ?key= (query strings are stripped from
-    the server log).
+    the server log). The text stream requires the header and returns JSON
+    transcript fragments and turn boundaries without any PCM or replay.
     """
     expected = os.environ.get("ADMIN_TOKEN", "")
     given = ws.headers.get("x-admin-key") or ws.query_params.get("key", "")
@@ -165,7 +166,8 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
         not authorized(ws.headers, ws.query_params)
         or not expected
         or not secrets.compare_digest(given.encode(), expected.encode())
-        or stream not in livetap.RATES
+        or (stream not in livetap.RATES and stream != "text")
+        or (stream == "text" and not ws.headers.get("x-admin-key"))
     ):
         await ws.close(code=1008)
         return
@@ -177,19 +179,28 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
     q = livetap.subscribe(deviceId, stream, preview)
     denoise = highpass = None
     initialized = False
-    await ws.send_json({"type": "format", "rate": livetap.RATES[stream], "stream": stream})
     try:
+        fmt = {"type": "format", "stream": stream}
+        if stream != "text":
+            fmt["rate"] = livetap.RATES[stream]
+        await ws.send_json(fmt)
         while True:
             get = asyncio.create_task(q.get())
             gone = asyncio.create_task(ws.receive())
-            done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
-            if gone in done:
+            try:
+                done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
+            finally:
                 get.cancel()
+                gone.cancel()
+                await asyncio.gather(get, gone, return_exceptions=True)
+            if gone in done:
                 if gone.result()["type"] == "websocket.disconnect":
                     return
                 continue
-            gone.cancel()
             frame = get.result()
+            if stream == "text":
+                await ws.send_json(frame)
+                continue
             is_watch = isinstance(frame, tuple)
             if report_mode and is_watch != previous_mode:
                 await ws.send_json({"type": "mode", "watch": is_watch})

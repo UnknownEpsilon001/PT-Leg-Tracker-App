@@ -31,9 +31,14 @@ def publish_watch(device: str, pcm: bytes) -> None:
         publish(device, "watch-" + stream, (pcm,))
 
 
-def publish(device: str, kind: str, pcm: bytes) -> None:
+def publish(device: str, kind: str, pcm: bytes | tuple | dict) -> None:
     for q in _taps.get((device, kind), ()):
         try:
             q.put_nowait(pcm)
         except asyncio.QueueFull:
-            pass  # a slow listener drops audio; it must never slow the conversation
+            # Never stall the device. Do not join unrelated text across a gap.
+            if kind == "text":
+                while not q.empty():
+                    q.get_nowait()
+                q.put_nowait({"type": "gap"})
+                q.put_nowait(pcm)

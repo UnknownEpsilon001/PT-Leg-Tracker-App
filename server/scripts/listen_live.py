@@ -7,7 +7,7 @@ Three meters stay on screen the whole time:
   RAW    the board's mic as received (the board's own noise suppression is already applied)
   CLEAN  the same audio after the server's noise filter, which is what Gemini hears
 and one of the streams is audible. Press  r = hear RAW,  c = hear CLEAN,  a = hear the AI
-reply,  m = mute,  q = quit.
+reply,  m = mute,  q = quit. Captions remain visible while muted.
 
 Each meter shows the level of the last 100 ms in dBFS (0 = full scale, quiet room is about
 -60, speech about -30 to -15), the loudest sample, and a bar. Close to 0 dB means clipping.
@@ -161,8 +161,69 @@ async def follow(url: str, headers: dict, name: str, gain: float) -> None:
         delay = min(delay * 2, 5)
 
 
+async def captions(url, headers):
+    """Independent stream so a muted listener can still see both sides."""
+    delay = 1
+    while True:
+        try:
+            async with websockets.connect(
+                f"{url}&stream=text", additional_headers=headers,
+                ping_interval=10, ping_timeout=10, open_timeout=10, close_timeout=2,
+            ) as ws:
+                if json.loads(await asyncio.wait_for(ws.recv(), 5)).get("stream") != "text":
+                    raise ValueError("unexpected text stream")
+                state["captions"] = "พร้อม"
+                delay = 1
+                role = None
+                async for raw in ws:
+                    event = json.loads(raw)
+                    kind = event.get("type")
+                    if kind != "transcript":
+                        finish_text()
+                        role = None
+                        if kind in ("interrupted", "gap", "session_end"):
+                            display_text({"interrupted": "พูดแทรก", "gap": "ข้อความขาดช่วง",
+                                          "session_end": "จบการสนทนา"}[kind], "")
+                            finish_text()
+                        continue
+                    who = event.get("role")
+                    if who not in ("user", "ai"):
+                        continue
+                    text = "".join(c if c.isprintable() else " " for c in event["text"])
+                    if not text:
+                        continue
+                    label = "AI ได้ยิน" if who == "user" else "AI ตอบ"
+                    display_text(label if role != who else None, text)
+                    role = who
+            state["captions"] = "ขาดการเชื่อมต่อ"
+        except Exception as exc:
+            state["captions"] = "เชื่อมใหม่ " + type(exc).__name__
+        finally:
+            finish_text()
+        await asyncio.sleep(delay)
+        delay = min(delay * 2, 8)
+
+
+def finish_text():
+    if state.pop("writing", False):
+        print(flush=True)
+
+
+def display_text(label, text):
+    if label is not None:
+        finish_text()
+        width = os.get_terminal_size().columns - 1 if sys.stdout.isatty() else 140
+        sys.stdout.write("\r" + " " * width + "\r" + time.strftime("%H:%M:%S") + "  " + label + "   ")
+    state["writing"] = True
+    sys.stdout.write(text)
+    sys.stdout.flush()
+
+
 async def screen() -> None:
     while True:
+        if state.get("writing"):
+            await asyncio.sleep(.1)
+            continue
         now = time.monotonic()
         parts = []
         for name, label in (("raw", "RAW "), ("clean", "CLEAN"), ("ai", "AI  ")):
@@ -185,7 +246,8 @@ async def screen() -> None:
         mode = state.get("mode", "MIC")
         if now - state["last"].get("clean", 0) >= 0.8:
             mode = "AI AUDIO" if now - state["last"].get("ai", 0) < 0.8 else "NO AUDIO"
-        line = f"{mode:9} | " + " | ".join(parts) + " | " + tail
+        caption = state.get("captions", "เชื่อมต่อ")
+        line = f"{mode:9} | ข้อความ {caption} | " + " | ".join(parts) + " | " + tail
         width = os.get_terminal_size().columns - 1 if sys.stdout.isatty() else 140
         sys.stdout.write("\r" + line[:width].ljust(width))
         sys.stdout.flush()
@@ -211,6 +273,7 @@ async def run(args, url: str, headers: dict) -> None:
         asyncio.create_task(follow(url, headers, "raw", args.gain)),
         asyncio.create_task(follow(url, headers, "clean", args.gain)),
         asyncio.create_task(follow(url, headers, "ai", args.gain)),
+        asyncio.create_task(captions(url, headers)),
         asyncio.create_task(screen()),
         asyncio.create_task(keys()),
     ]
@@ -226,7 +289,7 @@ async def run(args, url: str, headers: dict) -> None:
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--device", default="default", help="device code, default 'default'")
-    ap.add_argument("--hear", default="raw", choices=["raw", "clean", "ai"], help="which stream is audible at start")
+    ap.add_argument("--hear", default="raw", choices=["raw", "clean", "ai", "mute"], help="which stream is audible at start")
     ap.add_argument("--gain", type=float, default=1.0, help="volume multiplier, e.g. 3 for a quiet mic")
     ap.add_argument("--watch", action="store_true", help="Include Light Sleep preview on RAW and CLEAN")
     args = ap.parse_args()
@@ -235,7 +298,7 @@ def main() -> int:
     if not key:
         print("Set MEDFLEX_ADMIN_KEY (and MEDFLEX_API_TOKEN) in scripts\\remote.env first.")
         return 1
-    state["hear"] = args.hear
+    state["hear"] = None if args.hear == "mute" else args.hear
     base = os.environ.get("MEDFLEX_SERVER", "https://medflex.dpdns.org").rstrip("/")
     url = re.sub(r"^http", "ws", base) + f"/api/admin/listen?deviceId={quote(args.device)}"
     if args.watch:
