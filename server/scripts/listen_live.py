@@ -126,7 +126,14 @@ async def follow(url: str, headers: dict, name: str, gain: float) -> None:
                     raise ValueError("unexpected audio format")
                 delay = 1
                 state["status"][name] = "ready"
+                if name == "clean":
+                    state.pop("mode", None)
                 async for msg in ws:
+                    if isinstance(msg, str) and name == "clean":
+                        event = json.loads(msg)
+                        if event.get("type") == "mode":
+                            state["mode"] = "WAKE ONLY" if event["watch"] else "TO AI"
+                        continue
                     if not isinstance(msg, bytes) or not msg or len(msg) % 2:
                         continue
                     now = time.monotonic()
@@ -175,7 +182,10 @@ async def screen() -> None:
         tail = state.get("output_error") or f"played {state.get('played', 0)}"
         if state.get("skipped"):
             tail += f" skip {state['skipped']}"
-        line = " | ".join(parts) + " | " + tail
+        mode = state.get("mode", "MIC")
+        if now - state["last"].get("clean", 0) >= 0.8:
+            mode = "AI AUDIO" if now - state["last"].get("ai", 0) < 0.8 else "NO AUDIO"
+        line = f"{mode:9} | " + " | ".join(parts) + " | " + tail
         width = os.get_terminal_size().columns - 1 if sys.stdout.isatty() else 140
         sys.stdout.write("\r" + line[:width].ljust(width))
         sys.stdout.flush()
@@ -229,7 +239,7 @@ def main() -> int:
     base = os.environ.get("MEDFLEX_SERVER", "https://medflex.dpdns.org").rstrip("/")
     url = re.sub(r"^http", "ws", base) + f"/api/admin/listen?deviceId={quote(args.device)}"
     if args.watch:
-        url += "&watch=1"
+        url += "&watch=1&mode=1"
         print("Light Sleep preview enabled. Only conversation audio goes to the AI.")
     headers = {"X-Admin-Key": key}
     if os.environ.get("MEDFLEX_API_TOKEN"):

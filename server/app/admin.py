@@ -171,6 +171,8 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
         return
     await ws.accept()
     preview = ws.query_params.get("watch") == "1" and stream in ("in", "sent")
+    report_mode = preview and ws.query_params.get("mode") == "1"
+    previous_mode = None
     watch_key = "watch-" + stream
     q = livetap.subscribe(deviceId, stream, preview)
     denoise = highpass = None
@@ -188,7 +190,11 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
                 continue
             gone.cancel()
             frame = get.result()
-            if isinstance(frame, tuple):
+            is_watch = isinstance(frame, tuple)
+            if report_mode and is_watch != previous_mode:
+                await ws.send_json({"type": "mode", "watch": is_watch})
+                previous_mode = is_watch
+            if is_watch:
                 frame = frame[0]
                 if stream == "sent":
                     if not initialized:

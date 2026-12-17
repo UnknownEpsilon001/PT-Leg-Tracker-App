@@ -181,6 +181,34 @@ def test_voice_resampling_preserves_onsets_and_bandwidth():
         assert 0.9 < gain < 1.02
 
 
+def test_room_noise_recedes_without_muting_the_wet_speech(monkeypatch):
+    import numpy as np
+    monkeypatch.setenv("NOISE_FILTER", "rnnoise")
+    monkeypatch.setenv("NOISE_MIX", "0.8")
+    monkeypatch.setenv("VOICE_CLEAN_GAIN_DB", "9")
+    f = audio_filter.make_noise_filter()
+    noise = np.random.default_rng(18).normal(0, 200, 32000).astype("<i2")
+    frames = [f.process(part.tobytes()) for part in noise.reshape(-1, 800)]
+    assert all(len(frame) == 1600 for frame in frames)
+    assert rms(b"".join(frames[-10:])) < 50
+    assert f._inner.lag == 384
+
+    class Speech:
+        speech_probabilities = [0.0] * 5
+
+        def process(self, pcm):
+            return pcm
+
+    inner = Speech()
+    blend = audio_filter.Blend(inner, 0.8, 0, 0)
+    frame = np.full(800, 1000, dtype="<i2").tobytes()
+    for _ in range(8):
+        result = blend.process(frame)
+    assert 800 <= rms(result) < 850
+    inner.speech_probabilities = [0.9] * 5
+    assert blend.process(frame)[320:] == frame[320:]
+
+
 def test_filter_produces_every_50ms_frame(monkeypatch):
     monkeypatch.setenv("NOISE_FILTER", "rnnoise")
     f = audio_filter.make_noise_filter()

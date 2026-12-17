@@ -149,6 +149,8 @@ class Blend:
         self._np, self._inner, self._mix = np, inner, mix
         self._gain = 10 ** (makeup_db / 20)
         self._dry = np.zeros(lag, dtype=np.int16)
+        self._hold = 0
+        self._room_gain = 1.0
 
     def process(self, pcm: bytes) -> bytes:
         np = self._np
@@ -156,6 +158,22 @@ class Blend:
         self._dry = np.concatenate([self._dry, np.frombuffer(pcm, dtype="<i2")])
         dry = self._dry[: len(wet)].astype(np.float32)
         self._dry = self._dry[len(wet) :]
+        # RNNoise already suppresses room sound on the wet path. Avoid
+        # amplifying it again through the dry blend between phrases.
+        probabilities = getattr(self._inner, "speech_probabilities", ())
+        if probabilities and self._mix and len(wet) == 160 * len(probabilities):
+            for i, probability in enumerate(probabilities):
+                if probability >= 0.65:
+                    self._hold = 25  # 250 ms for quiet endings
+                target = 1.0 if self._hold else max(0.15, self._room_gain - 0.08)
+                self._hold = max(0, self._hold - 1)
+                if self._room_gain != 1.0 or target != 1.0:
+                    block = dry[i * 160:(i + 1) * 160]
+                    if target == self._room_gain:
+                        block *= target
+                    else:
+                        block *= np.linspace(self._room_gain, target, 160, dtype=np.float32)
+                self._room_gain = target
         out = (self._mix * wet + (1 - self._mix) * dry) * self._gain
         # Linear gain for ordinary speech, smooth peaks above -3 dBFS.
         # No per-frame normalization, no added delay or gain jumps at boundaries.
@@ -254,7 +272,10 @@ class RNNoiseFilter(_Resampled):
             self._np = np
             self._up = _VoiceRate(True)
             self._down = _VoiceRate(False)
-            self.lag = (len(_voice_kernel()) - 1) // 3
+            # This RNNoise build emits speech two 10 ms frames behind
+            # the input. Align the dry copy with it before mixing.
+            self.lag = (len(_voice_kernel()) - 1) // 3 + 320
+            self.speech_probabilities = []
         else:
             super().__init__(rate)
         from pyrnnoise import rnnoise
@@ -267,10 +288,14 @@ class RNNoiseFilter(_Resampled):
         np = self._np
         buf = np.concatenate([self._pending, x])
         n = len(buf) - len(buf) % self._rn.FRAME_SIZE
-        out = [
-            self._rn.process_mono_frame(self._state, buf[i : i + self._rn.FRAME_SIZE])[0]
-            for i in range(0, n, self._rn.FRAME_SIZE)
-        ]
+        out = []
+        probabilities = []
+        for i in range(0, n, self._rn.FRAME_SIZE):
+            frame, probability = self._rn.process_mono_frame(self._state, buf[i:i + self._rn.FRAME_SIZE])
+            out.append(frame)
+            probabilities.append(probability)
+        if hasattr(self, "speech_probabilities"):
+            self.speech_probabilities = probabilities
         self._pending = buf[n:]
         return np.concatenate(out) if out else np.zeros(0, dtype=np.int16)
 

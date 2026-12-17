@@ -520,19 +520,26 @@ def test_sleep_preview_is_opt_in_and_never_sent_to_ai(clock, monkeypatch, stream
         assert board.receive_json()["light"]
         board.send_json({"type": "watch"})
         assert board.receive_json()["audio"]
-        with client.websocket_connect(url + "&watch=1", headers={"x-admin-key": "test-key"}) as tap:
+        with client.websocket_connect(url + "&watch=1&mode=1", headers={"x-admin-key": "test-key"}) as tap:
             assert tap.receive_json()["stream"] == stream
             normal = voice.livetap.subscribe("preview", stream)
             try:
                 board.send_bytes(bytes(16000))
                 assert board.receive_json()["type"] == "wake"
+                assert tap.receive_json() == {"type": "mode", "watch": True}
                 assert tap.receive_bytes() == bytes(16000)
                 assert normal.empty()
                 assert not session.audio
+                board.send_json({"type": "resume"})
+                board.send_bytes(bytes(voice.IN_CHUNK_BYTES))
+                assert tap.receive_json() == {"type": "mode", "watch": False}
+                assert tap.receive_bytes() == bytes(voice.IN_CHUNK_BYTES)
+                assert normal.get_nowait() == bytes(voice.IN_CHUNK_BYTES)
             finally:
                 voice.livetap.unsubscribe("preview", stream, normal)
         board.send_json({"type": "end"})
         assert board.receive_json()["type"] == "light_closed"
+        assert session.audio == [bytes(voice.IN_CHUNK_BYTES)]
 
 
 def test_admin_can_listen_live_and_others_cannot(clock, monkeypatch):
