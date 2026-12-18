@@ -17,7 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .admin import router as admin_router
 from .admin import start_auto_update
 from .auth import authorized
-from . import firmware_ota
+from . import firmware_ota, ota_publish
 from .routes_app import pain_router
 from . import logring, voice_watch, admin, stop_training
 from .routes_app import router as app_router
@@ -144,6 +144,7 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
     )
     app.include_router(device_router)
     app.include_router(firmware_ota.router)
+    app.include_router(ota_publish.router)
     app.include_router(app_router)
     app.include_router(pain_router)
     app.include_router(voice_router)

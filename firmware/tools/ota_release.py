@@ -1,12 +1,14 @@
 """Offline release workstation. No network, publication or device access."""
 import argparse
 import base64
+import hashlib
 import hmac
 import re
 import os
 from pathlib import Path
 import subprocess
 import sys
+import tempfile
 
 from cryptography.hazmat.primitives import hashes, serialization
 from cryptography.hazmat.primitives.asymmetric import ec
@@ -50,9 +52,15 @@ def init():
     include.write_bytes(b'#pragma once\nstatic const char OTA_KEY[] = R"KEY(' + public + b')KEY";\n')
 
 
+def signing_key():
+    return serialization.load_der_private_key(protect(PRIVATE.read_bytes(), "Unprotect"), None)
+
+
 def sign(role, version):
     image = (FW / ".build" / role / f"pt-leg-{role}.ino.bin").read_bytes()
     head = metadata(role, version, image)
+    if image[23] != 1 or hashlib.sha256(image[:-32]).digest() != image[-32:]:
+        raise ValueError("invalid ESP application checksum, rebuild before signing")
     config = (FW / "pt-leg-controller" / "secrets.h").read_bytes()
     token = re.search(rb'(?m)^\s*#define\s+SERVER_TOKEN\s+"([^"]+)"', config)
     if not token:
@@ -62,14 +70,26 @@ def sign(role, version):
         raise ValueError("display contains controller credential")
     if access.encode() not in image or KEY.read_text(encoding="ascii").strip().encode() not in image:
         raise ValueError("stale signing identity or OTA credential, rebuild with flash.ps1")
-    key = serialization.load_der_private_key(protect(PRIVATE.read_bytes(), "Unprotect"), None)
+    key = signing_key()
     signature = key.sign(head, ec.ECDSA(hashes.SHA256()))
     package = (head + bytes([len(signature)]) + signature).ljust(PREFIX, b"\0") + image
     _, _, digest = unpack(role, package, serialization.load_pem_public_key(KEY.read_bytes()))
     dest = FW / ".build" / "signed" / str(version)
     dest.mkdir(parents=True, exist_ok=True)
-    with (dest / (role + ".ota")).open("xb") as f:
-        f.write(package)
+    # A failed write must not leave a partial package under the final name.
+    with tempfile.NamedTemporaryFile(dir=dest, delete=False) as f:
+        temp = Path(f.name)
+    try:
+        with temp.open("wb") as f:
+            if f.write(package) != len(package):
+                raise OSError("incomplete package")
+            f.flush()
+            os.fsync(f.fileno())
+        if temp.read_bytes() != package:
+            raise OSError("local readback mismatch")
+        os.link(temp, dest / (role + ".ota"))
+    finally:
+        temp.unlink(missing_ok=True)
     print(role, version, digest)
 
 

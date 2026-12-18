@@ -332,8 +332,19 @@ void Link::dispatch(const String& line) {
     if (onConfirm) onConfirm(ok);
     return;
   } else if (!strcmp(t, "ota")) {
-    if (onOta && d["f"].is<uint8_t>() && d["v"].is<uint32_t>())
-      onOta(d["f"].as<uint8_t>(), d["v"].as<uint32_t>());
+    if (!onOta || !d["f"].is<uint8_t>() || !d["v"].is<uint32_t>()) return;
+    OtaPolicy::Report r;
+    r.version = d["v"].as<uint32_t>();
+    if (r.version >= 3) {
+      if (!d["s"].is<uint8_t>() || !d["p"].is<uint8_t>() || !d["w"].is<uint8_t>() ||
+          !d["n"].is<uint32_t>() || !d["q"].is<uint32_t>() ||
+          !d["a"].is<bool>() || !d["r"].is<bool>()) return;
+      r.stage = d["s"]; r.percent = d["p"]; r.wait = d["w"];
+      r.next = d["n"]; r.request = d["q"];
+      r.automatic = d["a"]; r.rollback = d["r"];
+      if (r.stage > OtaPolicy::Blocked || r.percent > 100) return;
+    }
+    onOta(d["f"].as<uint8_t>(), r);
   } else if (!strcmp(t, "mute")) {
     if (onMute && d["on"].is<bool>()) onMute(d["on"].as<bool>());
   } else if (!strcmp(t, "mic")) {
@@ -359,8 +370,11 @@ void Link::dispatch(const String& line) {
 void Link::sendHello() {
   JsonDocument d; d["t"] = "hello"; emit(_io, d);
 }
-void Link::sendOta(uint8_t flags, uint32_t version) {
-  JsonDocument d; d["t"] = "ota"; d["f"] = flags; d["v"] = version; emit(_io, d);
+void Link::sendOta(uint8_t flags, const OtaPolicy::Report& r) {
+  JsonDocument d; d["t"] = "ota"; d["f"] = flags; d["v"] = r.version;
+  d["s"] = r.stage; d["p"] = r.percent; d["w"] = r.wait; d["n"] = r.next;
+  d["q"] = r.request; d["a"] = r.automatic; d["r"] = r.rollback;
+  emit(_io, d);
 }
 void Link::sendMute(bool muted) {
   JsonDocument d; d["t"] = "mute"; d["on"] = muted; emit(_io, d);

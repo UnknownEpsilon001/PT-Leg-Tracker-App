@@ -8,7 +8,7 @@ import tempfile
 from cryptography.hazmat.primitives.serialization import load_pem_public_key
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
-from app.firmware_ota import HEADER, KEY, PREFIX, ROLES, ROOT, unpack
+from app.firmware_ota import HEADER, KEY, PREFIX, ROLES, ROOT, unpack, writer
 
 
 def publish(role, source, *, root=ROOT, keyfile=KEY, verify_only=False):
@@ -19,12 +19,15 @@ def publish(role, source, *, root=ROOT, keyfile=KEY, verify_only=False):
     version = HEADER.unpack_from(header)[2]
     if verify_only:
         return version, digest
-    root.mkdir(parents=True, exist_ok=True)
+    with writer(root) as conn:
+        if conn.execute("SELECT 1 FROM active").fetchone():
+            raise ValueError("paired publishing is active, use ota_publish.py")
+        _legacy_write(root, role, version, payload, key)
+    return version, digest
+
+
+def _legacy_write(root, role, version, payload, key):
     dest = root / (role + ".ota")
-    # Exclusive writer. A crashed publisher leaves the previous release readable.
-    lock = root / (role + ".lock")
-    with lock.open("xb"):
-        pass
     temp = None
     try:
         if dest.exists():
@@ -49,8 +52,6 @@ def publish(role, source, *, root=ROOT, keyfile=KEY, verify_only=False):
     finally:
         if temp is not None:
             temp.unlink(missing_ok=True)
-        lock.unlink(missing_ok=True)
-    return version, digest
 
 
 if __name__ == "__main__":

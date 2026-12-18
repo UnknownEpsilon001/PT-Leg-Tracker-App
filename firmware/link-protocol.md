@@ -81,6 +81,22 @@ Ids start from a random seed because a board that reboots would
 otherwise restart into ids the peer still remembers and have its first messages
 discarded as repeats.
 
+## OTA status in both directions
+
+Every 500 ms each board sends an `ota` frame. The original fields are `v`
+(running build) and `f` (bit mask 1 ready, 2 requesting lock, 4 trial, 8 S3 grant,
+16 CYD grant, 32 healthy, 64 peer seen). A grant expires after 1800 ms of silence.
+The S3 arbitrates the single grant. A display echoes the S3 grant before S3 writes.
+
+Build 3 adds `s` (OtaPolicy::Stage), `p` (download percent), `w` (idle seconds
+remaining, 255 unavailable), `n` (verified offer), `r` (rollback indication),
+`a` (CYD allows automatic updates), and `q` (CYD request or S3 acknowledgement).
+Zero clears the request, 1 probes only, and higher numbers select an offered
+S3 build. The display retransmits until echoed or five seconds elapse. The
+echo acknowledges receipt only. The stage reports the outcome. CYD installs
+are requested locally. Both boards verify the signed manifest again and wait
+for the idle interlock before installation. No firmware bytes travel over UART.
+
 ## Display → Controller
 
 - `{"t":"network_settings","ssid":..,"pass":..,"server":..,"code":..}`

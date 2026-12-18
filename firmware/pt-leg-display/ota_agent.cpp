@@ -51,10 +51,59 @@ static bool powerDelay = false;
 static Delay quiet;
 static BootProof proof;
 static Permit permit;
+static CommitBarrier barrier;
 static String ssid, password;
 static const esp_partition_t* staged = nullptr;
 static uint32_t candidate = 0;
 static uint8_t chunk[2048];
+static Report remote;
+static std::atomic<uint8_t> stage{Standby}, percent{0};
+static std::atomic<uint32_t> nextBuild{0};
+static bool autoOn = false, page = false, rolledBack = false;
+static uint8_t idleWait = 255;
+static uint32_t localRequest = 0, wireRequest = 0, requestedAt = 0, job = 0;
+
+Report status(bool controller) {
+  if (controller != leader) return seen ? remote : Report{};
+  Report r;
+  r.version = OTA_BUILD;
+  r.stage = stage.load();
+  r.next = nextBuild.load();
+  r.percent = percent.load();
+  r.rollback = rolledBack;
+  r.wait = idleWait;
+  r.automatic = !leader && autoOn && !page;
+  r.request = wireRequest;
+  return r;
+}
+
+bool automatic() { return autoOn; }
+bool setAutomatic(bool enabled) {
+  if (leader || locked() || working.load() || wireRequest || localRequest ||
+      remote.request || inProgress(remote)) return false;
+  nvs_handle_t h;
+  if (nvs_open("mf-ota", NVS_READWRITE, &h) != ESP_OK) return false;
+  bool saved = nvs_set_u8(h, "auto", enabled) == ESP_OK && nvs_commit(h) == ESP_OK;
+  nvs_close(h);
+  if (saved) autoOn = enabled;
+  return saved;
+}
+void showPage(bool open) {
+  page = open;
+  if (!open && !leader) wireRequest = localRequest = 0;
+}
+bool requestUpdate(bool controller, bool scan) {
+  if (leader || !page || !seen || !leaseFresh(millis(), peerAt) || locked() ||
+      working.load() || localRequest || !mayTap(remote, status(false))) return false;
+  Report r = status(controller);
+  uint32_t action = scan ? Scan : r.next;
+  if (!manualAllowed(action, r, idleWait != 255 && remote.wait != 255,
+                     !idleWait && !remote.wait)) return false;
+  requestedAt = millis();
+  if (controller || scan) wireRequest = action;
+  if (!controller || scan) localRequest = action;
+  return true;
+}
 
 bool trial() { return trying.load(); }
 bool probing() { return working.load(); }
@@ -64,15 +113,23 @@ bool blockStart() {
   return locked() || recentHold;
 }
 
-static void receive(uint8_t flags, uint32_t version) {
-  if (!version || flags > 127 || ((flags & GrantS3) && (flags & GrantCYD))) return;
+static void receive(uint8_t flags, const Report& info) {
+  if (!info.version || flags > 127 || ((flags & GrantS3) && (flags & GrantCYD))) return;
   uint32_t now = millis();
-  if (!seen || now - peerAt >= PeerMs || !(flags & Healthy) || !(flags & 64)) {
+  bool interrupted = !seen || !leaseFresh(now, peerAt) || !mutual(flags) ||
+                     remote.version != info.version;
+  if (interrupted) {
     proof.stable.armed = false;
     quiet.armed = false;
   }
   if (!(flags & Ready) || (flags & Trial)) quiet.armed = false;
+  // An unsafe frame followed by a recovered one in the same UART drain
+  // must still invalidate the worker and any staged image.
+  if (granted.load() && (interrupted || !(flags & Ready) || (flags & Trial) ||
+                         !(flags & own))) cancelled.store(true);
   peer = flags;
+  remote = info;
+  if (!leader && wireRequest && info.request == wireRequest) wireRequest = 0;
   peerAt = now;
   seen = true;
 }
@@ -114,10 +171,26 @@ void begin(Link& link) {
   recentHold = true;
   heldAt = bootAt;
   powerDelay = esp_reset_reason() == ESP_RST_BROWNOUT;
+  if (!leader) {
+    nvs_handle_t h;
+    esp_err_t err = nvs_open("mf-ota", NVS_READONLY, &h);
+    uint8_t value = 1;
+    if (err == ESP_OK) {
+      err = nvs_get_u8(h, "auto", &value);
+      nvs_close(h);
+    }
+    autoOn = err == ESP_ERR_NVS_NOT_FOUND || (err == ESP_OK && value == 1);
+  }
+  uint32_t previous;
+  if (readAttempt(previous) && previous > OTA_BUILD) {
+    rolledBack = esp_ota_get_last_invalid_partition() != nullptr;
+    stage.store(Blocked);
+  }
   esp_ota_img_states_t state;
   if (esp_ota_get_state_partition(esp_ota_get_running_partition(), &state) == ESP_OK &&
       state == ESP_OTA_IMG_PENDING_VERIFY) {
     trying.store(true);
+    stage.store(Testing);
     uint32_t expected;
     if (!readAttempt(expected) || expected != OTA_BUILD) rollback();
     esp_timer_create_args_t timer = {};
@@ -130,7 +203,8 @@ void begin(Link& link) {
 }
 
 static bool allowed() {
-  return !cancelled.load() && granted.load() && leaseFresh(millis(), permission.load());
+  const uint32_t grantedAt = permission.load();
+  return !cancelled.load() && granted.load() && leaseFresh(millis(), grantedAt);
 }
 
 static bool get(HTTPClient& http, WiFiClientSecure& tls, const String& url, uint32_t size) {
@@ -143,7 +217,9 @@ static bool get(HTTPClient& http, WiFiClientSecure& tls, const String& url, uint
   if (!http.begin(tls, url)) return false;
   http.addHeader("Authorization", "Bearer " OTA_ACCESS);
   http.addHeader("Accept-Encoding", "identity");
-  return http.GET() == 200 && http.getSize() == int(size);
+  int code = http.GET();
+  if (size == Prefix && code == 204) stage.store(NoRelease);
+  return code == 200 && http.getSize() == int(size);
 }
 
 static bool validSignature(const uint8_t* header) {
@@ -180,28 +256,29 @@ static bool readBlock(NetworkClient& stream, uint8_t* dst, size_t n, bool flashi
 static bool install(const esp_partition_t* slot, const uint8_t* header) {
   char name[65];
   for (int i = 0; i < 32; ++i) snprintf(name + 2*i, 3, "%02x", header[13+i]);
-  uint32_t left = read32(header+9);
+  const uint32_t total = read32(header+9);
+  stage.store(Downloading);
   WiFiClientSecure tls;
   HTTPClient http;
-  if (!get(http, tls, String(base) + name, left) || !allowed()) return false;
+  if (!get(http, tls, String(base) + name, total) || !allowed()) return false;
   esp_ota_handle_t handle;
   if (esp_ota_begin(slot, OTA_WITH_SEQUENTIAL_WRITES, &handle) != ESP_OK) return false;
   mbedtls_sha256_context hash;
   mbedtls_sha256_init(&hash);
   bool ok = !mbedtls_sha256_starts(&hash, 0);
   auto& stream = http.getStream();
-  while (ok && left && allowed()) {
-    size_t n = left < sizeof chunk ? left : sizeof chunk;
-    ok = readBlock(stream, chunk, n, true) && allowed() &&
-         !mbedtls_sha256_update(&hash, chunk, n) && esp_ota_write(handle, chunk, n) == ESP_OK;
-    if (ok) left -= n;
-    delay(1);
-  }
+  ok = ok && transfer(total, chunk, sizeof chunk,
+    [&stream](uint8_t* data, size_t n) { return readBlock(stream, data, n, true); },
+    [&hash, handle](uint8_t* data, size_t n) {
+      return !mbedtls_sha256_update(&hash, data, n) && allowed() &&
+             esp_ota_write(handle, data, n) == ESP_OK;
+    }, allowed, [](uint8_t pct) { percent.store(pct); delay(1); });
   uint8_t digest[32];
-  ok = ok && !left && allowed() && !mbedtls_sha256_finish(&hash, digest) &&
+  ok = ok && allowed() && !mbedtls_sha256_finish(&hash, digest) &&
        !memcmp(header+13, digest, sizeof digest);
   mbedtls_sha256_free(&hash);
   if (!ok) { esp_ota_abort(handle); return false; }
+  stage.store(Verifying);
   if (esp_ota_end(handle) != ESP_OK || !allowed()) return false;
   // Check what was persisted, including the final partial block.
   mbedtls_sha256_init(&hash);
@@ -233,8 +310,19 @@ static void check() {
   uint32_t floor;
   if (!readAttempt(floor)) return;
   if (floor < OTA_BUILD) floor = OTA_BUILD;
-  if (!accepts(header, Prefix, role, floor, slot->size) || !validSignature(header) ||
+  if (!accepts(header, Prefix, role, 0, slot->size) || !validSignature(header) ||
       cancelled.load()) return;
+  uint32_t version = read32(header+5);
+  if (version <= floor) {
+    stage.store(version > OTA_BUILD ? Blocked : Current);
+    return;
+  }
+  nextBuild.store(version);
+  if (!shouldInstall(job == 0, job, version)) {
+    stage.store(Available);
+    return;
+  }
+  stage.store(Waiting);
   wanted.store(true);
   uint32_t start = millis();
   while (!allowed() && !cancelled.load() && millis() - start < 12000) delay(25);
@@ -259,6 +347,8 @@ static void worker(void*) {
   }
   if (!cancelled.load() && WiFi.status() == WL_CONNECTED) check();
   if (!leader) WiFi.mode(WIFI_OFF);
+  if (!staged && stage.load() != NoRelease && stage.load() != Current &&
+      stage.load() != Available && stage.load() != Blocked) stage.store(Failed);
   working.store(false);
   vTaskDelete(nullptr);
 }
@@ -266,41 +356,69 @@ static void worker(void*) {
 // Only loop() can select a new boot slot. The worker never changes boot data.
 void tick(Link& link, const DeviceSettings& settings, bool idle, bool healthy) {
   uint32_t now = millis();
-  if (seen && now - peerAt >= PeerMs) { seen = false; peer = 0; }
+  if (seen && now - peerAt >= PeerMs) {
+    seen = false; peer = 0; remote = Report{};
+    wireRequest = localRequest = 0;
+  }
   bool paired = seen && (peer & Healthy);
   if (trial()) {
     Decision decision = proof.check(bootAt, now, healthy && paired && (peer & 64));
     if (decision == Decision::Confirm) {
       if (esp_ota_mark_app_valid_cancel_rollback() != ESP_OK) rollback();
       trying.store(false);
+      stage.store(Confirmed);
       Serial.println("[OTA] trial confirmed");
     } else if (decision == Decision::Revert) rollback();
   }
   if (powerDelay && now - bootAt >= BrownoutMs) powerDelay = false;
-  bool ready = healthy && idle && !trial() && !powerDelay;
-  bool eligible = ready && paired && (peer & Ready) && !(peer & Trial);
+  bool ready = healthy && idle && !trial() && !powerDelay &&
+               (!leader || WiFi.status() == WL_CONNECTED) &&
+               (leader || remote.version >= 3 || (autoOn && !page));
+  bool eligible = ready && paired && mutual(peer) && (peer & Ready) && !(peer & Trial);
   bool mature = quiet.reached(eligible, now, IdleMs);
+  idleWait = !eligible ? 255 : mature ? 0 : (IdleMs - (now - quiet.since) + 999)/1000;
+  bool autoAllowed = leader ? remote.automatic : autoOn && !page;
+  if (leader) {
+    if (!remote.request) wireRequest = 0;
+    else if (!wireRequest) {
+      wireRequest = remote.request;
+      if (!working.load() && !hold && !autoAllowed) localRequest = wireRequest;
+    }
+  } else if (now - requestedAt >= 5000) {
+    wireRequest = localRequest = 0;
+  }
+  if ((working.load() || wanted.load()) && !job && !autoAllowed) cancelled.store(true);
   uint8_t grant = leader ? permit.update(now, mature, wanted.load(), peer & Want)
                          : (peer & (GrantS3 | GrantCYD));
   if (!eligible) grant = 0;
   // A controller waits for the screen to echo its maintenance lock.
   if (granted.load() && !leaseFresh(now, permission.load())) cancelled.store(true);
   if (grant == own && wanted.load() && mature && (!leader || (peer & GrantS3))) {
-    permission.store(now);
+    permission.store(peerAt);
     granted.store(true);
   } else {
     if (granted.exchange(false)) cancelled.store(true);
   }
   if (!eligible && working.load()) cancelled.store(true);
   if (!working.load() && wanted.load()) {
-    if (staged && allowed() && locked()) {
+    bool valid = staged && allowed() && locked();
+    if (valid && barrier.ready(now, peerAt)) {
       uint32_t stored;
       if (remember(candidate, stored) && canCommit(candidate, stored, locked(), allowed()) &&
-          esp_ota_set_boot_partition(staged) == ESP_OK) ESP.restart();
+          esp_ota_set_boot_partition(staged) == ESP_OK) {
+        stage.store(Restarting);
+        ESP.restart();
+      }
+      valid = false;
     }
-    staged = nullptr;
-    wanted.store(false);
-    granted.store(false);
+    if (!valid) {
+      barrier.pending = false;
+      stage.store(Failed);
+      percent.store(0);
+      staged = nullptr;
+      wanted.store(false);
+      granted.store(false);
+    }
   }
   // Keep the controller inhibited while its peer reboots. Drop commands
   // from before maintenance, including any remote START still inside its TTL.
@@ -310,17 +428,30 @@ void tick(Link& link, const DeviceSettings& settings, bool idle, bool healthy) {
   if (now - lastTx >= 500) {
     lastTx = now;
     link.sendOta((healthy ? Healthy : 0) | (seen ? 64 : 0) | (ready ? Ready : 0) |
-                 (trial() ? Trial : 0) | (wanted.load() ? Want : 0) | grant, OTA_BUILD);
+                 (trial() ? Trial : 0) | (wanted.load() ? Want : 0) | grant, status(leader));
   }
-  if (!mature || hold || working.load() || !OTA_ACCESS[0] ||
-      (checked && now - lastCheck < 900000) ||
-      (settings.serverUrl != origin && settings.serverUrl != String(origin) + "/")) return;
-  if (leader ? WiFi.status() != WL_CONNECTED : settings.wifiSsid.isEmpty()) return;
-  checked = true;
-  lastCheck = now;
+  uint32_t requested = localRequest;
+  localRequest = 0;
+  if (hold || working.load() || wanted.load()) return;
+  if (requested) {
+    if (!manualAllowed(requested, status(leader), eligible, mature)) return;
+  } else if (!autoAllowed || !mature || (checked && now - lastCheck < 900000)) return;
+  checked = true; lastCheck = now;
+  if (!OTA_ACCESS[0] || (settings.serverUrl != origin && settings.serverUrl != String(origin) + "/") ||
+      (leader ? WiFi.status() != WL_CONNECTED : settings.wifiSsid.isEmpty())) {
+    stage.store(Failed);
+    return;
+  }
+  job = requested;
+  stage.store(Checking);
+  percent.store(0);
+  nextBuild.store(0);
   if (!leader) { ssid = settings.wifiSsid; password = settings.wifiPass; }
   cancelled.store(false);
   working.store(true);
-  if (xTaskCreate(worker, "ota", 12288, nullptr, 1, nullptr) != pdPASS) working.store(false);
+  if (xTaskCreate(worker, "ota", 12288, nullptr, 1, nullptr) != pdPASS) {
+    stage.store(Failed);
+    working.store(false);
+  }
 }
 }

@@ -1,6 +1,7 @@
 #pragma once
 #include <esp_random.h>
 #include "link_age.h"
+#include "ota_policy.h"
 #include <Arduino.h>
 #include <ArduinoJson.h>  // JsonDocument appears in the private sender signature
 
@@ -145,8 +146,8 @@ class Link {
   //      และระดับเสียงก็เก่าไปแล้วภายใน 100 ms
   void sendMic(bool on);            // display -> controller
   void sendMute(bool muted);
-  void sendOta(uint8_t flags, uint32_t version);
-  void (*onOta)(uint8_t, uint32_t) = nullptr;
+  void sendOta(uint8_t flags, const OtaPolicy::Report& info);
+  void (*onOta)(uint8_t, const OtaPolicy::Report&) = nullptr;
   void sendMicLevel(uint8_t peak);  // controller -> display, 0-100
   // Last VALID frame (CRC ok and parsed): the display-presence clock the safe-stop
   // and the confirmation gate use. lastRawRxMs() stamps any line, noise included,

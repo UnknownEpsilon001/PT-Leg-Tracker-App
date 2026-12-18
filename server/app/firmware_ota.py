@@ -2,7 +2,9 @@
 import hashlib
 import hmac
 import os
+import sqlite3
 import struct
+from contextlib import closing, contextmanager
 from pathlib import Path
 
 from cryptography.exceptions import InvalidSignature
@@ -18,6 +20,49 @@ KEY = Path(__file__).with_name("ota_public.pem")
 ROLES = {"controller": (1, 9, 0x300000), "display": (2, 0, 0x1E0000)}
 HEADER = struct.Struct(">4sBII32s")
 PREFIX = 120  # signed fields, one DER length byte, DER, zero padding
+DATABASE = "releases.sqlite3"
+
+
+@contextmanager
+def writer(root):
+    """Cross-process lock shared with the legacy USB workstation publisher."""
+    root.mkdir(parents=True, exist_ok=True)
+    with closing(sqlite3.connect(root / DATABASE, timeout=2)) as conn, conn:
+        conn.execute("PRAGMA synchronous=FULL")
+        conn.execute("""CREATE TABLE IF NOT EXISTS active(
+            id INTEGER PRIMARY KEY CHECK(id=1), version INTEGER NOT NULL,
+            controller BLOB NOT NULL, display BLOB NOT NULL)""")
+        conn.execute("BEGIN IMMEDIATE")
+        yield conn
+
+
+def verified_row(conn):
+    """Only trust the version counter when both signed images agree with it."""
+    row = conn.execute("SELECT version,controller,display FROM active WHERE id=1").fetchone()
+    if row is None:
+        return None
+    try:
+        key = serialization.load_pem_public_key(KEY.read_bytes())
+        for role, package in zip(("controller", "display"), row[1:]):
+            if not isinstance(package, bytes):
+                raise ValueError("invalid blob")
+            head, _, _ = unpack(role, package, key)
+            if HEADER.unpack_from(head)[2] != row[0]:
+                raise ValueError("version mismatch")
+    except (InvalidSignature, ValueError, OSError) as exc:
+        raise OSError("inconsistent stored release") from exc
+    return row
+
+
+def active_package(role):
+    path = ROOT / DATABASE
+    if path.exists():
+        with closing(sqlite3.connect(path.resolve().as_uri() + "?mode=rw", uri=True, timeout=2)) as conn:
+            row = verified_row(conn)
+            if row is not None:
+                return row[{"controller": 1, "display": 2}[role]]
+    with (ROOT / (role + ".ota")).open("rb") as f:
+        return f.read(PREFIX + ROLES[role][2] + 1)
 
 
 def authorized(headers, role):
@@ -61,15 +106,16 @@ def download(role: str, part: str, request: Request):
     service = request.app.state.service
     if service.closing or admin.busy(service) or admin.pending_request():
         raise HTTPException(409)
-    path = ROOT / (role + ".ota")
     headers = {"Cache-Control": "private, no-store"}
     try:
-        with path.open("rb") as f:
-            package = f.read(PREFIX + ROLES[role][2] + 1)
-        key = serialization.load_pem_public_key(KEY.read_bytes())
-        manifest, image, digest = unpack(role, package, key)
+        package = active_package(role)
     except FileNotFoundError:
         return Response(status_code=204, headers=headers)
+    except (sqlite3.Error, OSError):
+        raise HTTPException(503, "release unavailable") from None
+    try:
+        key = serialization.load_pem_public_key(KEY.read_bytes())
+        manifest, image, digest = unpack(role, package, key)
     except (InvalidSignature, ValueError, OSError):
         raise HTTPException(503, "release unavailable") from None
     if part not in ("manifest", digest):

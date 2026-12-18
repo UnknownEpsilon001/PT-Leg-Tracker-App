@@ -39,6 +39,7 @@ static bool settingsScreenOpen();    // defined with the settings screen below
 static bool confirmScreenActive();   // defined with the confirm screen below
 static void openTimeScreen();        // defined with the date/time screen below
 static void openCreditsScreen();     // defined with the credits screen below
+static void openOtaScreen();
 static void openHistory();           // defined with the history screen below
 
 static void flushCb(lv_disp_drv_t* disp, const lv_area_t* area, lv_color_t* pixels) {
@@ -1409,6 +1410,9 @@ static void buildSettings() {
                               });
   lv_obj_set_size(btnTime, lv_pct(100), 40);
 
+  lv_obj_t* ota = makeBtn(col, LV_SYMBOL_DOWNLOAD " อัปเดตเฟิร์มแวร์", COL_SURFACE, &thai20,
+                          [](lv_event_t*) { hideKeyboard(); openOtaScreen(); });
+  lv_obj_set_size(ota, lv_pct(100), 40);
   lv_obj_t* btnCredits = makeBtn(col, "คณะผู้จัดทำ", COL_SURFACE, &thai20,
                                  [](lv_event_t*) {
                                    hideKeyboard();
@@ -2575,25 +2579,164 @@ void uiMicStatus(int8_t confirmed, bool pending) {
   lv_obj_invalidate(micButton);
 }
 
+static lv_obj_t *scrOta, *otaNames[2], *otaStates[2], *otaInstall[2], *otaScan, *otaAuto, *otaHint;
+static lv_obj_t *otaCover, *otaMessage, *otaProgress;
+static uint32_t otaNoticeAt;
+static const char* otaNotice;
+
+static void otaNoticeFor(const char* text) {
+  otaNoticeAt = millis();
+  otaNotice = text;
+}
+
+static const char* otaDescription(const OtaPolicy::Report& r) {
+  using namespace OtaPolicy;
+  if (!r.version) return "รอการเชื่อมต่อ";
+  if (r.version < 3) return "ต้องอัปเดตผ่าน USB";
+  switch (r.stage) {
+    case Checking: return "กำลังตรวจสอบ";
+    case Current: return "ไม่มีรุ่นใหม่";
+    case Available: return "มีรุ่นใหม่";
+    case Waiting: return "รอสิทธิ์ติดตั้ง";
+    case Downloading: return "กำลังดาวน์โหลด";
+    case Verifying: return "ตรวจไฟล์ในแฟลช";
+    case Restarting: return "กำลังเริ่มใหม่";
+    case Testing: return "ทดสอบหลังอัปเดต";
+    case Confirmed: return "อัปเดตสำเร็จ";
+    case Failed: return "ไม่สำเร็จ ลองตรวจใหม่";
+    case NoRelease: return "ยังไม่มีไฟล์บนเซิร์ฟเวอร์";
+    case Blocked: return "ข้ามรุ่นที่เคยลองแล้ว";
+    default: return "ยังไม่ได้ตรวจ";
+  }
+}
+
+static void otaEnable(lv_obj_t* button, bool enable) {
+  if (enable) lv_obj_clear_state(button, LV_STATE_DISABLED);
+  else lv_obj_add_state(button, LV_STATE_DISABLED);
+}
+
+static void refreshOta() {
+  using namespace OtaPolicy;
+  Report info[] = {DeviceOta::status(true), DeviceOta::status(false)};
+  const uint8_t seconds = max(info[0].wait, info[1].wait);
+  bool busy = DeviceOta::probing() || inProgress(info[0]) || inProgress(info[1]) ||
+              info[0].request || info[1].request || DeviceOta::locked();
+  if (otaCover) {
+    bool s3 = focus(info[0], info[1]) == 0;
+    const auto& r = info[s3 ? 0 : 1];
+    if (r.stage >= Waiting && r.stage <= Testing) {
+      lv_label_set_text_fmt(otaMessage, "%s   %u%%\n%s\nอย่าปิดเครื่อง",
+                            s3 ? "S3" : "CYD", unsigned(r.stage == Testing ? 100 : r.percent),
+                            otaDescription(r));
+      lv_bar_set_value(otaProgress, r.stage == Testing ? 100 : r.percent, LV_ANIM_OFF);
+    } else {
+      lv_bar_set_value(otaProgress, 0, LV_ANIM_OFF);
+      if (r.stage == Failed)
+        lv_label_set_text_fmt(otaMessage, "%s อัปเดตไม่สำเร็จ\nรอปลดล็อกเครื่อง", s3 ? "S3" : "CYD");
+      else lv_label_set_text(otaMessage, "กำลังตรวจสถานะระบบ\nอย่าปิดเครื่อง");
+    }
+    return;
+  }
+  if (!scrOta || lv_scr_act() != scrOta) return;
+  for (int i=0; i<2; ++i) {
+    const auto& r = info[i];
+    char version[48];
+    if (!r.version) snprintf(version, sizeof version, "S3   --");
+    else if (installable(r)) snprintf(version, sizeof version, "%s  v%u > v%u", i ? "CYD" : "S3",
+                                     unsigned(r.version), unsigned(r.next));
+    else snprintf(version, sizeof version, "%s  v%u%s", i ? "CYD" : "S3",
+                  unsigned(r.version), r.rollback ? "  Rollback" : "");
+    lv_label_set_text(otaNames[i], version);
+    lv_label_set_text(otaStates[i], otaDescription(r));
+    otaEnable(otaInstall[i], !busy && mayTap(info[0], info[1]) && seconds == 0 && installable(r));
+  }
+  otaEnable(otaScan, !busy && mayTap(info[0], info[1]) && seconds != 255);
+  otaEnable(otaAuto, !busy);
+  lv_label_set_text(lv_obj_get_child(otaAuto, 0), DeviceOta::automatic() ? "อัตโนมัติ  เปิด" : "อัตโนมัติ  ปิด");
+  if (otaNotice && millis() - otaNoticeAt < 3000) lv_label_set_text(otaHint, otaNotice);
+  else if (busy) lv_label_set_text(otaHint, "กำลังติดต่อบอร์ดและเซิร์ฟเวอร์");
+  else if (seconds == 255) lv_label_set_text(otaHint, "รอทั้งสองบอร์ดออนไลน์และว่าง");
+  else if (seconds) lv_label_set_text_fmt(otaHint, "รอเครื่องว่างอีก %u วินาทีก่อนติดตั้ง", unsigned(seconds));
+  else lv_label_set_text(otaHint, "เลือกอัปเดตทีละบอร์ดเมื่อมีรุ่นใหม่");
+}
+
+static void openOtaScreen() {
+  if (!scrOta) {
+    scrOta = lv_obj_create(nullptr);
+    styleScreen(scrOta);
+    lv_obj_clear_flag(scrOta, LV_OBJ_FLAG_SCROLLABLE);
+    auto label = [](int x, int y, const char* text, uint32_t color) {
+      auto* l = lv_label_create(scrOta);
+      lv_obj_set_style_text_font(l, &thai14, 0);
+      lv_obj_set_style_text_color(l, lv_color_hex(color), 0);
+      lv_label_set_text(l, text);
+      lv_obj_set_pos(l, x, y);
+      return l;
+    };
+    auto* back = makeBtn(scrOta, LV_SYMBOL_LEFT " กลับ", COL_SURFACE, &thai14,
+        [](lv_event_t*) { DeviceOta::showPage(false); lv_scr_load(scrSettings); });
+    lv_obj_set_size(back, 92, 36);
+    lv_obj_set_pos(back, 8, 4);
+    label(203, 12, "อัปเดตเฟิร์มแวร์", COL_TEXT);
+    for (int i=0; i<2; ++i) {
+      int y = 49 + 54*i;
+      otaNames[i] = label(12, y, "", 0x77E5CC);
+      otaStates[i] = label(12, y+21, "", COL_MUTED);
+      otaInstall[i] = makeBtn(scrOta, "อัปเดตเลย", 0x146C63, &thai14, [](lv_event_t* e) {
+        if (!DeviceOta::requestUpdate(lv_event_get_target(e) == otaInstall[0], false))
+          otaNoticeFor("เครื่องยังไม่พร้อม กรุณาตรวจอีกครั้ง");
+      });
+      lv_obj_set_size(otaInstall[i], 106, 42);
+      lv_obj_set_pos(otaInstall[i], 206, y);
+    }
+    otaHint = label(12, 155, "", COL_MUTED);
+    otaScan = makeBtn(scrOta, "ตรวจทั้งสองบอร์ด", 0x146C63, &thai14, [](lv_event_t*) {
+      if (!DeviceOta::requestUpdate(false, true)) otaNoticeFor("ยังตรวจไม่ได้ กรุณาลองใหม่");
+    });
+    otaAuto = makeBtn(scrOta, "", COL_SURFACE, &thai14, [](lv_event_t*) {
+      otaNoticeFor(DeviceOta::setAutomatic(!DeviceOta::automatic()) ?
+                   "บันทึกการตั้งค่าทั้งสองบอร์ดแล้ว" : "บันทึกไม่สำเร็จ");
+    });
+    lv_obj_set_size(otaScan, 154, 44); lv_obj_set_pos(otaScan, 8, 186);
+    lv_obj_set_size(otaAuto, 142, 44); lv_obj_set_pos(otaAuto, 170, 186);
+  }
+  DeviceOta::showPage(true);
+  lv_scr_load(scrOta);
+  refreshOta();
+}
+
 bool uiOtaIdle() {
-  return lv_scr_act() == scrMain && !wifiScanRunning;
+  bool updatePage = scrOta && lv_scr_act() == scrOta;
+  DeviceOta::showPage(updatePage);
+  return (lv_scr_act() == scrMain || updatePage) && !wifiScanRunning;
 }
 
 void uiOtaBusy(bool busy) {
-  static lv_obj_t* cover = nullptr;
+  lv_obj_t*& cover = otaCover;
   if (busy && !cover) {
     cover = lv_obj_create(lv_layer_top());
     lv_obj_set_size(cover, 320, 240);
     lv_obj_set_style_bg_color(cover, lv_color_hex(COL_BG), 0);
     lv_obj_clear_flag(cover, LV_OBJ_FLAG_SCROLLABLE);
-    auto* label = lv_label_create(cover);
+    auto* label = otaMessage = lv_label_create(cover);
     lv_obj_set_style_text_font(label, &thai20, 0);
     lv_obj_set_style_text_color(label, lv_color_hex(COL_TEXT), 0);
     lv_label_set_text(label, "อัปเดตระบบ กรุณารอ\nอย่าปิดเครื่อง");
-    lv_obj_center(label);
+    lv_obj_set_style_text_align(label, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_align(label, LV_ALIGN_CENTER, 0, -18);
+    otaProgress = lv_bar_create(cover);
+    lv_obj_set_size(otaProgress, 250, 14);
+    lv_obj_align(otaProgress, LV_ALIGN_CENTER, 0, 58);
+    lv_obj_set_style_bg_color(otaProgress, lv_color_hex(0x77E5CC), LV_PART_INDICATOR);
+    refreshOta();
   } else if (!busy && cover) {
     lv_obj_del(cover);
     cover = nullptr;
+  }
+  static uint32_t lastRefresh;
+  if ((cover || (scrOta && lv_scr_act() == scrOta)) && millis() - lastRefresh >= 250) {
+    lastRefresh = millis();
+    refreshOta();
   }
 }
 
@@ -2634,6 +2777,7 @@ const char* uiTestScreenName() {
   lv_obj_t* s = lv_scr_act();
   if (s == scrMain) return "main";
   if (s == scrSettings) return "settings";
+  if (s == scrOta) return "ota";
   if (s == scrData) return "data";
   if (s == scrHistory) return "history";
   if (s == scrTime) return "time";
