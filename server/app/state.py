@@ -31,11 +31,13 @@ class DeviceState:
         self._last_heartbeat_at: float | None = None
         self.live_state = "idle"
         self.live_elapsed_sec = 0
-        self._live_at = 0.0  # when live_* last came from the device — เวลาที่ได้ค่าสดจากอุปกรณ์ล่าสุด
+        self.motion_unconfirmed = False
+        self._live_at: float | None = None  # when live_* last came from the device — เวลาที่ได้ค่าสดจากอุปกรณ์ล่าสุด
         self._handed_out: str | None = None
         self.live_reps = 0
         self.live_target = 0
         self._desired_target: int | None = None
+        self._start_target: int | None = None
         self._target_queued_at = 0.0
         self._desired_timings: dict | None = None
         self._timings_queued_at = 0.0
@@ -48,7 +50,11 @@ class DeviceState:
         self.healed_session_id: str | None = None
         self.stopped_at: float | None = None
 
-    def queue_command(self, command: str) -> None:
+    def queue_command(self, command: str, *, start_target: int | None = None) -> None:
+        self._start_target = start_target if command in START_COMMANDS else None
+        if self._start_target is not None:
+            # Supersede older edits so they cannot retarget the new run.
+            self._desired_target = None
         self._pending_command = command
         self._queued_at = self._now()
         # A new id per queued command, so a device can tell a repeat of the one it
@@ -56,6 +62,16 @@ class DeviceState:
         # server never collide with ones a device remembers.
         # [TH] รหัสใหม่ทุกครั้งที่สั่ง ให้อุปกรณ์แยกคำสั่งซ้ำออกจากคำสั่งใหม่ได้ ใช้เวลาเป็นมิลลิวินาทีจึงไม่ซ้ำแม้เซิร์ฟเวอร์รีสตาร์ต
         self.command_id = str(max(int(self._now() * 1000), int(self.command_id or 0) + 1))
+
+    def restore_stop(self, command_id: str, queued_at: float) -> None:
+        self._pending_command = "stop"
+        self.motion_unconfirmed = True
+        self.command_id = command_id
+        self._queued_at = queued_at
+
+    def status_fresh(self) -> bool:
+        # A command GET confirms connectivity only, never a motion transition.
+        return self._live_at is not None and 0 <= self._now() - self._live_at <= DEVICE_OFFLINE_AFTER_SEC
 
     def cancel_start(self) -> bool:
         """Withdraw a start that has not become a session. True if the device had
@@ -77,6 +93,17 @@ class DeviceState:
             self._pending_command = None
         return self._pending_command
 
+    def _record_contact(self) -> None:
+        now = self._now()
+        last = self._last_heartbeat_at
+        # A poll or heartbeat restoring a lost link cannot revive an older START.
+        # Preserve the fetched timestamp so an operator can still send STOP.
+        if last is None or now - last > DEVICE_OFFLINE_AFTER_SEC:
+            queued_before_loss = last is not None and self._queued_at <= last + DEVICE_OFFLINE_AFTER_SEC
+            if queued_before_loss or now - self._queued_at > DEVICE_OFFLINE_AFTER_SEC:
+                self.clear_pending_start()
+        self._last_heartbeat_at = now
+
     def fetch_command(self) -> str | None:
         """Hand out the command until a device event acknowledges it or it expires.
 
@@ -91,7 +118,7 @@ class DeviceState:
         # polling device as offline and auto-closed its running session.
         # [TH] การดึงคำสั่งก็ยืนยันว่าอุปกรณ์ยังอยู่เหมือนสัญญาณชีพ ถ้านับแค่สัญญาณชีพ
         #      ลิงก์ที่ช้าจะทำให้อุปกรณ์ที่ยังโพลอยู่ดูเหมือนออฟไลน์ และรอบที่กำลังทำงานถูกปิดเอง
-        self._last_heartbeat_at = self._now()
+        self._record_contact()
         command = self.pending_command()
         # Logged on first hand-out only: the command repeats every poll until acked.
         # [TH] บันทึกเฉพาะครั้งแรกที่ส่งคำสั่ง เพราะคำสั่งถูกส่งซ้ำทุกครั้งที่โพลจนกว่าจะยืนยัน
@@ -100,7 +127,8 @@ class DeviceState:
                 log.info("[CMD] %s handed to device", command)
             self._handed_out = command
         if command in START_COMMANDS:
-            if not self._start_command_fetched:
+            # A timed-out fetch must not lend its old timestamp to a new START.
+            if not self.start_in_flight():
                 self._start_command_fetched = True
                 self._start_fetched_at = self._now()
         elif command is not None:
@@ -127,7 +155,7 @@ class DeviceState:
 
     def consume_start_origin(self) -> bool:
         """True exactly once if the upcoming 'started' event follows an app command."""
-        fetched = self._start_command_fetched
+        fetched = self.start_in_flight()
         self._start_command_fetched = False
         return fetched
 
@@ -139,6 +167,7 @@ class DeviceState:
         )
 
     def set_desired_target(self, reps: int) -> None:
+        self._start_target = None
         self._desired_target = reps
         self._target_queued_at = self._now()
 
@@ -168,6 +197,8 @@ class DeviceState:
              และ current_status() ก็จะรายงานค่าที่เครื่องอาจไม่เคยรับไปใช้เลย
              อุปกรณ์โพลวินาทีละครั้ง เครื่องที่ออนไลน์อยู่จึงดึงค่าไปนานแล้วก่อนหน้าต่างเวลาจะปิด
         """
+        if self._start_target is not None and self.start_pending():
+            return self._start_target
         if (
             self._desired_target is not None
             and self._now() - self._target_queued_at > COMMAND_TTL_SEC
@@ -219,7 +250,8 @@ class DeviceState:
         #      (ESP32 รุ่นเก่าก่อนมีการยืนยันเป้าหมายกลับ) เพราะ 0 เองก็เป็นค่าเป้าหมายที่ถูกต้อง
         #      (ทำไม่จำกัดจำนวนครั้ง) ถ้าถือว่าฟิลด์ที่หายไปคือ 0 จะไปยืนยันความต้องการนั้นทิ้งไป
         #      และทับ live_target ด้วยค่าที่อุปกรณ์ไม่ได้รายงานมาจริง จึงข้ามทั้งสองกรณีถ้าไม่มีฟิลด์นี้ส่งมา
-        self._last_heartbeat_at = self._now()
+        self._record_contact()
+        self.motion_unconfirmed = False
         self._live_at = self._now()
         self.live_state = state
         self.live_elapsed_sec = elapsed_sec
@@ -239,7 +271,7 @@ class DeviceState:
         [TH] เวลาที่ผ่านไปของรอบ ณ ตอนนี้ ไม่ใช่ ณ สัญญาณชีพล่าสุด
              ลิงก์ที่ช้าทำให้ค่าดิบค้างแล้วกระโดด ระหว่างทำงานจึงนับต่อด้วยนาฬิกาเซิร์ฟเวอร์ แต่จำกัดไว้
         """
-        if self.live_state != "running":
+        if self.live_state != "running" or self._live_at is None:
             return self.live_elapsed_sec
         ahead = min(max(self._now() - self._live_at, 0.0), LIVE_EXTRAPOLATE_MAX_SEC)
         return self.live_elapsed_sec + int(ahead)

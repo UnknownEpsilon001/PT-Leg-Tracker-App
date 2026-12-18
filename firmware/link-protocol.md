@@ -66,17 +66,18 @@ one-shots are single events whose loss is silent and permanent.
 | `state` | no | superseded 4× a second |
 | `ping` | no | superseded every second |
 | `mic` | no | re-sent every second while the settings screen is open |
+| `mute` | state echo | absolute AI microphone mute request, retried for up to 2 seconds |
 | `miclevel` | no | superseded ten times a second |
 
-The receiver replies `{"t":"ack","id":n}*CRC` and remembers the last 8 ids to
+The receiver replies `{"t":"ack","id":n}*CRC` and remembers the last 64 ids to
 suppress duplicates. The ack is sent **before** the duplicate check on purpose: a
 repeat means our previous ack was what got lost, so staying silent would keep the
-sender retrying. The sender holds up to 4 unacknowledged messages, resends every
+sender retrying. The sender holds up to 10 unacknowledged messages, resends every
 300 ms, and gives up after 8 tries (~2.4 s), counting that in `txDropped` — a
 non-zero `txDropped` means a session row or a settings save really was lost, and
 is worth surfacing rather than hiding.
 
-Ids start from `millis()` rather than 1, because a board that reboots would
+Ids start from a random seed because a board that reboots would
 otherwise restart into ids the peer still remembers and have its first messages
 discarded as repeats.
 
@@ -114,19 +115,16 @@ discarded as repeats.
   Applied immediately, including mid-session; the NVS write is deferred to the
   end of the session. Unlike `settings` it is never held, because that path
   commits NVS and restarts Wi-Fi.
-- `{"t":"sets","reps":n}` — pending rep target from the Confirm screen.
-  Effective only while the controller is in `Phase::Confirm` (silently ignored
-  otherwise, so a late or stray message can never retarget a running session);
-  applies to the pending session only and never writes the stored
-  prescription — confirming or cancelling leaves it exactly as it was. `reps`
-  is always present on a real send, since this message has no legacy sender
-  that might omit it. An absent field is therefore read as a malformed line
-  and decodes as plain `0` ("unlimited"), not `LINK_TARGET_ABSENT` — that
-  sentinel solves a different problem, see `settings` above.
-- `{"t":"confirm","ok":bool}` — from the Confirm screen: `ok:true` commits
-  the pending target and starts the session; `ok:false` cancels back to Idle.
-  Carries no `reps` — both boards already agree on the pending value by the
-  time either sends this, so nothing new needs to travel with the decision.
+- `{"t":"sets","prompt":p,"reps":n}` updates the pending target only for the
+  current confirmation. The controller assigns a new nonzero 32-bit `prompt`
+  on each entry and includes it in every confirming `state` frame.
+- `{"t":"confirm","prompt":p,"ok":true,"reps":n}` commits the displayed
+  value even if the last edit was lost. Values must be integers from 0 to 99.
+  A cancellation sends `ok:false` without reps. The display drops queued edits
+  and decisions on a prompt change or state timeout. New target values replace
+  older unacknowledged values of the same kind.
+  Upgrade both boards together. A new controller ignores untagged screen
+  approvals and edits from older displays. Untagged cancellation still works.
 - `{"t":"jogexit"}` — the **ออกจากโหมด** button on the jog screen. The controller
   leaves jog mode and lowers the leg in full, the same as the two-button panel
   exit; ignored when jog mode is not on.
@@ -146,11 +144,15 @@ discarded as repeats.
   lives in the CYD's RAM, so every CYD boot clears it, and the controller only
   mirrors the latest ping. Riding the ping instead of an acknowledged message
   means a controller reboot picks the mode up again within a second.
+- `{"t":"mute","on":true}` closes the AI conversation and disables wake, check-in,
+  live preview and microphone uploads. The S3 continues to check for a local
+  stop during motion. Send `false` to enable the assistant again. The S3
+  stores this preference in NVS. The CYD waits for a matching `muted` state
+  and cancels retries on link loss. A missing field disables the toggle.
 - `{"t":"mic","on":bool}` — the settings screen's mic meter. `on:true` is
   re-sent every second while the screen is open, and `on:false` goes once when
   it closes. A board with the mic streams `miclevel` while the last `on:true`
-  is under ~2.5 s old, so a lost `off` costs at most that. Today's controller
-  has no mic and ignores it.
+  is under ~2.5 s old. The S3 voice firmware ignores meter requests.
 
 ## Controller → Display
 
@@ -161,8 +163,9 @@ discarded as repeats.
   older controller that omits it treats it as false. `now` is the controller's
   clock (DS3231, else the system clock once SNTP or the CYD has set it), 0 when
   nobody knows the time; the CYD shows it in its status corner. The optional
-  `voice` field reports connecting (1), listening (2), or speaking (3). An absent
-  value means the voice assistant is idle.
+  `voice` field reports connecting (1), listening (2), speaking (3) or light
+  sleep (4). An absent value means idle. The separate boolean `muted` reports
+  the applied microphone setting, including when idle.
 - `{"t":"cap","a":0,"n":1,"s":"สวัสดี"}` carries a live transcript for the CYD.
   `a` is 0 for the user's speech and 1 for the reply. `n` is an 8-bit turn
   counter. Each message replaces the corresponding line with the latest

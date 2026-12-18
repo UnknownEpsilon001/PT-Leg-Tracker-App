@@ -597,7 +597,7 @@ comment goes missing, which is as close to a gate as this coupling gets.
 
 ```powershell
 arduino-cli compile --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" firmware/pt-leg-controller
-arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-display
+arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=min_spiffs" firmware/pt-leg-display
 ```
 
 The two boards are different chips and need different settings.
@@ -608,22 +608,18 @@ The two boards are different chips and need different settings.
   the log goes to the other socket and the CH343 port stays silent.
   `PartitionScheme=esp_sr_16` gives two 3 MB app slots and a LittleFS partition
   for the voice cues (`tools/load-s3-cues.ps1`).
-- **Display (CYD).** **`PartitionScheme=huge_app` is required, not optional.** The default scheme
-reserves half of the 4 MB flash for OTA and leaves 1.31 MB for the app; the
-display sketch (LVGL + Thai font + the Wi-Fi stack the settings-screen SSID scan
-pulls in) lands at 97% of that. `huge_app` gives 3 MB and drops OTA, which this
-design never uses — both boards are flashed over USB.
+- **Display (CYD).** Use `PartitionScheme=min_spiffs` for two 0x1E0000 app slots on 4 MB flash. See [signed OTA provisioning](OTA.md) before changing the partition table. Use the compile script to include download credentials on both boards.
 
 ## Flash
 
 ```powershell
 arduino-cli upload -p COMx --fqbn "esp32:esp32:esp32s3:PSRAM=opi,FlashSize=16M,CDCOnBoot=default,PartitionScheme=esp_sr_16" firmware/pt-leg-controller
-arduino-cli upload -p COMy --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" firmware/pt-leg-display
+arduino-cli upload -p COMy --fqbn "esp32:esp32:esp32:PartitionScheme=min_spiffs" firmware/pt-leg-display
 ```
 
 `flash.ps1` wraps the above and refuses the two mistakes that produce a board
 which looks broken for reasons its own output never explains — a missing
-`PartitionScheme=huge_app`, and a bench switch (`LINK_OVER_USB`, `UI_TEST_HOOK`,
+`PartitionScheme=min_spiffs`, and a bench switch (`LINK_OVER_USB`, `UI_TEST_HOOK`,
 `BENCH_DEBUG`, `LOOP_DEBUG`) left at 1. It also runs `sync-shared.ps1 -Check`
 first, so a release cannot go out with the two copies of `link.*` drifted.
 
@@ -697,7 +693,7 @@ controller and drive the whole UI with one board on the desk:
 
 ```powershell
 # flip LINK_OVER_USB to 1 in pt-leg-display.ino, then
-arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=huge_app" --upload -p COM4 firmware/pt-leg-display
+arduino-cli compile --fqbn "esp32:esp32:esp32:PartitionScheme=min_spiffs" --upload -p COM4 firmware/pt-leg-display
 # port auto-detected from the USB-serial chip; pass -Port COMx to override
 .\firmware\tools\fake-controller.ps1 -AutoStart
 ```

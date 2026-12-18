@@ -51,13 +51,14 @@ void Link::emitRaw(const String& line) {
 
 // Sent with an id and held until the other side acknowledges it.
 // [TH] ส่งพร้อมรหัสข้อความ และเก็บไว้จนกว่าอีกฝั่งจะตอบรับ
-void Link::sendReliable(JsonDocument& d, bool settings) {
-  // A previously lost settings snapshot must not be replayed after its replacement.
-  if (settings) {
-    for (PendingTx& pending : _txq) {
-      if (pending.used && pending.settings) pending.used = false;
-    }
-  }
+void Link::discardPrompt() {
+  for (PendingTx& p : _txq)
+    if (p.used && supersedes(RetryKind::Decision, p.kind)) p.used = false;
+}
+
+void Link::sendReliable(JsonDocument& d, RetryKind kind) {
+  for (PendingTx& p : _txq)
+    if (p.used && supersedes(kind, p.kind)) p.used = false;
   uint16_t id = ++_nextId;
   if (id == 0) id = ++_nextId;  // 0 means "no id" on the wire — ค่า 0 หมายถึงไม่มีรหัส
   d["id"] = id;
@@ -65,7 +66,7 @@ void Link::sendReliable(JsonDocument& d, bool settings) {
   emitRaw(line);
   for (int i = 0; i < LINK_TXQ; i++) {
     if (!_txq[i].used) {
-      _txq[i] = {line, id, millis() + LINK_ACK_MS, 1, true, settings};
+      _txq[i] = {line, id, millis() + LINK_ACK_MS, 1, true, kind};
       return;
     }
   }
@@ -76,7 +77,7 @@ void Link::sendReliable(JsonDocument& d, bool settings) {
   //      การมีข้อความค้างสี่ข้อความแปลว่าลิงก์มีปัญหาอยู่แล้ว
   //      และข้อความใหม่สุดคือข้อความที่ผู้ใช้จะสังเกตเห็นถ้ามันหายไป
   txDropped++;
-  _txq[0] = {line, id, millis() + LINK_ACK_MS, 1, true, settings};
+  _txq[0] = {line, id, millis() + LINK_ACK_MS, 1, true, kind};
 }
 
 // [TH] เคยเห็นรหัสนี้มาก่อนไหม ใช้กันการทำงานซ้ำเมื่ออีกฝั่งส่งซ้ำเพราะไม่ได้รับการตอบรับ
@@ -242,6 +243,10 @@ void Link::dispatch(const String& line) {
                   (uint16_t)(d["reps"] | 0), (uint16_t)(d["target"] | 0), d["wifi"] | false,
                   d["server"] | false, d["jog"] | false, d["now"] | 0u,
                   (uint8_t)(d["cd"] | 0), static_cast<LinkVoice>(d["voice"] | 0)};
+      s.prompt = d["prompt"] | 0u;
+      if (d["muted"].is<bool>()) s.micMuted = d["muted"].as<bool>();
+      if (s.prompt != _prompt.value) discardPrompt();
+      _prompt.value = s.prompt;
       onState(s);
     }
   } else if (!strcmp(t, "settings") || !strcmp(t, "network_settings")) {
@@ -308,15 +313,29 @@ void Link::dispatch(const String& line) {
     //      ฟิลด์นี้หายไปได้แค่กรณีข้อความเสียหาย การถอดรหัสเป็น 0 ("ไม่จำกัด") จึงปลอดภัย ต่างจาก
     //      settings.target ที่ฟิลด์หายไปต้องหมายถึง "คงค่าที่บันทึกไว้เดิม" การถอดรหัสเป็น 0 เงียบๆ
     //      จะเปลี่ยนเครื่องที่ตั้งให้หยุดหลังครบ N ครั้งให้กลายเป็นทำไม่จำกัดแบบเงียบๆ ดู LINK_TARGET_ABSENT ด้านบน
-    if (onSets) onSets((uint16_t)(d["reps"] | 0));
+    if (onSets && _prompt.matches(d["prompt"] | 0u) && d["reps"].is<uint16_t>() &&
+        d["reps"].as<uint16_t>() <= 99) onSets(d["reps"].as<uint16_t>());
     return;
   } else if (!strcmp(t, "confirm")) {
     // Absent/malformed "ok" defaults to false (cancel), never to a start —
     // a corrupt frame must never be misread as consent to move the leg.
     // [TH] ฟิลด์ "ok" ที่หายไปหรือข้อความเสียหายถือเป็น false (ยกเลิก) เสมอ ไม่ใช่เริ่มทำงาน
     //      เพราะข้อความที่เสียหายต้องไม่ถูกตีความว่าเป็นการยินยอมให้ขาเริ่มเคลื่อนไหว
-    if (onConfirm) onConfirm(d["ok"] | false);
+    bool ok = d["ok"] | false;
+    uint32_t prompt = d["prompt"] | 0u;
+    if (!_prompt.matches(prompt) && (ok || prompt)) return;
+    if (ok) {
+      // The final tap carries the displayed value even when a step was lost.
+      if (!d["reps"].is<uint16_t>() || d["reps"].as<uint16_t>() > 99) return;
+      if (onSets) onSets(d["reps"].as<uint16_t>());
+    }
+    if (onConfirm) onConfirm(ok);
     return;
+  } else if (!strcmp(t, "ota")) {
+    if (onOta && d["f"].is<uint8_t>() && d["v"].is<uint32_t>())
+      onOta(d["f"].as<uint8_t>(), d["v"].as<uint32_t>());
+  } else if (!strcmp(t, "mute")) {
+    if (onMute && d["on"].is<bool>()) onMute(d["on"].as<bool>());
   } else if (!strcmp(t, "mic")) {
     // A board without a mic (today's controller) has no handler and ignores it.
     // [TH] บอร์ดที่ไม่มีไมค์ (คอนโทรลเลอร์ตัวปัจจุบัน) ไม่มีตัวรับ จึงไม่ทำอะไร
@@ -339,6 +358,12 @@ void Link::dispatch(const String& line) {
 
 void Link::sendHello() {
   JsonDocument d; d["t"] = "hello"; emit(_io, d);
+}
+void Link::sendOta(uint8_t flags, uint32_t version) {
+  JsonDocument d; d["t"] = "ota"; d["f"] = flags; d["v"] = version; emit(_io, d);
+}
+void Link::sendMute(bool muted) {
+  JsonDocument d; d["t"] = "mute"; d["on"] = muted; emit(_io, d);
 }
 void Link::sendMic(bool on) {
   JsonDocument d; d["t"] = "mic"; d["on"] = on; emit(_io, d);
@@ -370,8 +395,10 @@ void Link::sendState(const LinkState& st) {
   d["server"] = st.server;
   d["jog"] = st.jog;
   d["now"] = st.now;
+  if (st.prompt) d["prompt"] = st.prompt;
   if (st.countdown) d["cd"] = st.countdown;
   if (st.voice != LinkVoice::Idle) d["voice"] = static_cast<uint8_t>(st.voice);
+  if (st.micMuted >= 0) d["muted"] = st.micMuted != 0;
   emit(_io, d);
 }
 // The four below go out reliably: each is a single event, and each has a
@@ -400,10 +427,10 @@ void Link::sendSettings(const LinkSettings& s, bool networkOnly) {
     d["maxtravel"] = s.maxTravel; d["lift"] = s.lift; d["lower"] = s.lower;
     d["hold"] = s.hold; d["rest"] = s.rest; d["target"] = s.target;
   }
-  sendReliable(d, true);
+  sendReliable(d, RetryKind::Settings);
 }
 void Link::sendTarget(uint16_t reps) {
-  JsonDocument d; d["t"] = "target"; d["reps"] = reps; sendReliable(d);
+  JsonDocument d; d["t"] = "target"; d["reps"] = reps; sendReliable(d, RetryKind::Target);
 }
 // The on-screen jog exit. Reliable for the same reason as the rest: a lost tap
 // is a button that did nothing.
@@ -438,8 +465,13 @@ void Link::sendUploaded(uint32_t seq) {
 //      และ confirm ที่หายไปคือการแตะเริ่มที่ไม่เกิดอะไร ฝั่งคอนโทรลเลอร์ไม่ทำอะไรกับสองข้อความนี้นอกสถานะรอยืนยัน
 //      การส่งซ้ำที่มาช้าจึงเริ่มหรือเปลี่ยนเป้าหมายของรอบที่กำลังทำงานไม่ได้
 void Link::sendSets(uint16_t reps) {
-  JsonDocument d; d["t"] = "sets"; d["reps"] = reps; sendReliable(d);
+  JsonDocument d; d["t"] = "sets"; d["reps"] = reps;
+  d["prompt"] = _prompt.value;
+  sendReliable(d, RetryKind::Sets);
 }
-void Link::sendConfirm(bool ok) {
-  JsonDocument d; d["t"] = "confirm"; d["ok"] = ok; sendReliable(d);
+void Link::sendConfirm(bool ok, uint16_t reps) {
+  JsonDocument d; d["t"] = "confirm"; d["ok"] = ok;
+  d["prompt"] = _prompt.value;
+  if (ok) d["reps"] = reps;
+  sendReliable(d, RetryKind::Decision);
 }

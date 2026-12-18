@@ -53,3 +53,20 @@ def test_slow_transcript_viewer_has_bounded_queue():
         assert q.get_nowait() == {"text": str(q.maxsize)}
     finally:
         livetap.unsubscribe("slow", "text", q)
+
+
+def test_live_listener_reconnect_releases_both_subscriptions(clock, monkeypatch):
+    monkeypatch.setenv("ADMIN_TOKEN", "sample")
+    client = make_client(clock, FakeSession([]))
+    headers = {"X-Admin-Key": "sample"}
+    url = "/api/admin/listen?deviceId=reconnect&stream=in&watch=1"
+    for _ in range(40):
+        with client.websocket_connect(url, headers=headers) as tap:
+            assert tap.receive_json()["stream"] == "in"
+            tap.send_json({"type": "keep"})
+            # Enqueue on the server's own event loop.
+            tap.portal.call(livetap.publish_watch, "reconnect", b"pcm")
+            tap.portal.call(livetap.publish, "reconnect", "in", b"second")
+            assert tap.receive_bytes() == b"pcm"
+        assert ("reconnect", "in") not in livetap._taps
+        assert ("reconnect", "watch-in") not in livetap._taps

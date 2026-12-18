@@ -856,6 +856,86 @@ def test_wake_only_requires_opt_in_and_stays_local(clock, monkeypatch):
         assert ws.receive_json()["type"] == "light_closed"
 
 
+def test_wake_transition_preserves_only_post_detection_frames(clock, monkeypatch):
+    from app import wake_kws
+
+    monkeypatch.setattr(wake_kws, "recognize", lambda pcm: "wake")
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=transition&standby=1") as board:
+        board.send_json({"type": "monitor"})
+        assert board.receive_json()["light"]
+        expected = []
+        for marker in (1, 2):
+            board.send_json({"type": "watch", "wake_kws": True})
+            assert board.receive_json()["audio"]
+            board.send_bytes(bytes(3200))
+            assert board.receive_json()["type"] == "wake"
+            onset = bytes([marker]) * voice.IN_CHUNK_BYTES
+            live = bytes([marker + 2]) * voice.IN_CHUNK_BYTES
+            board.send_bytes(onset)
+            assert session.audio == expected
+            board.send_json({"type": "resume"})
+            board.send_bytes(live)
+            expected.extend((onset, live))
+            board.send_json({"type": "watch", "wake_kws": True})
+            assert board.receive_json()["audio"]
+            assert session.audio == expected
+        board.send_bytes(bytes(3200))
+        assert board.receive_json()["type"] == "wake"
+        board.send_bytes(b"x" * voice.IN_CHUNK_BYTES)
+        board.send_json({"type": "end"})
+        assert board.receive_json()["type"] == "light_closed"
+        assert session.audio == expected
+
+
+def test_wake_keeps_alternate_fft_phase():
+    watch = voice.voice_watch.Watch(None)
+    watch.task = NS(done=lambda: False)
+    watch.kws = True
+    checks = []
+    for i in range(1, 11):
+        watch.feed(bytes(1600))
+        if watch.updated.is_set():
+            checks.append(i * 50)
+            watch.updated.clear()
+            watch.new_bytes = 0
+    assert checks == [100, 200, 250, 350, 450, 500]
+
+
+def test_wake_transition_bounded_and_reset():
+    async def run():
+        watch = voice.voice_watch.Watch(None)
+        watch.after_wake = bytearray()
+        watch.feed(b"a" * 16000)
+        watch.feed(b"b" * 1600)
+        assert watch.confirmed_audio() == b"a" * 14400 + b"b" * 1600
+        await watch.reset()
+        assert not watch.confirmed_audio()
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("word", ["เจ็บ", "หยุด"])
+def test_listening_stop_without_gemini_reply(clock, monkeypatch, word):
+    monitor = voice.voice_watch
+    monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
+    monkeypatch.setattr(monitor, "load_detector", lambda: None)
+    monkeypatch.setattr(monitor, "recognize", lambda pcm: monitor.classify(word))
+    session = FakeSession([])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=direct&standby=1") as ws:
+        ws.send_json({"type": "begin", "light": True})
+        assert ws.receive_json()["guard_pcm"]
+        data = b"ab" * 8000
+        ws.send_bytes(data[:103])
+        ws.send_bytes(data[103:])
+        assert ws.receive_json() == {"type": "stop_motion"}
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+        assert b"".join(session.audio) == data
+
+
 def test_monitor_without_local_model_never_forwards_audio(clock, monkeypatch):
     monkeypatch.delenv("VOICE_WATCH_MODEL", raising=False)
     session = FakeSession([])

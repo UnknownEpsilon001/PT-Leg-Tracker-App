@@ -11,6 +11,10 @@
 // Touchscreen UI (LVGL) for the CYD: output-only main screen + settings screen.
 
 void uiBegin();  // เริ่มต้นจอ ทัชสกรีน และ LVGL
+void uiMicButton(void (*onTap)());
+void uiMicStatus(int8_t confirmed, bool pending);
+bool uiOtaIdle();
+void uiOtaBusy(bool busy);
 void uiLoop();   // เรียกทุกลูปเพื่อให้ LVGL ทำงาน
 // Main screen is output-only apart from two corner buttons: the gear (settings)
 // and the list (patient data). Run control is on the physical panel buttons.
@@ -117,9 +121,9 @@ void uiSetTargetChanged(void (*cb)(uint16_t));
 //      จะทับการแก้ไขที่ยังค้างอยู่ด้วยค่าสะท้อนกลับที่เก่ากว่าได้ถึง 250 มิลลิวินาที (บวกเวลาไปกลับของสาย UART)
 //      ซึ่งคือการรอรอบเดินทางกลับแบบเดียวกับที่ทำให้ปุ่มปรับค่าเป้าหมายบนหน้าหลักรู้สึกเหมือนกดไม่ติดตอนลิงก์หลุด
 //      (ดู targetStep() ใน ui.cpp) ที่เหลือดูใน ui.cpp
-void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool linkUp);
+void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool linkUp, uint32_t prompt);
 // ปุ่ม -/+ (onSets ส่ง sendSets) และ ตกลง/ยกเลิก (onConfirm ส่ง sendConfirm: true=ตกลง, false=ยกเลิก)
-void uiSetConfirmCallbacks(void (*onSets)(uint16_t), void (*onConfirm)(bool));
+void uiSetConfirmCallbacks(void (*onSets)(uint16_t), void (*onConfirm)(bool, uint16_t));
 
 // Tapped the on-screen jog exit — แตะปุ่มออกจากโหมดขยับเองบนจอ
 void uiSetJogExit(void (*cb)());

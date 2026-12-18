@@ -1,3 +1,5 @@
+#include "../pt-leg-controller/control_poll.h"
+#include "../pt-leg-display/state_clock.h"
 #include "../pt-leg-controller/motion_guard.h"
 #include "../pt-leg-display/network_sync.h"
 #include "../pt-leg-controller/link_age.h"
@@ -10,6 +12,17 @@ struct Settings { std::string wifiSsid, wifiPass, serverUrl, deviceCode; };
 struct Reply { std::string ssid, pass, server, code; };
 
 int main() {
+  for (uint32_t base : {0u, UINT32_MAX - 1500u}) {
+    for (uint32_t dt = 0; dt < 10000; ++dt) {
+      bool timely = ControlPoll::fresh(base + dt, base);
+      assert(timely == (dt <= 5000));
+      for (unsigned mask = 0; mask < 32; ++mask) {
+        bool admitted = ControlPoll::allowStart(mask & 1, mask & 2, !(mask & 4),
+                                                mask & 8, timely, !(mask & 16));
+        assert(admitted == (mask == 0 && timely));
+      }
+    }
+  }
   for (uint32_t timeout : {2001u, 2500u}) {
     LinkAge link;
     assert(!link.seen && !link.connected(0, timeout));
@@ -24,6 +37,38 @@ int main() {
     assert(link.connected(20, timeout));
     assert(!link.connected(timeout, timeout));
   }
+  for (uint32_t base : {0u, UINT32_MAX - 1300u}) {
+    StateClock clock;
+    assert(!clock.fresh(base));
+    for (uint32_t ms = 0; ms <= 4000; ms += 250) {
+      clock.receive(base + ms, true, 0);
+      assert(clock.elapsed(base + ms) == 0); // safe lower
+    }
+    clock.receive(base + 5000, true, 1);
+    assert(clock.elapsed(base + 6000) == 2);
+    clock.receive(base + 6000, true, 2);
+    clock.receive(base + 7750, true, 2); // halted clock, still receiving State
+    assert(clock.elapsed(base + 8000) == 2);
+    assert(clock.fresh(base + 10249));
+    assert(!clock.fresh(base + 10250));
+    clock.receive(base + 11000, true, 0);
+    assert(clock.elapsed(base + 12000) == 0);
+  }
+  PromptId prompt{UINT32_MAX - 100};
+  for (unsigned i = 0; i < 100000; ++i) {
+    uint32_t stale = prompt.value;
+    prompt.advance();
+    assert(prompt.matches(prompt.value) && !prompt.matches(stale) && !prompt.matches(0));
+  }
+  for (auto kind : {RetryKind::Settings, RetryKind::Target, RetryKind::Sets, RetryKind::Decision}) {
+    assert(supersedes(kind, kind));
+    assert(!supersedes(kind, RetryKind::Event));
+    assert(!supersedes(RetryKind::Event, kind));
+  }
+  assert(supersedes(RetryKind::Decision, RetryKind::Sets));
+  assert(!supersedes(RetryKind::Sets, RetryKind::Decision));
+  assert(!supersedes(RetryKind::Target, RetryKind::Settings));
+  assert(!supersedes(RetryKind::Event, RetryKind::Event));
   std::mt19937 rng(126);
   uint32_t t = UINT32_MAX - 2999;
   NetworkSync sync;

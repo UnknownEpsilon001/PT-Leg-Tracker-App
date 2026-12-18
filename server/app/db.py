@@ -6,6 +6,7 @@
 
 import os
 import sqlite3
+import threading
 import uuid
 from contextlib import contextmanager
 
@@ -31,7 +32,8 @@ CREATE TABLE IF NOT EXISTS sessions (
 # Columns added after the first release, so a database created by an older server
 # gains them in place instead of needing to be thrown away.
 # [TH] คอลัมน์ที่เพิ่มหลังรุ่นแรก ฐานข้อมูลที่สร้างจากเซิร์ฟเวอร์รุ่นเก่าจะได้คอลัมน์เหล่านี้เพิ่มเข้าไปเอง ไม่ต้องทิ้งไฟล์
-_ADDED_COLUMNS = {"uid": "TEXT", "fault": "INTEGER NOT NULL DEFAULT 0"}
+_ADDED_COLUMNS = {"uid": "TEXT", "fault": "INTEGER NOT NULL DEFAULT 0",
+                  "pain_before": "INTEGER", "pain_after": "INTEGER"}
 
 # The controller numbers every session it runs (uid), and sends that number with
 # the live started event and again with the SD-card row it uploads later. One
@@ -51,6 +53,7 @@ _UID_INDEX = (
 # [TH] ไฟล์ฐานข้อมูลที่โปรเซสนี้ปรับโครงสร้างให้ล่าสุดแล้ว ตรวจครั้งเดียวต่อไฟล์ ไม่ใช่ทุกคำสั่ง
 #      เพราะสัญญาณชีพมาทุกไม่กี่วินาทีต่ออุปกรณ์ ใช้พาธเป็นคีย์เพราะชุดทดสอบชี้ PTLT_DB ไปที่ไฟล์ใหม่ทุกครั้ง
 _ready: set[str] = set()
+_schema_lock = threading.Lock()
 
 
 # Pain a patient reported to the voice assistant, for the therapist to see.
@@ -72,11 +75,17 @@ CREATE TABLE IF NOT EXISTS pain_reports (
 def _ensure_schema(conn: sqlite3.Connection) -> None:
     conn.execute(_SCHEMA)
     conn.execute(_PAIN_SCHEMA)
+    conn.execute(
+        "CREATE TABLE IF NOT EXISTS pending_stops ("
+        "device_id TEXT PRIMARY KEY, command_id TEXT NOT NULL, queued_at REAL NOT NULL)"
+    )
     have = {r["name"] for r in conn.execute("PRAGMA table_info(sessions)")}
     for name, decl in _ADDED_COLUMNS.items():
         if name not in have:
             conn.execute(f"ALTER TABLE sessions ADD COLUMN {name} {decl}")
     conn.execute(_UID_INDEX)
+    conn.execute("CREATE INDEX IF NOT EXISTS session_progress ON sessions(device_id, started_at)")
+    conn.execute("CREATE INDEX IF NOT EXISTS pain_progress ON pain_reports(device_id, reported_at)")
 
 
 @contextmanager
@@ -86,12 +95,36 @@ def _db():
     conn.row_factory = sqlite3.Row
     try:
         with conn:
-            if path not in _ready:
-                _ensure_schema(conn)
-                _ready.add(path)
+            with _schema_lock:
+                if path not in _ready:
+                    conn.execute("BEGIN IMMEDIATE")
+                    _ensure_schema(conn)
+                    conn.commit()
+                    _ready.add(path)
             yield conn
     finally:
         conn.close()
+
+
+def save_stop(device_id: str, command_id: str, queued_at: float) -> None:
+    # Only STOP may survive a restart. Never persist a queued START or target.
+    with _db() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO pending_stops VALUES (?, ?, ?)",
+            (device_id, command_id, queued_at),
+        )
+
+
+def load_stops(now: float, ttl: float) -> list[sqlite3.Row]:
+    with _db() as conn:
+        conn.execute("DELETE FROM pending_stops WHERE queued_at < ? OR queued_at > ?", (now - ttl, now))
+        return conn.execute("SELECT * FROM pending_stops").fetchall()
+
+
+def forget_stop(device_id: str, command_id: str) -> None:
+    with _db() as conn:
+        conn.execute("DELETE FROM pending_stops WHERE device_id = ? AND command_id = ?",
+                     (device_id, command_id))
 
 
 def create_session(
@@ -170,19 +203,23 @@ def record_device_session(
                 "UPDATE sessions SET ended_at = ?, duration_sec = ?, reps = ? WHERE id = ?",
                 (ended_at, duration_sec, reps, row["id"]),
             )
+        # A retry without a fault flag must not erase a previously reported fault.
         conn.execute(
-            "UPDATE sessions SET fault = ?, patient_code = COALESCE(patient_code, ?)"
+            "UPDATE sessions SET fault = MAX(fault, ?), patient_code = COALESCE(patient_code, ?)"
             " WHERE id = ?",
             (int(fault), patient_code, row["id"]),
         )
         return row["id"]
 
 
-def close_session(session_id: str, ended_at: str, duration_sec: int, reps: int) -> None:
+def close_session(
+    session_id: str, ended_at: str, duration_sec: int, reps: int, *, uid: str | None = None
+) -> None:
     with _db() as conn:
         conn.execute(
-            "UPDATE sessions SET ended_at = ?, duration_sec = ?, reps = ? WHERE id = ?",
-            (ended_at, duration_sec, reps, session_id),
+            "UPDATE sessions SET ended_at = ?, duration_sec = ?, reps = ?,"
+            " uid = COALESCE(uid, ?) WHERE id = ?",
+            (ended_at, duration_sec, reps, uid, session_id),
         )
 
 
@@ -208,10 +245,43 @@ def claim_session(session_id: str, patient_code: str) -> bool:
     # [TH] ผูกเซสชันกับรหัสผู้ป่วย (แอปเรียกเพื่อระบุว่าเซสชันนี้เป็นของใคร)
     with _db() as conn:
         cur = conn.execute(
-            "UPDATE sessions SET patient_code = ? WHERE id = ?",
-            (patient_code, session_id),
+            "UPDATE sessions SET patient_code = ? WHERE id = ? AND (pain_before IS NULL OR patient_code = ?)",
+            (patient_code, session_id, patient_code),
         )
         return cur.rowcount == 1
+
+
+def claim_with_scores(session_id, patient, device, before, after):
+    # Retrying after a lost response is safe. A second phone cannot replace the pair.
+    with _db() as conn:
+        return conn.execute(
+            """UPDATE sessions SET patient_code=?, pain_before=?, pain_after=?
+               WHERE id=? AND device_id=? AND ended_at IS NOT NULL
+               AND (patient_code IS NULL OR patient_code=?)
+               AND (pain_before IS NULL OR (pain_before=? AND pain_after=?))""",
+            (patient, before, after, session_id, device, patient, before, after),
+        ).rowcount == 1
+
+
+def progress(device, start, split, end):
+    # One SQLite snapshot. Only aggregate values leave the server for the AI.
+    with _db() as conn:
+        conn.execute("BEGIN")
+        def period(lo, hi):
+            stats = conn.execute("""
+                SELECT count(*) AS sessions, count(DISTINCT date(started_at,'+7 hours')) AS activeDays,
+                       coalesce(sum(reps),0) AS reps, coalesce(sum(duration_sec),0) AS seconds,
+                       coalesce(sum(fault),0) AS faultSessions, count(pain_before) AS appPairs,
+                       round(avg(pain_before),1) AS avgBefore, round(avg(pain_after),1) AS avgAfter
+                FROM sessions WHERE device_id=? AND ended_at IS NOT NULL
+                AND started_at>=? AND started_at<?""", (device, lo, hi)).fetchone()
+            voice = conn.execute("""
+                SELECT count(*) AS voiceReports, count(level) AS voiceScores,
+                       round(avg(level),1) AS avgVoiceScore
+                FROM pain_reports WHERE device_id=? AND reported_at>=? AND reported_at<?""",
+                (device, lo, hi)).fetchone()
+            return {**stats, **voice}
+        return period(split, end), period(start, split)
 
 
 def insert_pain_report(

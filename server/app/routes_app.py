@@ -4,16 +4,26 @@
      ดึงประวัติตามรหัสผู้ป่วย และผูกเซสชันกับผู้ป่วย (/claim) ; ชนสถานะจะได้ HTTP 409
 """
 
+import os
+import secrets
 from fastapi import APIRouter, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from .service import ConflictError
+from . import db
 
 router = APIRouter(prefix="/api/sessions")
 
 
+class Scores(BaseModel):
+    deviceId: str = Field(min_length=1, max_length=128)
+    before: int = Field(strict=True, ge=0, le=10)
+    after: int = Field(strict=True, ge=0, le=10)
+
+
 class ClaimBody(BaseModel):
     patientCode: str
+    scores: Scores | None = None
 
 
 class StartBody(BaseModel):
@@ -69,10 +79,10 @@ def set_timings(body: TimingsBody, request: Request, deviceId: str = "default"):
 @router.post("/stop", status_code=202)
 def stop(request: Request, deviceId: str = "default"):
     try:
-        request.app.state.service.queue_stop(deviceId)
+        session_id = request.app.state.service.queue_stop(deviceId)
     except ConflictError as exc:
         raise HTTPException(status_code=409, detail=str(exc))
-    return {"queued": True}
+    return {"queued": True, "sessionId": session_id}
 
 
 @router.get("/current")
@@ -87,6 +97,16 @@ def list_sessions(patientCode: str, request: Request):
 
 @router.post("/{session_id}/claim")
 def claim(session_id: str, body: ClaimBody, request: Request):
+    if body.scores is not None:
+        token = os.getenv("API_TOKEN", "")
+        if not token or not secrets.compare_digest(request.headers.get("authorization", "").encode(),
+                                                   ("Bearer " + token).encode()):
+            raise HTTPException(401, "token required")
+        s = body.scores
+        if not body.patientCode.strip() or not db.claim_with_scores(
+                session_id, body.patientCode, s.deviceId, s.before, s.after):
+            raise HTTPException(409, "session not available for feedback")
+        return {"ok": True, "scoresSaved": True}
     if not request.app.state.service.claim(session_id, body.patientCode):
         raise HTTPException(status_code=404, detail="unknown session")
     return {"ok": True}

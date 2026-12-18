@@ -126,8 +126,11 @@ export async function setTimings(
   })
 }
 
-export async function queueStop(serverUrl: string, deviceCode: string): Promise<void> {
-  await control(serverUrl, deviceCode, '/api/sessions/stop', 'idle', { method: 'POST' })
+export async function queueStop(serverUrl: string, deviceCode: string): Promise<string | undefined> {
+  const result = (await control(serverUrl, deviceCode, '/api/sessions/stop', 'idle', {
+    method: 'POST',
+  })) as { sessionId?: unknown } | null
+  return typeof result?.sessionId === 'string' ? result.sessionId : undefined
 }
 
 export async function getCurrent(serverUrl: string, deviceCode: string): Promise<CurrentSession> {
@@ -140,6 +143,7 @@ export async function getCurrent(serverUrl: string, deviceCode: string): Promise
   return {
     sessionId: typeof d.sessionId === 'string' ? d.sessionId : null,
     state: d.state,
+    ...(d.stopPending === true ? { stopPending: true } : {}),
     elapsedSec: typeof d.elapsedSec === 'number' ? d.elapsedSec : 0,
     reps: typeof d.reps === 'number' ? d.reps : 0,
     deviceOnline: d.deviceOnline === true,
@@ -147,20 +151,32 @@ export async function getCurrent(serverUrl: string, deviceCode: string): Promise
   }
 }
 
+export interface SessionScores {
+  deviceId: string
+  before: number
+  after: number
+}
+
 export async function claimSession(
   serverUrl: string,
   sessionId: string,
   patientCode: string,
+  scores?: SessionScores,
 ): Promise<void> {
-  await request(
+  if (scores && !serverUrl.startsWith('https://')) throw new DeviceError('unreachable')
+  const reply = await request(
     `${base(serverUrl)}/api/sessions/${encodeURIComponent(sessionId)}/claim`,
     'unreachable',
     {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ patientCode }),
+      body: JSON.stringify({ patientCode, scores }),
+      ...(scores ? { redirect: 'error' as const } : {}),
     },
   )
+  // Older servers accepted claims but silently discarded extra fields.
+  if (scores && (reply as { scoresSaved?: boolean } | null)?.scoresSaved !== true)
+    throw new DeviceError('unreachable')
 }
 
 // Pain the patient reported to the voice assistant on this machine, newest

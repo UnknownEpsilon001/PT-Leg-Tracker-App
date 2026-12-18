@@ -136,6 +136,13 @@ describe('queueStart with a target', () => {
 })
 
 describe('queueStop', () => {
+  it('gets the current session ID from STOP without waiting for a status request', async () => {
+    const fetch = mockFetchOnce(jsonRes(202, { queued: true, sessionId: 'active' }))
+    await expect(queueStop('http://srv', 'D1')).resolves.toBe('active')
+    expect(fetch).toHaveBeenCalledTimes(1)
+    expect(fetch.mock.calls[0]?.[0]).toContain('/api/sessions/stop')
+  })
+
   it('POSTs to /api/sessions/stop and resolves on 202', async () => {
     const fn = mockFetchOnce(jsonRes(202, { queued: true }))
     await expect(queueStop('http://srv/', 'D1')).resolves.toBeUndefined()
@@ -151,6 +158,11 @@ describe('queueStop', () => {
 })
 
 describe('getCurrent', () => {
+  it('surfaces an outstanding stop even if the row is idle', async () => {
+    mockFetchOnce(jsonRes(200, { state: 'idle', stopPending: true }))
+    expect((await getCurrent('http://srv', 'D1')).stopPending).toBe(true)
+  })
+
   it('parses a running view', async () => {
     mockFetchOnce(
       jsonRes(200, {

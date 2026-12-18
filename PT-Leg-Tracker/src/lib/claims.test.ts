@@ -22,6 +22,20 @@ beforeEach(() => store.clear())
 afterEach(() => vi.unstubAllGlobals())
 
 describe('claims queue', () => {
+  it('pins feedback to its server and retries until acknowledged without losing concurrent saves', async () => {
+    const scores = { deviceId: 'D1', before: 5, after: 0 }
+    await queueClaim('s', 'P', 'https://one/', scores)
+    const fn = vi.fn(async () => res(200))
+    vi.stubGlobal('fetch', fn)
+    await flushClaims('https://two')
+    expect(fn).not.toHaveBeenCalled()
+    expect(await flushClaims('https://one')).toBe(false)
+    expect(pending()[0].scores).toEqual(scores)
+    fn.mockResolvedValue({ ...res(200), json: async () => ({ scoresSaved: true }) })
+    await Promise.all([flushClaims('https://one'), queueClaim('next', 'P')])
+    expect(pending()).toEqual([{ sessionId: 'next', patientCode: 'P' }])
+  })
+
   it('queues each session once', async () => {
     await queueClaim('s1', 'P001')
     await queueClaim('s1', 'P001')

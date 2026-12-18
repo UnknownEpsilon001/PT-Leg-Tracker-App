@@ -4,6 +4,37 @@
 #include <math.h>
 #include <atomic>
 
+// A partial raw read means the I2S read loop stopped making progress.
+// During a cycle the stop-word monitor must never silently lose this input.
+struct MonitorHealth {
+  static bool needsMic(bool model, bool moving, bool serverAudio) {
+    return model || moving || serverAudio;
+  }
+  static bool fault(bool active, size_t received, size_t expected) {
+    return active && received != expected;
+  }
+};
+
+// Only the voice task owns this handshake. Keep its clock independent
+// of watchAt, which is refreshed continuously while the motor is active.
+struct WatchHandshake {
+  bool waiting = false;
+  bool failed = false;
+  uint32_t sentAt = 0;
+  void begin(uint32_t now) { waiting = true; failed = false; sentAt = now; }
+  void sent(bool ok) { if (!ok) failed = true; }
+  void ready() { waiting = false; }
+  bool resume(bool ok) {
+    sent(ok);
+    if (failed) return false;
+    waiting = false;
+    return true;
+  }
+  bool expired(uint32_t now, uint32_t timeout) const {
+    return failed || (waiting && now - sentAt >= timeout);
+  }
+};
+
 // One short bell at the reply sample rate. The player owns the PCM buffer.
 // The voice task only requests or cancels it, and never stops mic capture.
 class WakeDing {
@@ -29,21 +60,41 @@ class WakeDing {
   std::atomic<int> remaining{0};
 };
 
-// Crossfade over 10 ms at 16 kHz. Closed stays at 25% rather than
-// completely losing syllables that fall below the adaptive threshold.
+// 100 Hz Butterworth high-pass at 16 kHz. Only the AI uplink uses it,
+// after the local stop detector. Preserve state across packet boundaries.
+class VoiceRumbleFilter {
+ public:
+  void reset() { a = b = 0; }
+  void apply(int16_t* pcm, size_t count) {
+    for (size_t i = 0; i < count; ++i) {
+      float x = pcm[i] * 0.9726139f;
+      float y = x + a;
+      a = b - 2.f * x + 1.9444777f * y;
+      b = x - 0.9459779f * y;
+      pcm[i] = int16_t(fmaxf(-32768.f, fminf(32767.f, y)));
+    }
+  }
+ private:
+  float a = 0, b = 0;
+};
+
+// Keep quiet syllables at 25% across short pauses, 12.5% after 400 ms.
 class SpeechEnvelope {
  public:
-  void reset() { gain = 640; }
+  void reset() { gain = 640; quiet = 0; }
   void apply(int16_t* pcm, size_t count, bool speech) {
-    int target = speech ? 640 : 160;
+    if (speech) quiet = 0;
     for (size_t i = 0; i < count; ++i) {
-      if (gain < target) gain += 3;
-      else if (gain > target) gain -= 3;
+      if (!speech && quiet < 6401) ++quiet;
+      int target = speech ? 640 : quiet > 6400 ? 80 : 160;
+      if (gain < target) gain += target - gain < 3 ? target - gain : 3;
+      else if (gain > target) gain -= gain - target < 3 ? gain - target : 3;
       pcm[i] = int32_t(pcm[i]) * gain / 640;
     }
   }
  private:
   int gain = 640;
+  unsigned quiet = 0;
 };
 
 // Fixed lookahead: release one frame per input after filling the ring.
@@ -105,6 +156,10 @@ class PlaybackTiming {
   static constexpr uint32_t ConversationIdleMs = 300000;
   static bool conversationExpired(uint32_t now, uint32_t activity, uint32_t words) {
     return now - activity >= ConversationIdleMs && now - words >= ConversationIdleMs;
+  }
+  // A dry buffer during a Wi-Fi stall is still part of the current turn.
+  static bool muteUntilBoundary(bool muted, bool listening, bool ended) {
+    return listening && (muted || !ended);
   }
   static bool speaking(uint32_t now, uint32_t played, bool ended) {
     return played && now - played < (ended ? 300u : 850u);

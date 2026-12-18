@@ -6,8 +6,54 @@
 #include <vector>
 #include <string>
 #include "../pt-leg-display/caption_page.h"
+#include "../pt-leg-display/mic_toggle.h"
 
 int main() {
+  assert(!MonitorHealth::needsMic(false, false, false));
+  assert(MonitorHealth::needsMic(false, false, true));
+  assert(MonitorHealth::needsMic(false, true, false));
+  assert(MonitorHealth::needsMic(true, false, false));
+  for (uint32_t i = 0; i < 10000; ++i) {
+    const uint32_t now = UINT32_MAX - i;
+    MicToggle mic;
+    assert(!mic.tap(now));
+    mic.report(0);
+    assert(mic.tap(now) && mic.pending == 1);
+    mic.report(0);
+    assert(!mic.tap(now + 1) && !mic.retry(now + 349, true));
+    assert(mic.retry(now + 350, true) && mic.pending == 1);
+    mic.report(1);
+    assert(mic.pending == -1 && !mic.retry(now + 700, true));
+    assert(mic.tap(now + 800) && mic.pending == 0);
+    assert(!mic.retry(now + 1200, false));
+    assert(!mic.retry(now + 1300, true) && mic.confirmed < 0);
+    mic.report(1);
+    assert(mic.tap(now + 1400));
+    assert(!mic.retry(now + 3400, true) && mic.pending < 0);
+    WatchHandshake link;
+    link.begin(now);
+    for (uint32_t dt = 2000; dt < 10000; dt += 2000) {
+      link.sent(true);  // keeps must not extend the handshake deadline
+      assert(!link.expired(now + dt, 10000));
+    }
+    assert(link.expired(now + 10000, 10000));
+    link.begin(now);
+    link.ready();
+    assert(!link.expired(now + 300000, 10000));
+    assert(!link.resume(false));
+    link.ready();  // a late ready cannot clear a failed send
+    assert(link.expired(now, 10000));
+    assert(!link.resume(true));
+    link.begin(now);
+    assert(link.resume(true));  // local wake before server model finishes loading
+    assert(!link.expired(now + 300000, 10000));
+    link.sent(false);
+    assert(link.expired(now, 10000));
+  }
+  for (size_t n = 0; n <= 160; ++n) {
+    assert(!MonitorHealth::fault(false, n, 160));
+    assert(MonitorHealth::fault(true, n, 160) == (n < 160));
+  }
   BootAnnouncement boot, muted, fault, late;
   for (int i = 0; i < 10000; ++i) assert(!boot.take(false, true, true));
   assert(boot.take(true, true, true));
@@ -78,6 +124,14 @@ int main() {
   received.clear();
   while (pair.take(out) && out.ai) received += out.text;
   assert(received == expected && !strcmp(out.text, "ใหม่"));
+  assert(captionBreak(0, 6, 6) == 0);
+  assert(captionBreak(6, 15, 21) == 15);
+  assert(captionBreak(6, 15, 15) == 6);
+  assert(captionCluster("น้ำเย็น") == strlen("น้ำ"));
+  assert(PlaybackTiming::muteUntilBoundary(false, true, false));
+  assert(PlaybackTiming::muteUntilBoundary(true, true, true));
+  assert(!PlaybackTiming::muteUntilBoundary(false, true, true));
+  assert(!PlaybackTiming::muteUntilBoundary(false, false, false));
   auto width = [](const char*, size_t) { return 8; };
   char page[768];
   assert(captionPage("กิ่น", page, sizeof page, 8, 1, width) == strlen("กิ่"));
@@ -155,6 +209,27 @@ int main() {
   for (auto& val : pcm) val = -640;
   env.apply(pcm, 800, true);
   assert(pcm[0] == -163 && pcm[159] == -640 && pcm[799] == -640);
+  for (int frame = 0; frame < 10; ++frame) {
+    for (auto& val : pcm) val = 640;
+    env.apply(pcm, 800, false);
+  }
+  assert(pcm[799] == 80);
+  auto ratio = [&](int hz) {
+    VoiceRumbleFilter filter;
+    double before = 0, after = 0;
+    for (int frame = 0; frame < 20; ++frame) {
+      for (int n = 0; n < 800; ++n) {
+        pcm[n] = int16_t(8000 * sin(6.283185307 * hz * (frame * 800 + n) / 16000));
+        if (frame) before += pcm[n] * pcm[n];
+      }
+      filter.apply(pcm, 800);
+      if (frame) for (auto val : pcm) after += val * val;
+    }
+    return sqrt(after / before);
+  };
+  printf("AI filter dB 50Hz %.2f, 100Hz %.2f, 300Hz %.2f, 1kHz %.2f\n",
+         20*log10(ratio(50)),20*log10(ratio(100)),20*log10(ratio(300)),20*log10(ratio(1000)));
+  assert(ratio(50) < .25 && ratio(300) > .99 && ratio(1000) > .99);
   PlaybackTiming t;
   for (uint32_t at : {0u, 50000u, 0xfffffff0u}) {
     assert(!t.conversationExpired(at + 299999, at, at));

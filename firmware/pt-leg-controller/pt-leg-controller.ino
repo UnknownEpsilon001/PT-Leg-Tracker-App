@@ -43,6 +43,7 @@
 #include "link.h"
 #include "rtc.h"
 #include "voice.h"
+#include "ota_agent.h"
 #include <time.h>
 #include <sys/time.h>
 #include <esp_sntp.h>
@@ -590,6 +591,7 @@ static void onLinkSets(uint16_t reps) { gSession.setPendingTarget(millis(), reps
 //      ดู link.cpp) ยกเลิกกลับสถานะว่าง ทั้งสองกรณีไม่มีผลเลยถ้าไม่ได้อยู่สถานะรอยืนยัน
 //      ข้อความยืนยันที่หลงมาหรือมาช้าจึงไม่มีทางเปลี่ยนเป้าหมายหรือเริ่มรอบที่กำลังทำงานอยู่ได้
 static void onLinkConfirm(bool ok) {
+  if (DeviceOta::locked()) return;
   uint32_t now = millis();
   if (ok && !motionGuard.locked()) gSession.confirmStart(now);
   else gSession.cancelConfirm(now);
@@ -638,6 +640,7 @@ static void voiceStart(uint32_t now, bool linkUp) {
   } else if (gSession.running() || gSession.confirming()) {
     Serial.println("voice: start ignored, a session or confirm is already up");
   } else {
+    gLink.beginPrompt();
     gSession.requestStart(now);
     gAutoConfirmAt = gAiDirect ? now + AI_COUNTDOWN_MS : 0;
     Serial.printf("voice: confirm opened%s\n", gAiDirect ? ", auto-start in 5 s" : "");
@@ -789,6 +792,7 @@ void setup() {
   buttonsBegin();
   panelLampsBegin();  // lamps dark before anything can drive them — ให้หลอดดับไว้ก่อนที่อะไรจะมาสั่งได้
   Serial.begin(115200);
+  DeviceOta::begin(gLink);
   // The IDF logger is silenced for every tag, and this is a safety measure rather
   // than a tidiness one. A station that cannot associate makes the WiFi driver
   // print "sta is connecting, return error" on every retry — measured at ~1500
@@ -864,6 +868,7 @@ void setup() {
   gLink.onJogExit = onLinkJogExit;
   gLink.onTime = onLinkTime;
   gLink.onUpload = onLinkUpload;
+  gLink.onMute = voiceSetMuted;
   Serial.println("[BOOT] display UART ready");
   // Publish the real idle state before the wake models load.
   gLink.sendState({gSession.running(), (int)gSession.phase(), 0, gSession.reps(),
@@ -917,6 +922,37 @@ void loop() {
 #endif
   eventsTick(now);
   buttonsPoll(now);
+  // Entered only from a parked idle state, or during probation at boot.
+  // Continue exchanging state and consuming edges. Never replay a START.
+  if (DeviceOta::locked() && gSession.phase() == Phase::Idle && !gJogMode) {
+    actuatorOff();
+    actuatorTick(now);
+    gLink.poll();
+    bool pressed = buttonStartPressed();
+    pressed |= buttonStopPressed();
+    bool command = netPollReady() && netPollCommand().length();
+    static uint32_t stateAt = 0;
+    if (now - stateAt >= 250) {
+      stateAt = now;
+      LinkState st{false, (int)Phase::Idle, 0, gSession.reps(), gSession.target(),
+                   netWifiUp(), netServerUp(), false, clockNow(), 0, voiceStatus()};
+      st.micMuted = voiceMuteStatus();
+      gLink.sendState(st);
+    }
+    static uint32_t hbAt = 0;
+    if (now - hbAt >= 1000) {
+      hbAt = now;
+      netHeartbeat("idle", 0, gSession.reps(), gSession.target(), "updating");
+    }
+    LinkVoice voice = voiceStatus();
+    DeviceOta::tick(gLink, gSettings, !pressed && !command && !buttonStartHeld() &&
+        !buttonStopHeld() && !netStopPending() && !gPendingSettings && netControlUp() &&
+        (voice == LinkVoice::Idle || voice == LinkVoice::LightSleep),
+        actuatorState() == ACT_OFF && !actuatorUnavailable() && voiceMuteStatus() >= 0 &&
+        (!DeviceOta::trial() || netControlUp()));
+    delay(5);
+    return;
+  }
 #if LOOP_DEBUG
   LD_END(btn, dSeg_btn);
 #endif
@@ -956,11 +992,16 @@ void loop() {
   bool displayLost = gLink.hasReceived() && !gLink.connectedWithin(2001);
   bool lost = motionGuard.lostLink(cycleActive, netWifiConnection(), netControlUp(), displayLost);
   bool voiceStop = voiceTakeStop();
-  bool stopPriority = driveTrip || lost || voiceStop;
+  bool pressStop = buttonStopPressed();
+  bool cycleStop = netStopPending() || (pressStop && cycleActive);
+  bool stopPriority = driveTrip || lost || voiceStop || cycleStop;
   if (lost || voiceStop) {
     if (!motionGuard.locked())
       Serial.println(voiceStop ? "[STOP] voice or monitor fault" : "[STOP] connection lost");
     motionGuard.stop(gSession, now);
+    gAutoConfirmAt = 0;
+  } else if (cycleStop) {
+    MotionGuard::stopCycle(gSession, now);
     gAutoConfirmAt = 0;
   }
   gSession.tick(now);
@@ -976,7 +1017,6 @@ void loop() {
   // [TH] ปุ่มหน้าปัด: START เริ่มรอบ STOP จบรอบ และถ้าเครื่องว่างอยู่แล้ว STOP จะล้างจำนวนครั้ง
   //      อ่านทั้งสองก่อน เพราะการอ่านจะล้างขอบทิ้ง โหมดดีบักต้องเห็นค่าชุดเดียวกับที่ลูปใช้
   bool pressStart = buttonStartPressed();
-  bool pressStop = buttonStopPressed();
   // Jog mode owns the motor and both buttons while it is on, but only those: the
   // rest of the loop runs untouched. An early return here starved the heartbeat
   // and the state message, and the display's 2.5 s link watchdog then reported no
@@ -1026,6 +1066,7 @@ void loop() {
       Serial.println("[STOP] panel start blocked");
     } else if (pressStart && gSession.confirming()) gSession.confirmStart(now);
     else if (pressStart && linkUp) {
+      gLink.beginPrompt();
       gSession.requestStart(now);
     } else if (pressStart) gSession.start(now);
     // STOP while the confirm screen is up cancels it without touching the rep
@@ -1049,7 +1090,7 @@ void loop() {
     if (!linkUp) gAiDirect = false;
     // Direct mode switched off on the display: an armed countdown goes with it.
     // [TH] ปิดโหมดทำงานทันทีบนจอแล้ว การนับถอยหลังที่ตั้งไว้ต้องถูกยกเลิกด้วย
-    if (!gAiDirect && gAutoConfirmAt) {
+    if ((!gAiDirect || voiceMuteRequested()) && gAutoConfirmAt) {
       gAutoConfirmAt = 0;
       Serial.println("voice: direct mode off, countdown cancelled");
     }
@@ -1327,7 +1368,7 @@ void loop() {
     if (cmd.length())
       Serial.printf("[CMD] %s from server, phase %s\n", cmd.c_str(), phaseName(gSession.phase()));
     if ((cmd == "start" || cmd == "voice_start") &&
-        (motionGuard.locked() || gSession.faulted() || pressStop || buttonStopHeld() ||
+        (DeviceOta::blockStart() || motionGuard.locked() || gSession.faulted() || pressStop || buttonStopHeld() ||
          stopPriority || displayLost || jogActive)) {
       Serial.println("[STOP] remote start blocked");
     } else if (cmd == "start" && buttonStartStuck()) {
@@ -1358,9 +1399,11 @@ void loop() {
       gSession.start(now);
       if (startEligible && wantTarget >= 0) gSession.setSessionTarget((uint16_t)wantTarget);
     } else if (cmd == "stop") {
-      if (!gSession.faulted()) gSession.requestStop(now);
+      // Also catch STOP received after the pre-tick check.
+      MotionGuard::stopCycle(gSession, now);
+      gAutoConfirmAt = 0;
     } else if (cmd == "voice_start") {
-      voiceStart(now, linkUp);
+      if (!voiceMuteRequested()) voiceStart(now, linkUp);
     }
   }
   // [TH] ส่งสัญญาณชีพถี่ขึ้นตอนทำงาน (ทุก 1 วิ) และห่างตอนว่าง (ทุก 5 วิ)
@@ -1372,11 +1415,11 @@ void loop() {
 #endif
     // The same checks voiceStart() refuses on, so the AI can say why up front.
     // [TH] เงื่อนไขเดียวกับที่ voiceStart() ปฏิเสธ เพื่อให้ AI บอกเหตุผลได้ทันที
-    const char* startBlock = buttonStartStuck() ? "start_stuck"
-                             : !linkUp           ? "no_display"
+    const char* startBlock = DeviceOta::blockStart() ? "updating"
                              : gSession.faulted() ? "fault"
                              : motionGuard.locked() ? "panel_required"
-                                                  : "";
+                             : buttonStartStuck() ? "start_stuck"
+                             : !linkUp ? "no_display" : "";
     netHeartbeat(gSession.running() ? "running" : "idle", gSession.elapsedSec(now),
                  gSession.reps(), gSession.target(), startBlock);
 #if LOOP_DEBUG
@@ -1494,6 +1537,12 @@ void loop() {
   static LinkVoice sentVoice = LinkVoice::Idle;
   static Phase sentPhase = Phase::Idle;
   LinkVoice currentVoice = voiceStatus();
+  DeviceOta::tick(gLink, gSettings,
+      gSession.phase() == Phase::Idle && !gJogMode && !jogActive && !motionGuard.locked() &&
+      !buttonStartHeld() && !buttonStopHeld() && !stopPriority && !pressStart && !pressStop &&
+      !gPendingSettings && !gUploadPending && !netStopPending() && linkUp && netControlUp() &&
+      (currentVoice == LinkVoice::Idle || currentVoice == LinkVoice::LightSleep),
+      actuatorState() == ACT_OFF && !actuatorUnavailable() && voiceMuteStatus() >= 0);
   bool changed = currentVoice != sentVoice || gSession.phase() != sentPhase;
   if (now - lastState >= 250 || (changed && now - lastState >= 125)) {  // [TH] ส่งสถานะให้จอ ~4 ครั้งต่อวินาที
     lastState = now;
@@ -1505,6 +1554,8 @@ void loop() {
 #if LOOP_DEBUG
     LD_START(st);
 #endif
+    if (gSession.confirming()) st.prompt = gLink.promptId();
+    st.micMuted = voiceMuteStatus();
     gLink.sendState(st);
 #if LOOP_DEBUG
     LD_END(st, dSeg_state);

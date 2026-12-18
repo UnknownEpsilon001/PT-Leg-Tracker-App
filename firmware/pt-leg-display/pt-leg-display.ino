@@ -31,6 +31,10 @@
 
 #include "ui.h"
 #include "link.h"
+#include "state_clock.h"
+#include "ota_agent.h"
+#include <time.h>
+#include <sys/time.h>
 #include "session.h"   // Phase enum for uiUpdateMain — ใช้ enum Phase
 #include "settings.h"  // DeviceSettings cached from the controller — เก็บค่าตั้งค่าที่คอนโทรลเลอร์ส่งมา
 #include "store.h"     // patient roster on the SD card — ทะเบียนคนไข้บนการ์ด SD
@@ -63,7 +67,6 @@ Link gLink;  // ลิงก์ UART ไปยังคอนโทรลเล�
 static bool uiRunning = false;
 static Phase uiPhase = Phase::Idle;
 static bool uiJog = false;  // controller's panel jog mode — โหมดขยับเองที่หน้าปัด
-static uint32_t uiElapsed = 0;
 static uint16_t uiReps = 0;
 static uint16_t uiTarget = 0;
 static bool uiWifi = false, uiServer = false;
@@ -86,7 +89,10 @@ static bool mainDirty = true;
 //      กลายเป็นปิดเสียงตั้งแต่ต้น จากบรรทัดที่ไม่ได้พูดถึงเสียงเลย
 static DeviceSettings gLast = {"", "", "", "default", 8, 4, 4, 10, 10, 10, true};
 static bool gSettingsKnown = false;
+#include "mic_toggle.h"
+static MicToggle micToggle;
 static bool gLinkUp = false;
+static StateClock stateClock;
 
 // Did the card hold a readable settings file at boot? Decides which way the
 // first reconciliation runs: card wins if it did, controller wins if it did not.
@@ -310,64 +316,13 @@ static void onLinkDone(const LinkDone& d) {
   // The controller plays the session cue locally, even if this message is retried.
 }
 
-// When the last accepted state frame landed. The seconds shown on screen are
-// counted locally from it, so a run of rejected frames does not freeze the
-// clock — see uiElapsedNow().
-// [TH] เวลาที่ได้รับสถานะที่ผ่านการตรวจสอบล่าสุด วินาทีที่แสดงบนจอนับต่อเองจากจุดนี้
-//      ช่วงที่ข้อความถูกปฏิเสธติดกันหลายครั้งนาฬิกาบนจอจึงไม่ค้าง ดู uiElapsedNow()
-static uint32_t uiElapsedRxMs = 0;
-// The controller reports running with a clock that does not advance in two
-// states: the safe-lower recovery that precedes a start out of a latched fault
-// (which is not a session and has no elapsed time of its own), and a latched
-// FAULT, where the value is frozen at what it was when the fault hit. Counting
-// locally through either produces a screen that climbs, gets snapped back by the
-// next frame, and climbs again — 0-1-0-1-0-1-2-0... So the local clock is only
-// allowed to run while the controller's own is seen to move.
-// [TH] มีสองสถานะที่คอนโทรลเลอร์รายงานว่ากำลังทำงานแต่เวลาไม่เดิน
-//      อย่างแรกคือช่วงลดขาเพื่อกู้สถานการณ์ก่อนเริ่มรอบจากสถานะผิดพลาดที่ค้างอยู่
-//      ซึ่งไม่ใช่รอบการทำงานจึงไม่มีเวลาของตัวเอง อย่างที่สองคือสถานะผิดพลาดที่ค้างอยู่
-//      ซึ่งค่าเวลาถูกแช่ไว้ที่ค่าตอนเกิดเหตุ
-//      ถ้านับต่อเองในสองสถานะนี้ จอจะไต่ขึ้นแล้วถูกดึงกลับด้วยข้อความถัดไป แล้วไต่ใหม่
-//      กลายเป็น 0-1-0-1-0-1-2-0... จึงให้นาฬิกาบนจอเดินได้เฉพาะตอนที่เห็นว่าเวลาฝั่งคอนโทรลเลอร์เดินจริง
-static bool uiElapsedMoving = false;
-
 static void onLinkState(const LinkState& s) {
+  micToggle.report(s.micMuted);
+  static uint32_t previousPrompt = 0;
+  mainDirty |= previousPrompt != s.prompt;
+  previousPrompt = s.prompt;
   uiSetAiCountdown(s.countdown);  // drawn by the confirm screen — หน้ายืนยันเป็นคนวาด
-  // Resync the local clock only when the controller has really diverged.
-  //
-  // The wire carries whole seconds, truncated: a frame reading 3 can arrive when
-  // the true elapsed is 3.9, so a clock started from it runs up to a second
-  // behind and the next frame drags it forward again. Snapping on every frame
-  // makes that visible as a stall followed by a skip — 1-2-3, pause, 4-5. Inside
-  // one second the local count is as accurate as the message, so it keeps its
-  // own phase; a gap of 2 s or more is a real divergence (a long run of rejected
-  // frames, or a session that restarted) and is taken from the controller.
-  // [TH] ปรับเทียบนาฬิกาบนจอเฉพาะตอนที่ค่าจากคอนโทรลเลอร์ต่างไปจริงๆ
-  //      ค่าที่ส่งมาเป็นวินาทีเต็มแบบตัดเศษทิ้ง ข้อความที่บอกว่า 3 อาจมาถึงตอนที่เวลาจริงคือ 3.9
-  //      นาฬิกาที่เริ่มนับจากค่านั้นจึงช้าได้ถึงหนึ่งวินาที แล้วข้อความถัดไปก็ดึงกลับไปข้างหน้า
-  //      ถ้าปรับตามทุกข้อความจะเห็นเป็นการค้างแล้วกระโดด คือ 1-2-3 หยุด แล้ว 4-5
-  //      ภายในหนึ่งวินาที การนับบนจอแม่นเท่ากับตัวข้อความอยู่แล้ว จึงให้รักษาจังหวะของตัวเองไว้
-  //      ส่วนที่ต่างกันตั้งแต่ 2 วินาทีขึ้นไปถือว่าต่างกันจริง
-  //      (ข้อความถูกปฏิเสธติดกันนาน หรือรอบเริ่มใหม่) กรณีนั้นให้ยึดค่าจากคอนโทรลเลอร์
-  uint32_t now = millis();
-  uint32_t shown = (uiRunning && uiElapsedMoving && uiElapsedRxMs != 0)
-                       ? uiElapsed + (uint32_t)((int32_t)(now - uiElapsedRxMs) / 1000)
-                       : uiElapsed;
-  // A value that changed proves the controller's clock is running; one that has
-  // not changed for over 1.5 s says it is held, and holding is a real state here
-  // rather than a gap in the link — the link's own gaps are covered by the 2.5 s
-  // watchdog above.
-  // [TH] ค่าที่เปลี่ยนไปเป็นหลักฐานว่านาฬิกาฝั่งคอนโทรลเลอร์เดินอยู่
-  //      ค่าที่ไม่เปลี่ยนเกิน 1.5 วินาทีแปลว่าเวลาถูกแช่ไว้ ซึ่งเป็นสถานะจริงของเครื่อง
-  //      ไม่ใช่ช่วงที่ลิงก์ขาด เพราะช่วงที่ลิงก์ขาดมีตัวเฝ้าระวัง 2.5 วินาทีด้านบนดูแลอยู่แล้ว
-  if (s.elapsed != uiElapsed) uiElapsedMoving = true;
-  else if (uiElapsedRxMs != 0 && (int32_t)(now - uiElapsedRxMs) > 1500) uiElapsedMoving = false;
-  bool diverged = !s.running || !uiRunning || uiElapsedRxMs == 0 || !uiElapsedMoving ||
-                  s.elapsed > shown + 1 || shown > s.elapsed + 1;
-  if (diverged) {
-    uiElapsed = s.elapsed;
-    uiElapsedRxMs = now;
-  }
+  stateClock.receive(millis(), s.running, s.elapsed);
   mainDirty |= uiVoice != s.voice || uiPhase != (Phase)s.phase || uiWifi != s.wifi ||
                uiServer != s.server || uiReps != s.reps || uiTarget != s.target;
   uiRunning = s.running;
@@ -383,6 +338,11 @@ static void onLinkState(const LinkState& s) {
   uiVoice = s.voice;
   uiJog = s.jog;
   uiSetClock(s.now);
+  // TLS certificate validity on the display uses the S3 clock.
+  if (s.now > 1700000000u && time(nullptr) < 1700000000) {
+    timeval tv{time_t(s.now), 0};
+    settimeofday(&tv, nullptr);
+  }
 }
 
 // Bind the patient only on an actual session start, never a recovery movement.
@@ -459,10 +419,7 @@ static void syncLoop(uint32_t now) {
 //      ตรงนี้แค่เติมช่วงที่ขาด จึงคลาดเคลื่อนได้ไม่เกินความยาวของช่วงที่ขาดนั้น
 //      การนับต่อเองถูกจำกัดด้วยตัวเฝ้าระวังลิงก์ด้านบน ถ้าเงียบเกิน 2.5 วินาที gLinkUp จะเป็นเท็จ
 //      จอจะเลิกแสดงว่าสถานะยังสด จึงนับต่อไปเรื่อยๆ กับเครื่องที่หยุดไปแล้วไม่ได้
-static uint32_t uiElapsedNow(uint32_t now) {
-  if (!uiRunning || !uiElapsedMoving || uiElapsedRxMs == 0) return uiElapsed;
-  return uiElapsed + (uint32_t)((int32_t)(now - uiElapsedRxMs) / 1000);
-}
+
 
 // The operator's -/+ taps on the main screen go straight to the controller, live
 // — not through settings, which is deferred to the end of the session.
@@ -481,7 +438,10 @@ static int readHistory(HistRow* out, int max) {
 //      ดู confirmStep() ใน ui.cpp
 static void onConfirmSets(uint16_t reps) { gLink.sendSets(reps); }
 // ตกลง/ยกเลิก บนหน้ายืนยัน — true คือกดตกลง (เริ่มรอบ), false คือยกเลิก (กลับไปว่าง)
-static void onConfirmDecision(bool ok) { gLink.sendConfirm(ok); }
+static void onConfirmDecision(bool ok, uint16_t reps) {
+  // A delayed tap may cancel, but must not approve a stale confirmation.
+  gLink.sendConfirm(ok && uiPhase == Phase::Confirm && stateClock.fresh(millis()), reps);
+}
 
 void setup() {
   // [TH] เริ่มพอร์ตดีบัก, ตั้งลิงก์ UART ไปคอนโทรลเลอร์, เริ่ม UI แล้วทักทายขอค่าตั้งค่า/สถานะ
@@ -494,6 +454,7 @@ void setup() {
   Serial.setTxBufferSize(4096);
 #endif
   Serial.begin(115200);
+  DeviceOta::begin(gLink);
   delay(200);  // UART0 settles after begin(); without this the first line is lost — รอ UART0 นิ่ง ไม่งั้นบรรทัดแรกหาย
   // Why the chip started. A machine that reboots on its own is otherwise a
   // guessing game between a bad cable, a sagging supply and a firmware fault,
@@ -539,6 +500,10 @@ void setup() {
   gCardWasPresent = storeCardPresent();  // boot state, so the first tick is not read as an insertion
   sdlogEnsureHeader();
   uiBegin();
+  uiMicButton([]() {
+    if (stateClock.fresh(millis()) && micToggle.tap(millis()))
+      gLink.sendMute(micToggle.pending == 1);
+  });
   // Read before the link comes up: the controller's reply is what triggers
   // reconciliation, and this decides which side of it wins.
   // [TH] อ่านไฟล์ก่อนที่ลิงก์จะพร้อม เพราะการตอบกลับของคอนโทรลเลอร์คือจุดที่เริ่มเทียบค่า
@@ -599,6 +564,7 @@ void loop() {
   dbgUiMs = millis() - dbgT0;
   uint32_t dbgTPoll = millis();
 #endif
+  if (!stateClock.fresh(millis())) gLink.discardPrompt();
   gLink.poll();
   // Ask for mic levels while the settings screen is open: "on" again every
   // second (it is not acknowledged), "off" once when the screen closes.
@@ -640,7 +606,13 @@ void loop() {
   //      ค่าที่เก็บไว้ถือว่าเก่า จอต้องเลิกแสดงว่าสด สอดคล้องกับตัวเฝ้าระวัง 2 วินาทีฝั่งคอนโทรลเลอร์
   // Read the clock after poll(), which may have advanced lastRx.
   bool linkWasUp = gLinkUp;
-  gLinkUp = gLink.connectedWithin(2500);
+  gLinkUp = stateClock.fresh(millis());
+  DeviceOta::tick(gLink, gLast, gLinkUp && gSettingsKnown && uiOtaIdle() &&
+      !uiRunning && !uiJog && uiPhase == Phase::Idle && micToggle.pending < 0 &&
+      (uiVoice == LinkVoice::Idle || uiVoice == LinkVoice::LightSleep), gLinkUp);
+  uiOtaBusy(DeviceOta::locked());
+  if (micToggle.retry(millis(), gLinkUp)) gLink.sendMute(micToggle.pending == 1);
+  uiMicStatus(micToggle.confirmed, micToggle.pending >= 0);
   if (linkWasUp && !gLinkUp) {
     gSettingsKnown = false;
     uiSetSettingsKnown(false);
@@ -664,7 +636,7 @@ void loop() {
 #if LOOP_DEBUG
     uint32_t dbgTDraw = millis();
 #endif
-    uiUpdateMain(uiRunning, uiPhase, uiElapsedNow(now), uiReps, uiTarget, uiWifi, uiServer, gLinkUp,
+    uiUpdateMain(uiRunning, uiPhase, stateClock.elapsed(millis()), uiReps, uiTarget, uiWifi, uiServer, gLinkUp,
                  uiJog, uiVoice);
 #if LOOP_DEBUG
     dbgDrawMs = millis() - dbgTDraw;
@@ -696,7 +668,7 @@ void loop() {
     //      นี้ไม่ active อีกแล้วคือสิ่งที่ uiShowConfirm อ่านว่า "เพิ่งเข้าสถานะรอยืนยัน" พอดี uiTarget มีค่า
     //      pendingTargetReps ของคอนโทรลเลอร์อยู่แล้วตอน phase == รอยืนยัน (ดู target() ใน session.h)
     //      ซึ่งตรงกับสิ่งที่ uiShowConfirm ใช้เป็นค่าตั้งต้น/ค่าสะท้อนกลับพอดี
-    if (uiPhase == Phase::Confirm && gLinkUp) uiShowConfirm(uiTarget, gLast, gLinkUp);
+    if (uiPhase == Phase::Confirm && gLinkUp) uiShowConfirm(uiTarget, gLast, gLinkUp, gLink.promptId());
   }
   if (now - lastPing >= 1000) {  // keep the controller's UART watchdog fed — ส่ง ping เลี้ยงตัวเฝ้าระวังของคอนโทรลเลอร์
     lastPing = now;
@@ -815,7 +787,7 @@ void loop() {
         "[loop %lu] frames=%u maxgap=%lums maxiter=%lums link=%d elapsed=%lus lines=%lu bad=%lu "
         "unknown=%lu trimmed=%lu crcbad=%lu nocrc=%lu dupes=%lu retries=%lu txdrop=%lu\n",
         (unsigned long)dbgWindowMs, (unsigned)dbgFrames, (unsigned long)dbgMaxGapMs,
-        (unsigned long)dbgMaxIterMs, gLinkUp ? 1 : 0, (unsigned long)uiElapsed,
+        (unsigned long)dbgMaxIterMs, gLinkUp ? 1 : 0, (unsigned long)stateClock.elapsed(millis()),
         (unsigned long)gLink.rxLines, (unsigned long)gLink.rxBad, (unsigned long)gLink.rxUnknown,
         (unsigned long)gLink.rxTrimmed, (unsigned long)gLink.rxCrcBad,
         (unsigned long)gLink.rxNoCrc, (unsigned long)gLink.rxDupes,

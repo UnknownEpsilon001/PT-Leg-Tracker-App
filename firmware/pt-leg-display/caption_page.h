@@ -6,14 +6,20 @@
 inline size_t captionCluster(const char* s) {
   size_t n = 1;
   while ((s[n] & 0xc0) == 0x80) ++n;
-  while ((uint8_t)s[n] == 0xe0 && (uint8_t)s[n+1] == 0xb8 && s[n+2]) {
-    uint8_t b = s[n+2];
-    if (b != 0xb1 && (b < 0xb4 || b > 0xba)) break;
-    n += 3;
+  // Sara Am can follow a tone mark, as in น้ำ. Inspect the whole
+  // sequence instead of requiring the two Unicode ranges in fixed order.
+  while ((uint8_t)s[n] == 0xe0 && s[n+1] && s[n+2]) {
+    uint8_t row = s[n+1], b = s[n+2];
+    if (row == 0xb8 && (b == 0xb1 || b == 0xb3 || (b >= 0xb4 && b <= 0xba))) n += 3;
+    else if (row == 0xb9 && b >= 0x87 && b <= 0x8e) n += 3;
+    else break;
   }
-  while ((uint8_t)s[n] == 0xe0 && (uint8_t)s[n+1] == 0xb9 &&
-         (uint8_t)s[n+2] >= 0x87 && (uint8_t)s[n+2] <= 0x8e) n += 3;
   return n;
+}
+
+// Appending more text invalidates the old end-of-string as a page break.
+inline size_t captionBreak(size_t start, size_t next, size_t oldLength) {
+  return next >= oldLength ? start : next;
 }
 
 template<class Width>

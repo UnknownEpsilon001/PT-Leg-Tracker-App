@@ -3,6 +3,7 @@ import asyncio
 import logging
 import os
 import threading
+import time
 
 log = logging.getLogger("uvicorn.error")
 DETECT_TIMEOUT = 2.0
@@ -14,9 +15,25 @@ DANGER = ("หยุด", "เจ็บ", "ปวด", "โอ๊ย", "ไม�
 WAKE = ("น้องmedflex", "น้องเมดเฟล็กซ์", "น้องเมดเฟล็ก", "น้องเมดเฟลก")
 
 
+async def deliver_stop(ws, fallback):
+    """Start both delivery paths even when the socket stalls or fails."""
+    direct, queued = await asyncio.gather(
+        asyncio.wait_for(ws.send_json({"type": "stop_motion"}), timeout=1.0),
+        asyncio.to_thread(fallback),
+        return_exceptions=True,
+    )
+    if isinstance(direct, BaseException):
+        raise direct
+    if isinstance(queued, BaseException):
+        raise queued
+    return queued
+
+
 def classify(text):
     normalized = "".join(text.lower().split())
-    if any(word in normalized for word in DANGER):
+    # Thai Whisper sometimes drops the silent ห on an isolated หยุด.
+    # Do not search for this shorter spelling inside other words.
+    if normalized.strip(".,!?…") == "ยุด" or any(word in normalized for word in DANGER):
         return "stop_motion"
     if any(word in normalized for word in WAKE):
         return "wake"
@@ -57,10 +74,15 @@ class PlaybackReference:
     def __init__(self, seconds=4):
         self.capacity = seconds * 24000 * 2
         self.data = bytearray()
+        self.last_audio = None
 
     def add(self, pcm):
+        self.last_audio = time.monotonic()
         self.data.extend(pcm)
         del self.data[:-self.capacity]
+
+    def recent(self):
+        return self.last_audio is not None and time.monotonic() - self.last_audio <= self.capacity / 48000
 
 
 def residual(samples, reference):
@@ -92,22 +114,42 @@ def residual(samples, reference):
     return result
 
 
+def _remove_playback(samples, reference):
+    # Fit the direct speaker path and at most one wall reflection. Each
+    # pass independently checks correlation. Never iterate to convergence.
+    clean = residual(samples, reference)
+    if clean is None:
+        return None
+    second = residual(clean, reference)
+    return second if second is not None else clean
+
+
+def recognize_wake(pcm, reference=None):
+    from . import wake_kws
+    if reference:
+        import numpy as np
+        samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
+        clean = _remove_playback(samples, reference)
+        if clean is not None:
+            pcm = np.clip(np.rint(clean * 32768), -32768, 32767).astype("<i2").tobytes()
+    return wake_kws.recognize(pcm)
+
+
 def recognize(pcm, reference=None):
     import numpy as np
     samples = np.frombuffer(pcm, dtype="<i2").astype(np.float32) / 32768
     if not samples.size or np.max(np.abs(samples)) < 0.01:
         return None
-    cleaned = residual(samples, reference) if reference else None
+    cleaned = _remove_playback(samples, reference) if reference else None
     if cleaned is not None:
         # Avoid feeding stationary background hiss left after subtracting playback
         # into a decoder prompted with pain words. Never gate the board's STOP.
         rms = np.sqrt(np.mean(cleaned[:len(cleaned) // 160 * 160].reshape(-1, 160) ** 2, axis=1))
         if np.max(rms) < max(0.008, 1.8 * np.percentile(rms, 20)):
             return None
-    action = _decode(samples)
-    if action is None and cleaned is not None:
-        return _decode(cleaned)
-    return action
+    # Only one decoder call fits the guard deadline. Decoding the raw
+    # speaker mix first could time out or mask a stop with a wake.
+    return _decode(cleaned if cleaned is not None else samples)
 
 
 def _decode(samples):
@@ -130,17 +172,21 @@ class Watch:
         self.active = False
         self.task = None
         self.pcm = bytearray()
+        self.after_wake = None
         self.updated = asyncio.Event()
         self.new_bytes = 0
+        self.total_bytes = 0
 
     async def reset(self):
         self.active = False
+        self.after_wake = None
         self.loaded = False
         if self.task:
             self.task.cancel()
             await asyncio.gather(self.task, return_exceptions=True)
             self.task = None
         self.pcm.clear()
+        self.total_bytes = 0
         self.updated.clear()
         self.new_bytes = 0
 
@@ -165,14 +211,28 @@ class Watch:
         else:
             await self.ws.send_json({"type": "watch_ready", "audio": False})
 
+    def confirmed_audio(self):
+        # Only release new frames after the board acknowledges with resume.
+        return bytes(self.after_wake or b"")
+
     def feed(self, data):
+        if self.after_wake is not None:
+            if len(data) % 2 == 0:
+                self.after_wake.extend(data)
+                del self.after_wake[:-16000]  # at most 500 ms of round-trip delay
+            return
         if not self.task or self.task.done() or len(data) % 2:
             return
         # One rolling 2 s window, never a backlog of inference jobs.
         self.pcm.extend(data)
         del self.pcm[:-64000]
         self.new_bytes += len(data)
-        if self.new_bytes >= (8000 if self.kws else 16000):
+        self.total_bytes += len(data)
+        # Retain the original 250 ms checkpoints. The 20 ms FFT grid
+        # otherwise loses its alternate 10 ms phase on 100 ms ticks.
+        checkpoint = self.total_bytes % 8000 < len(data)
+        interval = 3200 if self.kws else 16000
+        if self.new_bytes >= interval or (self.kws and checkpoint):
             self.updated.set()
 
     async def run(self):
@@ -181,7 +241,7 @@ class Watch:
             loader = load_detector
             if self.kws:
                 from . import wake_kws
-                loader, detector = wake_kws.weights, wake_kws.recognize
+                loader, detector = wake_kws.weights, recognize_wake
             await asyncio.wait_for(asyncio.to_thread(loader), DETECT_TIMEOUT)
             self.loaded = True
             if not self.guard_only:
@@ -192,7 +252,8 @@ class Watch:
                 self.new_bytes = 0
                 guard_only = self.guard_only
                 args = [bytes(self.pcm)]
-                if guard_only and self.reference and len(self.reference.data) >= 12000:
+                if ((guard_only or self.kws) and self.reference
+                        and len(self.reference.data) >= 12000 and self.reference.recent()):
                     args.append(bytes(self.reference.data))
                 action = await asyncio.wait_for(
                     asyncio.to_thread(detector, *args), DETECT_TIMEOUT
@@ -200,17 +261,20 @@ class Watch:
                 if guard_only and action == "wake":
                     continue
                 if action:
-                    try:
+                    if action == "wake":
+                        # Never copy the detector window or playback guard.
+                        self.after_wake = bytearray()
+                    if action == "stop_motion" and self.on_stop:
+                        await deliver_stop(self.ws, self.on_stop)
+                    else:
                         await self.ws.send_json({"type": action})
-                    finally:
-                        if action == "stop_motion" and self.on_stop:
-                            self.on_stop()
                     # Keep PCM received during recognition or a slow socket write.
                     consumed = max(0, len(self.pcm) - self.new_bytes)
                     del self.pcm[:consumed]
                     if action == "wake":
                         return
         except Exception as exc:
+            self.after_wake = None
             log.warning("[VOICE] local monitor unavailable (%s)", type(exc).__name__)
             if self.guard_only:
                 await self.ws.send_json({"type": "guard_failed"})

@@ -2,6 +2,7 @@
 // ประกอบด้วยหน้าจอหลัก (นาฬิกา/จำนวนครั้ง/สถานะ แสดงผลอย่างเดียว) และหน้าตั้งค่า (WiFi/เซิร์ฟเวอร์/เวลารอบ)
 // All LVGL UI for the CYD touchscreen: output-only main screen and settings screen.
 #include "ui.h"
+#include "ota_agent.h"
 #include <Arduino.h>  // millis() for the in-phase timer — ใช้ millis() จับเวลาในสถานะ
 #include <time.h>     // gmtime_r for the clock — ใช้แปลงเวลาสำหรับนาฬิกา
 #include <lvgl.h>
@@ -199,6 +200,7 @@ void uiCaption(bool ai, uint8_t turn, const char* text) {
   char* dst = captionText[ai];
   size_t n = strlen(dst);
   if (!n) pageAt[ai] = millis();
+  pageNext[ai] = captionBreak(pageStart[ai], pageNext[ai], n);
   if (n + strlen(text) >= sizeof captionText[0]) {
     // Drop only complete clusters on exceptionally long turns.
     size_t skip = 0;
@@ -719,10 +721,10 @@ void uiUpdateMain(bool running, Phase phase, uint32_t elapsedSec, uint16_t reps,
     const char* title = i ? "AI ตอบ" : "AI ได้ยิน";
     const char* text = captionText[i][0] ? captionText[i] : "...";
     lv_obj_set_style_text_font(label, &thai14, 0);
-    lv_obj_set_size(label, running ? 196 : 296, running ? 20 : i ? 96 : 58);
+    lv_obj_set_size(label, running ? 148 : 296, running ? 20 : i ? 96 : 58);
     lv_obj_align(label, LV_ALIGN_TOP_LEFT, running ? 8 : 12, running ? 23 : i ? 110 : 48);
     static char page[768];
-    int pixels = running ? 188 - lv_txt_get_width(title, strlen(title), &thai14, 0, LV_TEXT_FLAG_NONE) : 290;
+    int pixels = running ? 140 - lv_txt_get_width(title, strlen(title), &thai14, 0, LV_TEXT_FLAG_NONE) : 290;
     size_t start = pageStart[i];
     size_t end = start + captionPage(text + start, page, sizeof page, pixels, running ? 1 : i ? 4 : 2,
       [](const char* str, size_t n) { return lv_txt_get_width(str, n, &thai14, 0, LV_TEXT_FLAG_NONE); });
@@ -1103,7 +1105,7 @@ static void finishWifiScan(int count) {
 }
 
 static void scanClicked(lv_event_t*) {
-  if (wifiScanRunning) return;
+  if (wifiScanRunning || DeviceOta::probing()) return;
   lv_obj_add_flag(ddScan, LV_OBJ_FLAG_HIDDEN);
   lv_obj_add_state(btnScan, LV_STATE_DISABLED);
   lv_label_set_text(lv_obj_get_child(btnScan, 0), LV_SYMBOL_WIFI " กำลังค้นหา");
@@ -2189,7 +2191,7 @@ static const uint32_t CONFIRM_MISMATCH_GRACE_MS = 750;
 static lv_obj_t *scrConfirm, *lblConfirmReps, *lblConfirmMismatch;
 static lv_obj_t *lblConfirmProgramme, *lblConfirmTimer;
 static void (*cbConfirmSets)(uint16_t) = nullptr;
-static void (*cbConfirmOk)(bool) = nullptr;
+static void (*cbConfirmOk)(bool, uint16_t) = nullptr;
 
 // The number this screen shows and edits. Deliberately separate from the
 // controller's echoed target (the `controllerTarget` argument to
@@ -2256,8 +2258,8 @@ static void confirmStep(int delta) {
 }
 static void confirmMinusClicked(lv_event_t*) { confirmStep(-1); }
 static void confirmPlusClicked(lv_event_t*) { confirmStep(1); }
-static void confirmOkClicked(lv_event_t*) { if (cbConfirmOk) cbConfirmOk(true); }
-static void confirmCancelClicked(lv_event_t*) { if (cbConfirmOk) cbConfirmOk(false); }
+static void confirmOkClicked(lv_event_t*) { if (cbConfirmOk) cbConfirmOk(true, confirmReps); }
+static void confirmCancelClicked(lv_event_t*) { if (cbConfirmOk) cbConfirmOk(false, confirmReps); }
 
 // Built once and reused, like every other screen in this file (see buildData(),
 // buildSettings()): rebuilding per open leaks the LVGL pool.
@@ -2352,12 +2354,12 @@ static void buildConfirm() {
   lv_label_set_text(lblConfirmTimer, "");
 }
 
-void uiSetConfirmCallbacks(void (*onSets)(uint16_t), void (*onConfirm)(bool)) {
+void uiSetConfirmCallbacks(void (*onSets)(uint16_t), void (*onConfirm)(bool, uint16_t)) {
   cbConfirmSets = onSets;
   cbConfirmOk = onConfirm;
 }
 
-void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool linkUp) {
+void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool linkUp, uint32_t prompt) {
   if (!scrConfirm) buildConfirm();
 
   // Belt and braces (see this function's declaration in ui.h): the sketch is
@@ -2370,7 +2372,9 @@ void uiShowConfirm(uint16_t controllerTarget, const DeviceSettings& s, bool link
   //      ถ้าถูกเรียกอยู่ดี ให้ไม่ทำอะไรเลย ดีกว่าไปตั้งต้น เทียบ หรือวาดใหม่จาก controllerTarget ที่ไม่สดจริง
   if (!linkUp) return;
 
-  bool justEntered = !confirmScreenActive();
+  static uint32_t shownPrompt = 0;
+  bool justEntered = !confirmScreenActive() || shownPrompt != prompt;
+  shownPrompt = prompt;
   if (justEntered) {
     // The transition into Confirm: seed the on-screen number from what the
     // controller is reporting right now, then open the screen. requestStart()
@@ -2514,7 +2518,93 @@ void uiMicLevel(uint8_t peak) {
   }
 }
 
+// One top-layer control survives screen changes and the on-screen keyboard.
+static lv_obj_t* micButton;
+static void (*micTap)();
+static int8_t micConfirmed = -1;
+static bool micPending = false;
+
+static void drawMic(lv_event_t* e) {
+  lv_draw_ctx_t* ctx = lv_event_get_draw_ctx(e);
+  lv_area_t box;
+  lv_obj_get_coords(micButton, &box);
+  int x = box.x1 + 22, y = box.y1 + 19;
+  lv_draw_line_dsc_t line;
+  lv_draw_line_dsc_init(&line);
+  line.round_start = line.round_end = 1;
+  line.color = lv_color_hex(micPending ? COL_WARN : micConfirmed < 0 ? COL_MUTED : COL_TEXT);
+  auto stroke = [&](int a, int b, int c, int d, int width) {
+    lv_point_t p{lv_coord_t(x + a), lv_coord_t(y + b)};
+    lv_point_t q{lv_coord_t(x + c), lv_coord_t(y + d)};
+    line.width = width;
+    lv_draw_line(ctx, &line, &p, &q);
+  };
+  stroke(0,-9,0,-2,9);
+  stroke(-8,-4,-8,1,2);
+  stroke(-8,1,-5,5,2);
+  stroke(-5,5,0,6,2);
+  stroke(0,6,5,5,2);
+  stroke(5,5,8,1,2);
+  stroke(8,1,8,-4,2);
+  stroke(0,6,0,11,2);
+  stroke(-5,11,5,11,2);
+  if (micConfirmed == 1 && !micPending) {
+    line.color = lv_color_hex(COL_SURFACE);
+    stroke(-12,12,12,-12,6);
+    line.color = lv_color_hex(0xff454f);
+    stroke(-12,12,12,-12,3);
+  }
+}
+
+void uiMicButton(void (*onTap)()) {
+  micTap = onTap;
+  micButton = lv_btn_create(lv_layer_top());
+  lv_obj_set_size(micButton, 44, 38);
+  lv_obj_set_style_bg_color(micButton, lv_color_hex(COL_SURFACE), 0);
+  lv_obj_set_style_shadow_width(micButton, 0, 0);
+  lv_obj_add_event_cb(micButton, drawMic, LV_EVENT_DRAW_MAIN_END, nullptr);
+  lv_obj_add_event_cb(micButton, [](lv_event_t*) {
+    if (micTap && micConfirmed >= 0 && !micPending) micTap();
+  }, LV_EVENT_CLICKED, nullptr);
+}
+
+void uiMicStatus(int8_t confirmed, bool pending) {
+  if (micConfirmed == confirmed && micPending == pending) return;
+  micConfirmed = confirmed;
+  micPending = pending;
+  lv_obj_invalidate(micButton);
+}
+
+bool uiOtaIdle() {
+  return lv_scr_act() == scrMain && !wifiScanRunning;
+}
+
+void uiOtaBusy(bool busy) {
+  static lv_obj_t* cover = nullptr;
+  if (busy && !cover) {
+    cover = lv_obj_create(lv_layer_top());
+    lv_obj_set_size(cover, 320, 240);
+    lv_obj_set_style_bg_color(cover, lv_color_hex(COL_BG), 0);
+    lv_obj_clear_flag(cover, LV_OBJ_FLAG_SCROLLABLE);
+    auto* label = lv_label_create(cover);
+    lv_obj_set_style_text_font(label, &thai20, 0);
+    lv_obj_set_style_text_color(label, lv_color_hex(COL_TEXT), 0);
+    lv_label_set_text(label, "อัปเดตระบบ กรุณารอ\nอย่าปิดเครื่อง");
+    lv_obj_center(label);
+  } else if (!busy && cover) {
+    lv_obj_del(cover);
+    cover = nullptr;
+  }
+}
+
 void uiLoop() {
+  static lv_obj_t* previous = nullptr;
+  lv_obj_t* screen = lv_scr_act();
+  if (micButton && screen != previous) {
+    previous = screen;
+    bool dialog = screen == scrConfirm || screen == scrConfirmReset || screen == scrFinish;
+    lv_obj_align(micButton, LV_ALIGN_TOP_LEFT, dialog ? 270 : screen == scrMain ? 162 : 132, 3);
+  }
   if (wifiScanRunning) {
     int count = WiFi.scanComplete();
     if (count != WIFI_SCAN_RUNNING) finishWifiScan(count);

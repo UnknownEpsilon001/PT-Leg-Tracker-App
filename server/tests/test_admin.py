@@ -188,3 +188,32 @@ def test_status_shows_where_public_settings_come_from(env, client, tmp_path, mon
     assert "GEMINI_API_KEY" not in str(rep) and "secret-do-not-show" not in str(rep)
     assert "VOICE_RECORD" not in rep["settings"] or rep["settings"]["VOICE_RECORD"]["inFile"] is None
     assert "env" in client.get("/api/admin/status", headers=KEY).json()
+
+
+def test_failed_update_write_reopens_service(env, client, service, monkeypatch):
+    def fail(*args, **kwargs):
+        raise OSError("write failed")
+
+    monkeypatch.setattr(type(env), "replace", fail)
+    assert client.post("/api/admin/update", headers=KEY).status_code == 503
+    assert not service.closing
+    assert not env.exists()
+    assert not list(env.parent.glob(".update-*"))
+    service.queue_start()
+
+
+def test_update_admission_rechecks_after_lookup(env, service):
+    first = admin.close_and_request(service, "origin/main", "admin")
+    assert first
+    assert admin.close_and_request(service, "v1.2.0", "auto") is None
+    assert json.loads(env.read_text()) == first
+    assert service.closing
+
+
+def test_update_refused_during_stop_delivery(env, client, service):
+    service.queue_start()
+    service.fetch_command()
+    service.queue_stop()
+    assert client.post("/api/admin/update", headers=KEY).status_code == 409
+    assert service.fetch_command() == "stop"
+    assert not env.exists()

@@ -25,6 +25,7 @@ const settings = useSettingsStore()
 const phase = ref<'before' | 'starting' | 'running' | 'after'>('before')
 const painBefore = ref<number | null>(null)
 const painAfter = ref<number | null>(null)
+const shareScores = ref(false)
 const sessionId = ref<string | null>(null)
 const elapsedSec = ref<number | null>(null)
 const reps = ref(0)
@@ -69,6 +70,7 @@ const targetLabel = computed(() => {
 })
 const attachAvailable = ref(false)
 const connLost = ref(false)
+const otherRun = ref(false)
 const errorMsg = ref('')
 
 // Before the machine starts the screen walks through three steps: pain before,
@@ -96,21 +98,20 @@ let disposed = false
 // failOffline) cannot land afterwards and flip the phase back to 'running'.
 // [TH] เพิ่มค่าทุกครั้งที่ stopPolling ผลของการอ่านสถานะที่ค้างอยู่ตอนหยุดจะได้ไม่ย้อนกลับมาเปลี่ยนหน้าจอ
 let pollGen = 0
-// Consecutive failed polls while still 'starting'; the server dropped after
-// accepting the start, and without a cap the screen would wait forever.
-// [TH] จำนวนครั้งที่อ่านสถานะพลาดติดกันระหว่างรอเครื่องเริ่ม ถ้าไม่จำกัด หน้าจอจะรอไปตลอด
-let startingFails = 0
-const STARTING_MAX_FAILS = 5 // 5 polls × 2 s = 10 s
+const startRequestPending = ref(false)
 const saving = ref(false)
 // A STOP was sent but the device has not confirmed it yet.
 // [TH] ส่งคำสั่งหยุดแล้วแต่เครื่องยังไม่ยืนยัน
 const stopPending = ref(false)
+let stopFailed = false
 // Bumped when the user cancels while queueStart is still in flight.
 // [TH] เพิ่มค่าเมื่อผู้ใช้ยกเลิกระหว่างที่คำขอเริ่มยังค้างอยู่
 let cancelGen = 0
 
 const serverUrl = computed(() => settings.settings.serverUrl.trim())
 const deviceCode = computed(() => settings.settings.deviceCode.trim())
+const canShare = computed(() => sessionId.value && deviceCode.value && profileStore.profile?.patientCode &&
+  serverUrl.value.startsWith('https://') && settings.settings.apiToken?.trim())
 
 const clock = computed(() => {
   if (elapsedSec.value === null) return '--:--'
@@ -150,7 +151,6 @@ function stopPolling() {
 
 function startPolling() {
   stopPolling()
-  startingFails = 0
   const gen = pollGen
   // Run one request at a time. setInterval allowed a slow older response to
   // land after a newer one and made the clock jump backwards (23, 21, 22...).
@@ -165,52 +165,81 @@ async function poll(gen = pollGen) {
   try {
     const cur = await getCurrent(serverUrl.value, deviceCode.value)
     if (disposed || gen !== pollGen) return
-    connLost.value = false
-    startingFails = 0
+    connLost.value = !cur.deviceOnline
+    if (cur.stopPending) {
+      stopPending.value = true
+      if (cur.state !== 'running') {
+        errorMsg.value = 'กำลังรอเครื่องยืนยันการหยุด'
+        return
+      }
+    }
+    // Keep STOP reachable without assigning another run's counters to this patient.
+    if (phase.value === 'running' && cur.state !== 'idle') {
+      otherRun.value = cur.state === 'starting' ||
+        (sessionId.value !== null && sessionId.value !== cur.sessionId)
+      if (otherRun.value) {
+        errorMsg.value = 'พบรอบใหม่ ตัวเลขที่แสดงเป็นของรอบเดิม ปุ่มหยุดจะสั่งหยุดเครื่องรอบปัจจุบัน'
+        return
+      }
+    }
     // The target is the machine's, not ours — every successful poll re-reads it.
     // [TH] เป้าหมายเป็นของเครื่อง ไม่ใช่ของแอป การอ่านสถานะทุกครั้งที่สำเร็จจะอัปเดตค่าตามจริงเสมอ
     target.value = cur.targetReps
     targetUnconfirmed.value = false
     if (cur.state === 'running') {
       phase.value = 'running'
+      if (!cur.deviceOnline) {
+        errorMsg.value = 'เครื่องออฟไลน์ ตัวเลขเป็นข้อมูลล่าสุดที่ได้รับ กรุณาตรวจสอบที่เครื่อง'
+      } else {
+        errorMsg.value = stopFailed ? 'ยังยืนยันการหยุดเครื่องไม่ได้ กดหยุดอีกครั้ง' : ''
+      }
       // Within one session the clock and the reps only move forward. A reply that
       // carries a slightly older value (a late heartbeat) keeps what is shown.
       // [TH] ในรอบเดียวกัน เวลาและจำนวนครั้งเดินหน้าเท่านั้น ค่าที่เก่ากว่าเล็กน้อยจะไม่ทับค่าที่แสดงอยู่
-      const same = sessionId.value === null || sessionId.value === cur.sessionId
       const shownSec = elapsedSec.value
       const back =
-        same && shownSec !== null && cur.elapsedSec < shownSec && shownSec - cur.elapsedSec <= 3
+        shownSec !== null && cur.elapsedSec < shownSec && shownSec - cur.elapsedSec <= 3
       elapsedSec.value = back ? shownSec : cur.elapsedSec
-      reps.value = same && cur.reps < reps.value ? reps.value : cur.reps
+      reps.value = cur.reps < reps.value ? reps.value : cur.reps
       // L3: the pain check-in belongs to the run this screen started or joined. A
       // different id later (A -> B) is a new run; it must not take over A's entry.
       // [TH] การบันทึกความปวดผูกกับรอบที่หน้านี้เริ่มหรือเข้าร่วม ถ้ามีรหัสอื่นโผล่มาทีหลังจะไม่ทับรอบเดิม
       if (sessionId.value === null) sessionId.value = cur.sessionId
     } else if (cur.state === 'starting') {
-      if (!cur.deviceOnline) failOffline()
+      if (!cur.deviceOnline) {
+        connLost.value = true
+        errorMsg.value = 'เครื่องออฟไลน์ แต่คำสั่งเริ่มยังค้างอยู่ กดยกเลิกได้'
+      }
+    } else if (phase.value === 'starting' && stopPending.value) {
+      if (!cur.deviceOnline) {
+        errorMsg.value = 'ยังยืนยันการหยุดเครื่องไม่ได้'
+        return
+      }
+      stopPolling()
+      stopPending.value = false
+      errorMsg.value = ''
+      phase.value = 'before'
     } else if (phase.value === 'starting') {
       // command expired before the device ever confirmed → device offline
       failOffline()
-    } else if (cur.deviceOnline === false && stopPending.value) {
+    } else if (cur.deviceOnline === false) {
       // L1: the server says idle only because the device went silent. That is not
       // proof the leg stopped, so keep the session open and say so.
       // [TH] เซิร์ฟเวอร์ว่างเพราะเครื่องเงียบ ไม่ใช่หลักฐานว่าเครื่องหยุดจริง จึงคงหน้าไว้และแจ้งผู้ใช้
+      connLost.value = true
       errorMsg.value = 'ยังยืนยันการหยุดเครื่องไม่ได้'
     } else {
       // device finished (by itself or via our stop)
       stopPending.value = false
+      errorMsg.value = ''
       stopPolling()
       phase.value = 'after'
     }
   } catch {
     if (disposed || gen !== pollGen) return
     connLost.value = true // keep last-known values; keep polling
-    if (phase.value === 'starting' && ++startingFails >= STARTING_MAX_FAILS) {
-      // If the device did start, the next start() gets 'busy' and offers attach.
-      // [TH] ถ้าเครื่องเริ่มไปแล้วจริง การกดเริ่มครั้งถัดไปจะได้ busy และมีปุ่มเข้าร่วมให้
-      stopPolling()
-      phase.value = 'before'
-      errorMsg.value = 'เชื่อมต่อไม่สำเร็จ ลองใหม่ภายหลัง'
+    if (phase.value === 'starting') {
+      errorMsg.value = 'ยังยืนยันสถานะเครื่องไม่ได้ กดยกเลิกได้หรือตรวจสอบที่เครื่อง'
     }
   } finally {
     if (!disposed && gen === pollGen && (phase.value === 'starting' || phase.value === 'running')) {
@@ -230,15 +259,34 @@ function failOffline() {
 // [TH] ยกเลิกคำสั่งเริ่มที่เครื่องยังไม่ได้ทำ เซิร์ฟเวอร์ลบคำสั่งที่ค้าง หรือสั่งหยุดถ้าเครื่องรับไปแล้ว
 async function cancelStart() {
   stopPolling()
-  cancelGen++
+  const gen = ++cancelGen
   try {
-    await queueStop(serverUrl.value, deviceCode.value)
-    errorMsg.value = ''
+    const stoppedId = await queueStop(serverUrl.value, deviceCode.value)
+    if (disposed || gen !== cancelGen) return
+    // A missing session ID can also mean START was fetched but not acknowledged.
+    stopPending.value = true
+    stopFailed = false
+    errorMsg.value = 'กำลังรอเครื่องยืนยันการหยุด'
+    if (stoppedId) {
+      sessionId.value ??= stoppedId
+      phase.value = 'running'
+    } else {
+      phase.value = 'starting'
+    }
+    startPolling()
+    return
   } catch (err) {
-    // A conflict means there was nothing left to cancel: the start had expired.
-    // [TH] ถ้าขัดแย้งแปลว่าไม่มีอะไรให้ยกเลิกแล้ว คำสั่งเริ่มหมดเวลาไปเอง
-    errorMsg.value = err instanceof DeviceError ? '' : 'ยกเลิกไม่สำเร็จ ลองใหม่อีกครั้ง'
+    if (disposed || gen !== cancelGen) return
+    if (!(err instanceof DeviceError && err.kind === 'idle')) {
+      if (phase.value === 'before') phase.value = 'starting'
+      errorMsg.value = 'ยังยืนยันการยกเลิกไม่ได้ กดยกเลิกอีกครั้งหรือตรวจสอบที่เครื่อง'
+      startPolling()
+      return
+    }
   }
+  if (disposed || gen !== cancelGen) return
+  stopPending.value = false
+  errorMsg.value = ''
   phase.value = 'before'
 }
 
@@ -347,20 +395,30 @@ watch(target, () => {
 //      ทางเลือกจึงมีผลแค่เซสชันนี้เซสชันเดียว
 async function commitStart(targetReps: number | undefined) {
   phase.value = 'starting'
+  stopPending.value = false
+  stopFailed = false
   attachAvailable.value = false
   const gen = cancelGen
+  startRequestPending.value = true
   try {
     await queueStart(serverUrl.value, deviceCode.value, targetReps)
     if (gen !== cancelGen || disposed) {
       // L2: Cancel (or leaving the screen) came first, but the START landed
       // anyway. Withdraw it now so the leg cannot lift later.
       // [TH] ผู้ใช้กดยกเลิกก่อน แต่คำสั่งเริ่มไปถึงเซิร์ฟเวอร์แล้ว จึงยกเลิกซ้ำทันที เครื่องจะได้ไม่ยกขาทีหลัง
-      void queueStop(serverUrl.value, deviceCode.value).catch(() => {})
+      if (disposed) void queueStop(serverUrl.value, deviceCode.value).catch(() => {})
+      else await cancelStart()
       return
     }
     startPolling()
   } catch (e) {
-    if (disposed) return
+    if (disposed || gen !== cancelGen) {
+      if (e instanceof DeviceError && e.kind === 'unreachable') {
+        if (disposed) void queueStop(serverUrl.value, deviceCode.value).catch(() => {})
+        else await cancelStart()
+      }
+      return
+    }
     phase.value = 'before'
     if (e instanceof DeviceError && e.kind === 'busy') {
       errorMsg.value = 'เครื่องกำลังทำงานอยู่แล้ว'
@@ -368,8 +426,13 @@ async function commitStart(targetReps: number | undefined) {
     } else if (e instanceof DeviceError && e.kind === 'no-device') {
       errorMsg.value = 'ยังไม่ได้ตั้งรหัสเครื่อง (ให้เจ้าหน้าที่ตั้งค่าในเมนูตั้งค่า)'
     } else {
-      errorMsg.value = 'เชื่อมต่อไม่สำเร็จ ลองใหม่ภายหลัง'
+      // A timed-out POST can still have reached the server.
+      phase.value = 'starting'
+      errorMsg.value = 'ยังยืนยันคำสั่งเริ่มไม่ได้ กดยกเลิกได้หรือตรวจสอบที่เครื่อง'
+      startPolling()
     }
+  } finally {
+    startRequestPending.value = false
   }
 }
 
@@ -385,32 +448,30 @@ function attach() {
 }
 
 async function stop() {
-  // attach() shows the stop button before the first poll has learned the
-  // session id; without it the session would never be claimed for this patient.
-  // [TH] attach() แสดงปุ่มหยุดก่อนที่จะรู้รหัสเซสชัน ถ้าไม่ถามก่อน เซสชันนี้จะไม่ถูกผูกกับผู้ป่วย
-  if (!sessionId.value) {
-    try {
-      sessionId.value = (await getCurrent(serverUrl.value, deviceCode.value)).sessionId
-    } catch {
-      // unreachable: stop below fails the same way and the flow still advances
-    }
-  }
+  // STOP returns its session ID directly, even before the first status poll.
+  // [TH] ส่งหยุดทันที ไม่ต้องรออ่านสถานะก่อน
+  stopPolling()
+  const gen = pollGen
+  stopPending.value = true
+  stopFailed = false
   try {
-    await queueStop(serverUrl.value, deviceCode.value)
+    const stoppedId = await queueStop(serverUrl.value, deviceCode.value)
+    if (disposed || gen !== pollGen) return
+    if (sessionId.value === null && stoppedId) sessionId.value = stoppedId
   } catch (err) {
+    if (disposed || gen !== pollGen) return
     // A conflict (kind 'idle') means nothing was running (already over). Any other failure
     // means the stop may not have reached the machine: stay on the running
     // screen, keep polling, let the user retry.
     // [TH] ขัดแย้ง = ไม่มีอะไรทำงานอยู่แล้ว ล้มเหลวแบบอื่น = คำสั่งอาจไม่ถึงเครื่อง ให้อยู่หน้าเดิมและลองใหม่ได้
     if (!(err instanceof DeviceError && err.kind === 'idle')) {
-      stopPending.value = true
+      stopFailed = true
       errorMsg.value = 'ยังยืนยันการหยุดเครื่องไม่ได้ กดหยุดอีกครั้ง'
       if (phase.value !== 'running') phase.value = 'running'
       startPolling()
       return
     }
   }
-  stopPending.value = true
   errorMsg.value = ''
   // The stop is queued; wait for the device to report idle before the finish flow.
   // [TH] เข้าคิวคำสั่งหยุดแล้ว รอให้เครื่องรายงานว่าว่างก่อนจึงไปหน้าสรุป
@@ -430,7 +491,12 @@ async function save() {
     // Queued first so a failed claim is retried by the next sync instead of lost.
     // [TH] เข้าคิวก่อน ถ้าผูกไม่สำเร็จ การซิงก์ครั้งถัดไปจะลองใหม่ ไม่หายไปเฉยๆ
     const code = profileStore.profile?.patientCode
-    if (sessionId.value && code) await queueClaim(sessionId.value, code)
+    if (sessionId.value && code) {
+      const scores = shareScores.value && canShare.value
+        ? { deviceId: deviceCode.value, before: painBefore.value, after: painAfter.value }
+        : undefined
+      await queueClaim(sessionId.value, code, serverUrl.value, scores)
+    }
     if (serverUrl.value) {
       try {
         await flushClaims(serverUrl.value)
@@ -582,7 +648,7 @@ onUnmounted(() => {
           ถัดไป
         </button>
         <template v-else>
-          <button class="primary wide" :disabled="phase === 'starting'" @click="start">
+          <button class="primary wide" :disabled="phase === 'starting' || startRequestPending" @click="start">
             <AppIcon name="play" />
             {{ phase === 'starting' ? 'กำลังสั่งเครื่อง...' : 'สั่งเครื่องเริ่มทำงาน' }}
           </button>
@@ -615,11 +681,13 @@ onUnmounted(() => {
         </Transition>
         <span v-if="targetShown !== null && targetShown > 0"> จาก {{ targetShown }}</span>
       </p>
-      <p class="hint">
+      <p v-if="!otherRun && !stopPending" class="hint">
         {{ connLost ? 'กำลังเชื่อมต่อ…' : 'เครื่องกำลังทำงาน บริหารเข่าตามจังหวะของอุปกรณ์' }}
       </p>
-      <TargetStepper :value="targetShown" :label="targetLabel" @step="stepTarget" />
+      <TargetStepper v-if="!connLost && !otherRun && !stopPending" :value="targetShown" :label="targetLabel" @step="stepTarget" />
       <div class="actions">
+        <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
+        <p v-else-if="stopPending" class="hint">กำลังรอเครื่องยืนยันการหยุด</p>
         <button class="accent wide stop" @click="stop">
           <AppIcon name="stop" /> สั่งเครื่องหยุด
         </button>
@@ -637,6 +705,10 @@ onUnmounted(() => {
       </div>
       <h2 class="ask">หลังออกกำลังกาย ปวดเข่าแค่ไหน?</h2>
       <PainScale v-model="painAfter" />
+      <label v-if="canShare" class="share-scores">
+        <input type="checkbox" v-model="shareScores" :disabled="saving" />
+        <span>ส่งคะแนนก่อนและหลังรอบนี้ไปเก็บบนเซิร์ฟเวอร์ ให้ AI สรุปเป็นเสียงแก่ผู้ใช้เครื่องนี้ได้</span>
+      </label>
       <div class="actions">
         <p v-if="errorMsg" class="error">{{ errorMsg }}</p>
         <button class="primary wide" :disabled="painAfter === null || saving" @click="save">
@@ -648,6 +720,8 @@ onUnmounted(() => {
 </template>
 
 <style scoped>
+.share-scores { display: flex; align-items: center; gap: 12px; padding: 12px 0; }
+.share-scores input { width: 24px; height: 24px; flex: none; }
 /* [TH] วงแหวนความคืบหน้า: เส้นสีเขียวเติมตามจำนวนรอบที่ทำได้ เวลาอยู่ตรงกลาง */
 /* Progress ring: the teal arc fills with reps done; the clock sits in the middle. */
 .clock-ring {

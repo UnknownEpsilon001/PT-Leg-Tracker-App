@@ -14,6 +14,9 @@ void voiceConfigure(const DeviceSettings& s);  // server URL or device code chan
 // [TH] เป็นจริงหนึ่งครั้งหลังบอร์ดได้ยินคำหยุดของตัวเอง ขณะคุยหรือขณะเชื่อมต่อ loop() จะสั่งหยุดรอบ (ขาลงก่อน)
 bool voiceTakeStop();
 void voiceSetRunning(bool running);
+void voiceSetMuted(bool muted);
+int8_t voiceMuteStatus();
+bool voiceMuteRequested();
 #include "voice_caption.h"
 LinkVoice voiceStatus();
 bool voiceTakeCaption(VoiceCaption& out);

@@ -17,6 +17,7 @@ from fastapi.staticfiles import StaticFiles
 from .admin import router as admin_router
 from .admin import start_auto_update
 from .auth import authorized
+from . import firmware_ota
 from .routes_app import pain_router
 from . import logring, voice_watch, admin, stop_training
 from .routes_app import router as app_router
@@ -116,7 +117,9 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         if (
             request.url.path.startswith("/api")
             and request.method != "OPTIONS"
-            and not authorized(request.headers, request.query_params)
+            and not (firmware_ota.authorized(request.headers, request.url.path.split("/")[3])
+                     if request.url.path.startswith("/api/firmware/")
+                     else authorized(request.headers, request.query_params))
         ):
             return JSONResponse({"detail": "token required"}, status_code=401)
         return await call_next(request)
@@ -140,6 +143,7 @@ def create_app(service: SessionService | None = None, voice_connect=None) -> Fas
         else None
     )
     app.include_router(device_router)
+    app.include_router(firmware_ota.router)
     app.include_router(app_router)
     app.include_router(pain_router)
     app.include_router(voice_router)

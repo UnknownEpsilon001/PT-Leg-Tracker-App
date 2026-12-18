@@ -25,6 +25,8 @@ struct LinkState {  // สถานะที่คอนโทรลเลอร
   // only while counting. [TH] วินาทีที่เหลือก่อนการเริ่มที่ AI ขอจะยืนยันเอง 0 = ไม่มี
   uint8_t countdown;
   LinkVoice voice = LinkVoice::Idle;
+  uint32_t prompt = 0;
+  int8_t micMuted = -1;  // unknown until the voice task confirms
 };
 
 // LinkSettings.target's wire sentinel for "this settings message did not carry
@@ -98,7 +100,7 @@ struct LinkUpload {
 static const int LINK_TXQ = 10;         // outstanding unacked messages — ข้อความที่ยังไม่ได้รับการตอบรับ
 static const uint32_t LINK_ACK_MS = 300;  // wait before resending — รอเท่านี้ก่อนส่งซ้ำ
 static const uint8_t LINK_MAX_TRIES = 8;  // ~2.4 s total — รวมแล้วราว 2.4 วินาที
-static const int LINK_SEEN = 8;        // recent ids remembered for de-dup — จำรหัสล่าสุดไว้กันข้อความซ้ำ
+static const int LINK_SEEN = 64;        // recent ids remembered for de-dup — จำรหัสล่าสุดไว้กันข้อความซ้ำ
 
 class Link {
  public:
@@ -113,6 +115,7 @@ class Link {
   void begin(Stream* io) {
     _io = io;
     _nextId = (uint16_t)esp_random();
+    _prompt.value = esp_random();
   }
   void poll();
   void sendSettings(const LinkSettings& s, bool networkOnly = false);
@@ -126,8 +129,11 @@ class Link {
   // [TH] สวิตช์ "AI ทำงานทันที" ของจอ ส่งไปกับ ping ทุกวินาที คอนโทรลเลอร์จึงตามค่าได้ภายในหนึ่งวินาที
   void sendPing(bool aiDirect = false, bool soundOn = true);
   void sendTarget(uint16_t reps);
+  void beginPrompt() { _prompt.advance(); }
+  uint32_t promptId() const { return _prompt.value; }
+  void discardPrompt();
   void sendSets(uint16_t reps);   // display -> controller, pending target
-  void sendConfirm(bool ok);      // display -> controller, commit or cancel
+  void sendConfirm(bool ok, uint16_t reps);      // display -> controller, commit or cancel
   void sendJogExit();
   void sendTime(uint32_t epochUtc);
   void sendUpload(const LinkUpload& u);
@@ -138,6 +144,9 @@ class Link {
   // [TH] มิเตอร์ไมค์บนหน้าตั้งค่าของจอ ทั้งสองข้อความไม่ต้องตอบรับ จอส่ง "mic on" ซ้ำทุกวินาทีขณะเปิดหน้านี้
   //      และระดับเสียงก็เก่าไปแล้วภายใน 100 ms
   void sendMic(bool on);            // display -> controller
+  void sendMute(bool muted);
+  void sendOta(uint8_t flags, uint32_t version);
+  void (*onOta)(uint8_t, uint32_t) = nullptr;
   void sendMicLevel(uint8_t peak);  // controller -> display, 0-100
   // Last VALID frame (CRC ok and parsed): the display-presence clock the safe-stop
   // and the confirmation gate use. lastRawRxMs() stamps any line, noise included,
@@ -195,6 +204,7 @@ class Link {
   void (*onUpload)(const LinkUpload&) = nullptr;  // controller side — แถวจากการ์ดที่จะส่งเซิร์ฟเวอร์
   void (*onUploaded)(uint32_t) = nullptr;         // display side — เซิร์ฟเวอร์รับแถวนั้นแล้ว
   void (*onMic)(bool) = nullptr;                  // controller side — จอขอ/เลิกขอระดับเสียงไมค์
+  void (*onMute)(bool) = nullptr;
   void (*onPing)(bool aiDirect, bool soundOn) = nullptr;        // controller side — ping พร้อมโหมดเริ่มของ AI
   void (*onMicLevel)(uint8_t) = nullptr;          // display side — ระดับเสียงไมค์ 0-100
 
@@ -216,7 +226,8 @@ class Link {
  private:
   void dispatch(const String& line);
   void emitRaw(const String& line);
-  void sendReliable(JsonDocument& d, bool settings = false);
+  void sendReliable(JsonDocument& d, RetryKind kind = RetryKind::Event);
+  PromptId _prompt;
   bool seenBefore(uint16_t id);
   Stream* _io = nullptr;
   String _buf;
@@ -229,7 +240,7 @@ class Link {
     uint32_t nextMs;  // when to resend — เวลาที่จะส่งซ้ำ
     uint8_t tries;    // sends so far, first included — จำนวนครั้งที่ส่งไปแล้ว รวมครั้งแรก
     bool used;
-    bool settings;
+    RetryKind kind;
   };
   PendingTx _txq[LINK_TXQ];
   uint16_t _nextId = 0;

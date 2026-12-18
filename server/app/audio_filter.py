@@ -135,6 +135,48 @@ def make_noise_filter(rate: int = 16000):
     return None
 
 
+class PhraseEnd:
+    """One endpoint per S3 listening turn, based on 50 ms CLEAN frames."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.levels = []
+        self.tail = []
+        self.sent = False
+
+    def feed(self, chunk, probabilities):
+        if self.sent or len(chunk) != 1600 or len(probabilities) != 5:
+            return False
+        import numpy as np
+
+        x = np.frombuffer(chunk, dtype="<i2").astype(np.float32)
+        rms = float(np.sqrt(np.mean(x * x)))
+        speech = sorted(probabilities)[2] >= 0.65
+        if speech and rms >= 120:
+            self.levels.append(rms)
+            self.levels = sorted(self.levels, reverse=True)[:4]
+        if len(self.levels) < 4:
+            return False
+        # Use sustained speech as reference. Ignore brief ticks in a pause,
+        # but don't treat a single loud impact as the end of a sentence.
+        reference = self.levels[-1]
+        self.tail.append((rms, speech))
+        self.tail = self.tail[-18:]
+        if len(self.tail) < 18:
+            return False
+
+        def quiet(frame):
+            level, voiced = frame
+            return level < reference * (0.22 if voiced else 0.42)
+
+        if sum(map(quiet, self.tail)) < 16 or not all(map(quiet, self.tail[-4:])):
+            return False
+        self.sent = True
+        return True
+
+
 class Blend:
     """Mixes a filter's output with the original audio, delayed to line up.
 
@@ -151,6 +193,7 @@ class Blend:
         self._dry = np.zeros(lag, dtype=np.int16)
         self._hold = 0
         self._room_gain = 1.0
+        self.speech_probabilities = ()
 
     def process(self, pcm: bytes) -> bytes:
         np = self._np
@@ -161,6 +204,7 @@ class Blend:
         # RNNoise already suppresses room sound on the wet path. Avoid
         # amplifying it again through the dry blend between phrases.
         probabilities = getattr(self._inner, "speech_probabilities", ())
+        self.speech_probabilities = probabilities
         if probabilities and self._mix and len(wet) == 160 * len(probabilities):
             for i, probability in enumerate(probabilities):
                 if probability >= 0.65:

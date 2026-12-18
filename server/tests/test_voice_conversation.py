@@ -114,6 +114,20 @@ def test_stop_again_after_interruption_and_split_pain(clock):
     assert output.count('{"type":"stop_motion"}') == 2
 
 
+def test_pain_split_across_ai_interruption(clock):
+    session = FakeSession([[
+        msg(server_content=content(input_transcription=NS(text="เจ็"))),
+        msg(server_content=content(interrupted=True)),
+        msg(server_content=content(input_transcription=NS(text="บแล้ว"))),
+        msg(server_content=content(turn_complete=True)),
+    ]])
+    with make_client(clock, session).websocket_connect("/api/voice?deviceId=local") as ws:
+        ws.receive_json()
+        output = read_until_turn_complete(ws)
+        ws.send_json({"type": "end"})
+    assert output.count('{"type":"stop_motion"}') == 1
+
+
 def test_stop_tool_retains_fallback_on_socket_failure():
     from starlette.websockets import WebSocketDisconnect
     import pytest
@@ -127,3 +141,59 @@ def test_stop_tool_retains_fallback_on_socket_failure():
     with pytest.raises(WebSocketDisconnect):
         asyncio.run(voice._downlink(NS(send_json=fail), session, NS(queue_stop=queued.append), "early"))
     assert queued == ["early"]
+
+
+def test_stop_wins_even_if_start_in_same_tool_batch(clock):
+    for names in (("stop_session", "request_session_start"), ("request_session_start", "stop_session")):
+        calls = [call(name, id=str(i)).tool_call.function_calls[0] for i, name in enumerate(names)]
+        session = FakeSession([[msg(tool_call=NS(function_calls=calls)),
+                                msg(server_content=content(turn_complete=True))]])
+        client = make_client(clock, session)
+        with client.websocket_connect("/api/voice?deviceId=d") as ws:
+            ws.receive_json()
+            assert ws.receive_json()["type"] == "stop_motion"
+            read_until_turn_complete(ws)
+            assert client.app.state.service.fetch_command("d") is None
+            assert not session.tool_responses[0][names.index("request_session_start")].response["ok"]
+            ws.send_json({"type": "end"})
+
+
+def test_stop_queue_does_not_wait_for_stalled_socket():
+    import threading
+    for prompt in (call("stop_session"), msg(server_content=content(input_transcription=NS(text="เจ็บ")))):
+        queued = threading.Event()
+        observed = []
+
+        async def stalled(message):
+            observed.append(await asyncio.to_thread(queued.wait, 0.4))
+            raise ConnectionError("stalled socket")
+
+        async def run():
+            try:
+                await voice._downlink(NS(send_json=stalled), FakeSession([[prompt]]),
+                                      NS(queue_stop=lambda device: queued.set()), "d")
+            except ConnectionError:
+                pass
+
+        asyncio.run(run())
+        assert observed == [True]
+
+
+def test_bad_pain_tool_input_never_persists_or_aborts(clock):
+    from app.service import SessionService
+    svc = SessionService(now=clock)
+    for level in ("oops", -1, 11, 4.5, True, [], {}):
+        assert not voice.run_tool(svc, "d", "log_pain_report", {"level": level})["ok"]
+    assert not voice.run_tool(svc, "d", "log_pain_report", {"note": []})["ok"]
+
+
+def test_same_turn_stop_cannot_retarget_the_next_session(clock):
+    session = FakeSession([[call("stop_session"), call("set_rep_target", {"reps": 2}),
+                            msg(server_content=content(turn_complete=True))]])
+    client = make_client(clock, session)
+    with client.websocket_connect("/api/voice?deviceId=local") as ws:
+        ws.receive_json()
+        read_until_turn_complete(ws)
+        assert not session.tool_responses[-1][0].response["ok"]
+        assert client.app.state.service.fetch_target("local") is None
+        ws.send_json({"type": "end"})

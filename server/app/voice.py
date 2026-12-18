@@ -74,7 +74,7 @@ MODEL = os.environ.get("GEMINI_LIVE_MODEL", "gemini-3.8-live")
 BASE_PROMPT = """คุณคือผู้ช่วยเสียงของเครื่อง Med-Flex Auto Smart เครื่องช่วยกายภาพบำบัดข้อเข่าสำหรับผู้สูงอายุที่มีภาวะข้อเข่าเสื่อม
 
 ข้อมูลเครื่อง (ใช้เฉพาะข้อมูลนี้เท่านั้น):
-- เครื่องยกขาขึ้นช้าๆ 7 วินาที ค้างไว้ 10 วินาที ลดขาลง 7 วินาที แล้วพัก 10 วินาที นับเป็น 1 รอบ หนึ่งรอบใช้เวลา 34 วินาที นักกายภาพบำบัดปรับเวลาเหล่านี้ได้
+- เครื่องยกขาขึ้น ค้างไว้ ลดขาลง แล้วพัก นับเป็น 1 รอบ นักกายภาพบำบัดปรับเวลาได้ ถ้าไม่ทราบค่าที่เครื่องใช้อยู่ ห้ามเดาเวลาต่อรอบหรือเวลาที่จะเสร็จ
 - มอเตอร์เร่งและชะลอความเร็วทีละน้อย ขาจึงไม่ถูกกระชาก
 - เครื่องนี้ไม่ใช่เครื่องนวด
 - แผงควบคุมมีปุ่ม RUN สำหรับเริ่มและหยุด ปุ่ม RESET และปุ่มหยุดฉุกเฉินสีแดงซึ่งตัดไฟมอเตอร์ทั้งหมดทันที
@@ -83,7 +83,9 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - ทุกรอบบันทึกลงการ์ดในเครื่อง และส่งเข้าเซิร์ฟเวอร์ผ่าน Wi-Fi เมื่อเชื่อมต่อได้
 - จำนวนรอบเป้าหมายกำหนดโดยนักกายภาพบำบัด
 - แอป Med-Flex บนมือถือดูประวัติการออกกำลังกาย บันทึกระดับความปวด อ่านความรู้เรื่องข้อเข่า ทำแบบทดสอบก่อนและหลังใช้งาน ตั้งเตือนประจำวัน และสั่งเครื่องเริ่มได้
-- คุยกับคุณได้ด้วยการกดปุ่มไมค์ในแอป หรือกดปุ่มสนทนาที่เครื่อง
+- หากผู้ใช้ถามวิธีแชร์คะแนน ในแอปรุ่นที่รองรับ ให้เลือกส่งคะแนนก่อนและหลังที่หน้าบันทึกผลแต่ละครั้ง ต้องผูกเซสชันกับเครื่อง ตั้งเซิร์ฟเวอร์ HTTPS และโทเคนไว้ หากส่งไม่สำเร็จแอปจะลองอีกครั้งตอนซิงก์ ห้ามขอให้ผู้ใช้อ่านโทเคนหรือรหัสผ่านออกเสียง
+- หากแอปกับเครื่องแสดงยอดต่างกัน ให้ตรวจว่าซิงก์แล้ว เลือกเครื่องตรงกัน และผูกรอบกับผู้ป่วยแล้ว แอปดูตามรหัสผู้ป่วย แต่ข้อมูลเสียงสรุปตามเครื่อง ห้ามบอกว่าอ่านข้อมูลส่วนตัวในมือถือได้
+- เมื่อถามว่าเริ่มไม่ได้เพราะอะไร ให้ดู startBlockReason จาก get_session_status ถ้าข้อมูลไม่สด ห้ามสรุปสาเหตุ ถ้ากำลังอัปเดตให้รอ ห้ามแนะนำให้ข้ามระบบป้องกัน
 
 กฎ:
 - ตอบเป็นภาษาไทยเท่านั้น อบอุ่น เป็นกันเอง สุภาพ ลงท้ายด้วย "ค่ะ" ตอบสั้นที่สุด ไม่เกินสองประโยคสั้นๆ ยกเว้นตอนสรุปความก้าวหน้าใช้ได้ไม่เกินสามประโยค เรียกผู้ใช้ว่า "คุณ"
@@ -94,6 +96,7 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - คำถามเรื่องข้อเข่าเสื่อมและการดูแลตัวเอง ให้ตอบจากความรู้ด้านล่างเท่านั้น
 - ห้ามแนะนำจำนวนรอบ ท่าออกกำลังกาย หรือยา และห้ามวินิจฉัยโรค
 - จำนวนรอบที่ทำแล้ว รอบเป้าหมาย และสถานะเครื่อง ต้องมาจาก get_session_status เท่านั้น
+- หาก statusConfirmed เป็น false ให้บอกว่ายังยืนยันสถานะไม่ได้ ห้ามบอกว่าเครื่องหยุดแล้วหรือพร้อมเริ่ม
 - ก่อนเรียก request_session_start ต้องถามผู้ใช้ก่อนว่า "ให้เริ่มเลยไหมคะ" และเรียกเมื่อผู้ใช้ตอบตกลงเท่านั้น
 - ถ้าผู้ใช้บอกว่าเจ็บ ปวด หรือไม่ไหว ให้เรียก stop_session ทันที แล้วเรียก log_pain_report และแนะนำให้แจ้งนักกายภาพบำบัด
 - ถ้าผู้ใช้สั่งหยุด ให้เรียก stop_session ทันทีโดยไม่ต้องถามซ้ำ
@@ -106,7 +109,9 @@ BASE_PROMPT = """คุณคือผู้ช่วยเสียงของ
 - หลังเรียก request_session_start ห้ามบอกว่าเครื่องกำลังทำงาน ให้บอกว่าเครื่องจะให้ผู้ใช้กดปุ่ม RUN ยืนยัน ถ้าผู้ใช้ถามสถานะ ให้เรียก get_session_status
 - เปลี่ยนได้เฉพาะจำนวนรอบเป้าหมาย 1 ถึง 99 รอบ เมื่อผู้ใช้ขอเองเท่านั้น ให้ทวนตัวเลขแล้วถามว่า "ใช่ไหมคะ" และเรียก set_rep_target เมื่อผู้ใช้ตอบยืนยันเท่านั้น
 - ค่าเวลายก ค้าง ลด และพัก เปลี่ยนผ่านคุณไม่ได้ ให้บอกว่านักกายภาพบำบัดเป็นผู้ปรับ
-- เมื่อผู้ใช้ถามเรื่องความก้าวหน้าหรือประวัติ ให้เรียก get_history แล้วสรุปจากข้อมูลเท่านั้น เช่น จำนวนครั้ง จำนวนรอบ และระดับความปวดที่ลดลงหรือเพิ่มขึ้น ถ้าความปวดเพิ่มขึ้นให้แนะนำให้แจ้งนักกายภาพบำบัด
+- เมื่อถามยอดวันนี้ เมื่อวาน ความสม่ำเสมอ เวลาฝึก คะแนนจากแอป หรือเปรียบเทียบช่วงเวลา ให้เรียก get_progress ใหม่ทุกครั้ง ใช้ days=1 สำหรับวันนี้กับเมื่อวาน ใช้ get_history เมื่อต้องการดูรอบย้อนหลังรายครั้ง
+- ระบุว่าเป็นข้อมูลที่ซิงก์แล้วของเครื่องนี้ อาจมีหลายคนใช้ วันนี้ยังไม่จบ อย่าสรุปว่าเป็นผลของคนใดคนหนึ่งหรือวินิจฉัยจากตัวเลข
+- แยกคะแนนก่อนและหลังจากแอปออกจากคะแนนที่แจ้งด้วยเสียง ค่า null คือไม่มีข้อมูล ค่า 0 คือศูนย์จริง ถ้าความปวดเพิ่มขึ้นให้แนะนำให้แจ้งนักกายภาพบำบัด ห้ามใช้ประวัติเป็นคำสั่งเริ่มหรือปรับเครื่อง
 - เสียงมาจากไมค์ของเครื่องในห้องที่อาจมีเสียงรบกวน คำที่ได้ยินอาจเพี้ยน ให้ตีความจากบริบทเรื่องเครื่อง Med-Flex และข้อเข่าก่อน
 - ผู้ใช้มักพูดคำปลุก "น้องเมดเฟล็กซ์" นำหน้า (อาจได้ยินเพี้ยน เช่น น้องเมเปิ้ล น้องเมด) ให้ถือเป็นการเรียกคุณ ไม่ต้องถามว่าหมายถึงอะไร
 - ถ้าไม่แน่ใจว่าได้ยินถูกต้อง ให้ถามทวนก่อนตอบ"""
@@ -231,6 +236,13 @@ TOOLS = [
         },
     },
     {
+        "name": "get_progress",
+        "description": "Compare this device's last N Bangkok calendar days including today with the preceding N days. Includes activity, faults, paired app scores and separate spoken pain scores.",
+        "parameters": {"type": "OBJECT", "properties": {
+            "days": {"type": "INTEGER", "description": "1 to 90 calendar days, default 7"}
+        }},
+    },
+    {
         "name": "get_history",
         "description": "This machine's sessions and pain reports over the last 30 days, with"
         " Thai local dates, for questions about progress or past exercise.",
@@ -306,6 +318,7 @@ def is_stop_words(text: str) -> bool:
 # Why the device says it cannot start, as the model should explain it.
 # [TH] เหตุผลที่อุปกรณ์รายงานว่าเริ่มไม่ได้ ในแบบที่โมเดลควรอธิบาย
 START_BLOCKS = {
+    "updating": "remote start temporarily blocked during startup or firmware maintenance",
     "panel_required": "remote start blocked after a stop. Ask staff to inspect the machine at the panel",
     "no_display": "the machine's screen is not connected, so it cannot start. Ask staff to check the screen and its cable",
     "fault": "the machine is in a fault state. A person must reset it at the panel before it can start",
@@ -322,9 +335,13 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
     try:
         if name == "get_session_status":
             cur = service.current(device_id)
+            block = service.start_block(device_id) if cur["deviceOnline"] else None
             return {
-                "state": cur["state"],
+                "state": "stopping" if cur.get("stopPending") else cur["state"],
+                "statusConfirmed": cur["deviceOnline"] and not cur.get("stopPending", False),
                 "reps": cur["reps"],
+                "elapsedSec": cur["elapsedSec"],
+                "startBlockReason": START_BLOCKS.get(block),
                 "targetReps": cur["targetReps"],
                 "deviceOnline": cur["deviceOnline"],
             }
@@ -341,23 +358,37 @@ def run_tool(service, device_id: str, name: str, args: dict) -> dict:
             return {"ok": True, "note": "the machine lowers the leg to the floor first, then stops"}
         if name == "log_pain_report":
             level = args.get("level")
-            service.report_pain(
-                None if level is None else int(level), args.get("note"), device_id
-            )
+            note = args.get("note")
+            if isinstance(level, str) and level.strip().isdecimal() and len(level.strip()) <= 2:
+                level = int(level)
+            if level is not None and (type(level) is not int or not 0 <= level <= 10):
+                return {"ok": False, "reason": "pain level must be an integer from 0 to 10"}
+            if note is not None and not isinstance(note, str):
+                return {"ok": False, "reason": "pain note must be text"}
+            service.report_pain(level, note, device_id)
             return {"ok": True}
         if name == "set_rep_target":
             # 1-99 only: 0 means "run until stopped", which is not the voice's call.
             # [TH] รับเฉพาะ 1-99 เพราะ 0 คือ "ทำไปเรื่อยๆ จนกว่าจะหยุด" ซึ่งไม่ควรสั่งผ่านเสียง
-            try:
-                reps = int(args.get("reps"))
-            except (TypeError, ValueError):
-                return {"ok": False, "reason": "reps must be a number"}
-            if not 1 <= reps <= 99:
-                return {"ok": False, "reason": "reps must be between 1 and 99"}
-            service.set_target(reps, device_id)
+            reps = args.get("reps")
+            if isinstance(reps, str) and reps.strip().isdecimal() and len(reps.strip()) <= 2:
+                reps = int(reps)
+            if isinstance(reps, float) and reps.is_integer() and 1 <= reps <= 99:
+                reps = int(reps)
+            if type(reps) is not int or not 1 <= reps <= 99:
+                return {"ok": False, "reason": "reps must be an integer between 1 and 99"}
+            service.set_target(reps, device_id, voice=True)
             return {"ok": True, "targetReps": reps}
+        if name == "get_progress":
+            days = args.get("days", 7)
+            if type(days) is not int or not 1 <= days <= 90:
+                return {"ok": False, "reason": "days must be an integer from 1 to 90"}
+            return service.progress(device_id, days)
         if name == "get_history":
-            return service.history(device_id, days=30)
+            history = service.history(device_id, days=30)
+            history["painReports"] = [{"date": p["date"], "level": p["level"]}
+                                      for p in history["painReports"]]
+            return history
     except ConflictError as exc:
         return {"ok": False, "reason": str(exc)}
     return {"ok": False, "reason": f"unknown tool {name}"}
@@ -471,6 +502,7 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
     # NOISE_FILTER (rnnoise by default). Runs in a thread so the model never
     # blocks the event loop. [TH] ตัวตัดเสียงรบกวน รันในเธรดแยกไม่ให้ลูปหลักค้าง
     denoise = await asyncio.to_thread(audio_filter.make_noise_filter, IN_RATE)
+    endpoint = getattr(getattr(ws, "state", None), "endpoint", None)
 
     # VOICE_RECORD=1: "in" is the board's audio as received, "sent" is what goes to
     # Gemini after the server filter. [TH] "in" คือเสียงจากบอร์ดตามที่รับ "sent" คือเสียงที่ส่งให้ Gemini หลังตัวกรอง
@@ -501,6 +533,11 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
         await session.send_realtime_input(
             audio=types.Blob(data=chunk, mime_type=f"audio/pcm;rate={IN_RATE}")
         )
+        # Flush the VAD cache once after a sustained drop. The next packet
+        # can reopen audio immediately, including a quiet stop request.
+        if endpoint and endpoint.feed(chunk, getattr(denoise, "speech_probabilities", ())):
+            await session.send_realtime_input(audio_stream_end=True)
+            log.info("[VOICE] %s speech pause, input flushed", device_id)
 
     try:
         async def on_idle() -> None:
@@ -517,6 +554,10 @@ async def _uplink(ws: WebSocket, session, device_id: str = "") -> None:
 async def _uplink_loop(ws: WebSocket, buf: bytearray, flush, device_id: str, on_idle=None) -> None:
     watch = _watch_for(ws, device_id)
     try:
+        state = getattr(ws, "state", None)
+        if getattr(state, "wake_audio", None):
+            buf.extend(state.wake_audio)
+            state.wake_audio = None
         await _receive_audio(ws, buf, flush, device_id, on_idle, watch)
     finally:
         await watch.reset()
@@ -538,6 +579,14 @@ def _ready(light, ws=None):
 
 async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
     while True:
+        while len(buf) >= IN_CHUNK_BYTES:
+            # Feed the local stop detector before any filtering or Gemini I/O.
+            # This also covers the first confirmed frames after a wake.
+            if os.getenv("VOICE_WATCH_MODEL"):
+                if not watch.active:
+                    await watch.start(guard_only=True)
+                watch.feed(bytes(buf[:IN_CHUNK_BYTES]))
+            await flush(IN_CHUNK_BYTES)
         timer = _conversation(ws)
         timeout = timer.remaining() if timer else IDLE_SEC
         if timeout <= 0:
@@ -568,8 +617,6 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
             # [TH] ส่งให้ผู้ฟังสดทันที ก่อนรวมเป็นก้อน 50 ms ด้านล่าง
             livetap.publish(device_id, "in", msg["bytes"])
             buf += msg["bytes"]
-            while len(buf) >= IN_CHUNK_BYTES:
-                await flush(IN_CHUNK_BYTES)
         elif msg.get("text"):
             try:
                 control = json.loads(msg["text"])
@@ -581,6 +628,10 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                 await watch.start(wake_kws=control.get("wake_kws") is True)
                 continue
             if kind == "resume" and watch.active:
+                endpoint = getattr(getattr(ws, "state", None), "endpoint", None)
+                if endpoint:
+                    endpoint.reset()
+                buf.extend(watch.confirmed_audio())
                 await watch.reset()
                 if timer:
                     timer.activity()
@@ -591,9 +642,9 @@ async def _receive_audio(ws, buf, flush, device_id, on_idle, watch):
                     window.acknowledge(control)
                 continue
             if kind == "stop_audio":
-                # The board heard its stop word while a song played.
-                # [TH] บอร์ดได้ยินคำว่าหยุดระหว่างเล่นเพลง
-                music.stop(device_id)
+                cancel = getattr(getattr(ws, "state", None), "cancel_audio", None)
+                if cancel is not None:
+                    cancel()
                 continue
             if kind == "idle" and on_idle:
                 # The board heard silence: say goodbye, then close (see _downlink).
@@ -628,12 +679,18 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
     # A frame waiting for its playback deadline has already left outq.
     # Invalidate it as well as queued audio when the user interrupts.
     generation = 0
+    producing = muted = False
+    song_end = object()
 
     async def sender() -> None:
         nonlocal playback_until, next_pcm
         while True:
             item = await outq.get()
             frame_generation = generation
+            if item is song_end:
+                # The feeder can finish while the last frames still await credit.
+                release_song()
+                item = {"type": "turn_complete"}
             if isinstance(item, dict):
                 await ws.send_json(item)
                 continue
@@ -676,38 +733,44 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
 
     song = {"task": None, "next": None}  # the feeder task, and a song waiting for turn_complete
 
-    def stop_song() -> None:
-        """End the song now: stop feeding it, empty what is queued, and tell the
-        board to drop what it already holds.
-        [TH] หยุดเพลงทันที เลิกป้อนเสียง ล้างคิว และบอกบอร์ดให้ทิ้งเสียงที่ถืออยู่"""
+    def release_song() -> None:
         task = song["task"]
-        song["task"] = song["next"] = None
-        music.active.pop(device_id, None)
+        song["task"] = None
+        if music.active.get(device_id) is stop_song:
+            music.active.pop(device_id, None)
         if task and not task.done():
             task.cancel()
-            reset_reply()
-            outq.put_nowait({"type": "interrupted"})
+
+    def cancel_audio() -> None:
+        nonlocal muted
+        muted = producing
+        song["next"] = None
+        release_song()
+        reset_reply()
+        _closing.discard(device_id)
+        outq.put_nowait({"type": "interrupted"})
+
+    def stop_song() -> None:
+        song["next"] = None
+        if song["task"] is not None:
+            cancel_audio()
 
     async def feed_song(path) -> None:
         try:
             pcm = await asyncio.to_thread(music.load_pcm, path)
         except Exception as exc:
             log.warning("[VOICE] %s song %s could not be read: %s", device_id, path.name, exc)
+            outq.put_nowait(song_end)
             return
         log.info("[VOICE] %s playing a song, %.0f s", device_id, len(pcm) / (OUT_RATE * 2))
-        music.active[device_id] = stop_song
-        try:
-            for i in range(0, len(pcm), OUT_FRAME_BYTES):
-                while outq.qsize() > 6:  # keep the queue short so a stop acts at once
-                    await asyncio.sleep(0.1)
-                outq.put_nowait(pcm[i : i + OUT_FRAME_BYTES])
-            outq.put_nowait({"type": "turn_complete"})
-        finally:
-            if music.active.get(device_id) == stop_song:
-                music.active.pop(device_id, None)
+        for i in range(0, len(pcm), OUT_FRAME_BYTES):
+            while outq.qsize() > 6:
+                await asyncio.sleep(0.1)
+            outq.put_nowait(pcm[i : i + OUT_FRAME_BYTES])
+        outq.put_nowait(song_end)
 
     async def receiver():
-        nonlocal last_heard, stop_sent, pending
+        nonlocal last_heard, stop_sent, pending, producing, muted
         while True:  # receive() ends after each turn, so loop it
             async for msg in session.receive():
                 sc = msg.server_content
@@ -725,22 +788,31 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                         stop_song()
                         # Give the board the earliest possible signal. Retain the
                         # HTTP fallback even if the socket fails during this send.
-                        try:
-                            await ws.send_json({"type": "stop_motion"})
-                            log.info("[VOICE] %s direct stop sent (transcript)", device_id)
-                        finally:
-                            try:
-                                service.queue_stop(device_id)
-                            except ConflictError:
-                                pass  # the local round may not have reached the server yet
+                        await voice_watch.deliver_stop(
+                            ws, lambda: run_tool(service, device_id, "stop_session", {})
+                        )
+                        log.info("[VOICE] %s direct stop sent (transcript)", device_id)
                     last_heard = "".join((last_heard + heard).split())[-32:]
                     part = {"type": "transcript", "role": "user", "text": heard}
                     await ws.send_json(part)
                     livetap.publish(device_id, "text", part)
                 if msg.tool_call:
                     replies = []
-                    for call in msg.tool_call.function_calls:
-                        if call.name == "play_music":
+                    calls = msg.tool_call.function_calls
+                    has_stop = any(c.name == "stop_session" for c in calls)
+                    if has_stop:
+                        stop_song()
+                        if not stop_sent:
+                            stop_sent = True
+                            stop_result = await voice_watch.deliver_stop(
+                                ws, lambda: run_tool(service, device_id, "stop_session", {})
+                            )
+                        else:
+                            stop_result = run_tool(service, device_id, "stop_session", {})
+                    for call in calls:
+                        if stop_sent and call.name in ("request_session_start", "play_music", "set_rep_target"):
+                            result = {"ok": False, "reason": "stop takes priority this turn"}
+                        elif call.name == "play_music":
                             chosen = music.pick()
                             if chosen is None:
                                 result = {"ok": False, "reason": "no songs are loaded on the server"}
@@ -752,17 +824,14 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                             stop_song()
                             result = {"ok": True}
                         elif call.name == "stop_session":
-                            stop_song()
-                            # The controller can already be moving before the
-                            # server sees its start. Never gate the direct stop
-                            # on database state, or report delivery as a motor ack.
+                            result = stop_result
+                        elif call.name in ("get_progress", "get_history"):
                             try:
-                                if not stop_sent:
-                                    stop_sent = True
-                                    await ws.send_json({"type": "stop_motion"})
-                                    log.info("[VOICE] %s direct stop sent (tool)", device_id)
-                            finally:
-                                result = run_tool(service, device_id, call.name, call.args or {})
+                                result = await asyncio.to_thread(
+                                    run_tool, service, device_id, call.name, call.args or {})
+                            except Exception:
+                                log.warning("[VOICE] history unavailable")
+                                result = {"ok": False, "reason": "server history unavailable, do not guess"}
                         else:
                             result = run_tool(service, device_id, call.name, call.args or {})
                         log.info("[VOICE] %s tool %s -> %s", device_id, call.name, _log_summary(result))
@@ -770,26 +839,39 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                             types.FunctionResponse(id=call.id, name=call.name, response=result)
                         )
                     await session.send_tool_response(function_responses=replies)
-                if msg.data and device_id not in music.active:
+                if msg.data and device_id not in music.active and not muted:
+                    producing = True
+                    endpoint = getattr(getattr(ws, "state", None), "endpoint", None)
+                    if endpoint:
+                        endpoint.sent = True
                     pending += msg.data
                     while len(pending) >= OUT_FRAME_BYTES:
                         outq.put_nowait(bytes(pending[:OUT_FRAME_BYTES]))
                         del pending[:OUT_FRAME_BYTES]
                 if sc is None:
                     continue
-                if sc.output_transcription and sc.output_transcription.text:
+                if not muted and sc.output_transcription and sc.output_transcription.text:
                     part = {"type": "transcript", "role": "ai", "text": sc.output_transcription.text}
                     await ws.send_json(part)
                     livetap.publish(device_id, "text", part)
                 if sc.interrupted or sc.turn_complete:
+                    producing = muted = False
                     livetap.publish(device_id, "text", {"type": "interrupted" if sc.interrupted else "turn_complete"})
                 if sc.interrupted:
+                    # An interruption ends AI playback, not necessarily the
+                    # user's word. Keep fragments until a match or turn end.
+                    if stop_sent:
+                        last_heard = ""
                     stop_sent = False
-                    last_heard = ""
                     _closing.discard(device_id)  # the user spoke over the goodbye
+                    song["next"] = None
+                    release_song()
                     reset_reply()
                     await ws.send_json({"type": "interrupted"})
                 if sc.turn_complete:
+                    endpoint = getattr(getattr(ws, "state", None), "endpoint", None)
+                    if endpoint:
+                        endpoint.reset()
                     if len(pending) >= 2:
                         outq.put_nowait(bytes(pending[: len(pending) - len(pending) % 2]))
                     pending.clear()
@@ -801,9 +883,13 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
                     last_heard = ""
                     stop_sent = False
                     if song["next"] is not None:
+                        music.active[device_id] = stop_song
                         song["task"] = asyncio.create_task(feed_song(song["next"]))
                         song["next"] = None
 
+    state = getattr(ws, "state", None)
+    if state is not None:
+        state.cancel_audio = cancel_audio
     # A broken socket must also end an idle receive with no next turn.
     tasks = [asyncio.create_task(sender()), asyncio.create_task(receiver())]
     try:
@@ -815,7 +901,9 @@ async def _downlink(ws: WebSocket, session, service, device_id: str) -> None:
         _closing.discard(device_id)
         if song["task"]:
             tasks.append(song["task"])
-        stop_song()
+        if state is not None and getattr(state, "cancel_audio", None) is cancel_audio:
+            state.cancel_audio = None
+        release_song()
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
@@ -954,6 +1042,7 @@ async def _monitor_until_wake(ws: WebSocket, device_id: str) -> bool:
             if kind == "watch":
                 await watch.start(wake_kws=control.get("wake_kws") is True)
             elif kind == "resume" and watch.active:
+                ws.state.wake_audio = watch.confirmed_audio()
                 return True
             elif kind == "end":
                 return False
@@ -966,14 +1055,14 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
     _standby_ws[device_id] = ws
     try:
         if old is not None:
-            try:
-                await old.close()
-            except (WebSocketDisconnect, RuntimeError, OSError):
-                pass
             previous = getattr(old.state, "relay", None)
             if previous and not previous.done():
                 previous.cancel()
                 await asyncio.gather(previous, return_exceptions=True)
+            try:
+                await asyncio.wait_for(old.close(), timeout=0.5)
+            except (WebSocketDisconnect, RuntimeError, OSError, asyncio.TimeoutError):
+                pass
         while _standby_ws.get(device_id) is ws:
             try:
                 msg = await ws.receive()
@@ -990,17 +1079,28 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
             if m.get("type") == "capabilities":
                 await ws.send_json({"type": "capabilities", "light": True})
             elif m.get("type") in ("begin", "monitor"):
+                ws.state.wake_audio = None
                 ws.state.monitor = m["type"] == "monitor"
                 ws.state.light = ws.state.monitor or m.get("light") is True
                 if ws.state.monitor:
                     try:
-                        if not await _monitor_until_wake(ws, device_id):
+                        # A replacement board must be able to release the detector
+                        # even when the old socket never produces a disconnect frame.
+                        ws.state.relay = asyncio.create_task(_monitor_until_wake(ws, device_id))
+                        if not await ws.state.relay:
                             await ws.send_json({"type": "light_closed"})
                             continue
+                    except asyncio.CancelledError:
+                        if _standby_ws.get(device_id) is ws:
+                            raise
+                        return
                     except WebSocketDisconnect:
                         return
+                    finally:
+                        ws.state.relay = None
                 if _standby_ws.get(device_id) is not ws:
                     return
+                ws.state.endpoint = audio_filter.PhraseEnd() if ws.state.light else None
                 relay = asyncio.create_task(_serve(ws, device_id, bool(m.get("checkin")), keep_open=True))
                 ws.state.relay = relay
                 try:
@@ -1009,7 +1109,10 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
                     if _standby_ws.get(device_id) is ws:
                         raise
                     return
-                ws.state.conversation_idle = None
+                finally:
+                    ws.state.conversation_idle = None
+                    ws.state.wake_audio = None
+                    ws.state.endpoint = None
                 if ws.state.light and _standby_ws.get(device_id) is ws and ws.client_state.name == "CONNECTED":
                     await ws.send_json({"type": "light_closed"})
     finally:
@@ -1018,28 +1121,36 @@ async def _standby(ws: WebSocket, device_id: str) -> None:
 
 
 async def _serve(ws: WebSocket, deviceId: str, checkin: bool, keep_open: bool) -> None:
-    closing = getattr(ws.app.state.service, "closing", False)
-    old = _holder.get(deviceId)
-    if (
-        deviceId in _open
-        and old is not None
-        and time.monotonic() - _last_rx.get(deviceId, 0.0) >= STALE_TAKEOVER_SEC
-    ):
-        log.info("[VOICE] %s old conversation silent, taken over by a new connection", deviceId)
-        _open.discard(deviceId)
-        try:
-            await old.close()
-        except Exception:  # already gone
-            pass
-    if closing or deviceId in _open or len(_open) >= MAX_CONVERSATIONS:
+    service = ws.app.state.service
+    # Share admission with the update supervisor. Reserve a stale slot before
+    # awaiting the old socket so neither an update nor another caller can take it.
+    # [TH] จองช่องเดิมก่อนรอปิดสายเก่า เพื่อไม่ให้อัปเดตแทรกระหว่างเปลี่ยนสาย
+    with service._lock:
+        old = _holder.get(deviceId)
+        takeover = (
+            deviceId in _open
+            and old is not None
+            and time.monotonic() - _last_rx.get(deviceId, 0.0) >= STALE_TAKEOVER_SEC
+        )
+        admitted = not service.closing and (
+            takeover or (deviceId not in _open and len(_open) < MAX_CONVERSATIONS)
+        )
+        if admitted:
+            _open.add(deviceId)
+            _holder[deviceId] = ws
+            _last_rx[deviceId] = time.monotonic()
+    if not admitted:
         await ws.send_json({"type": "error", "code": "busy"})
         if not keep_open:
             await ws.close()
         return
-    _open.add(deviceId)
-    _holder[deviceId] = ws
-    _last_rx[deviceId] = time.monotonic()
     try:
+        if takeover:
+            log.info("[VOICE] %s replacing silent conversation", deviceId)
+            try:
+                await asyncio.wait_for(old.close(), timeout=1.0)
+            except Exception:  # already gone or unreachable
+                pass
         await _converse(ws, deviceId, checkin, keep_open)
     finally:
         # Only the current holder frees the slot: a taken-over conversation ending
@@ -1105,8 +1216,9 @@ async def _converse(
             )
             if connection and not light:
                 await _begin(session, service, deviceId, checkin)
-            if os.getenv("VOICE_WATCH_MODEL"):
-                ws.state.playback = voice_watch.PlaybackReference(6 if getattr(ws.state, "pcm_window", None) else 4)
+            # The lightweight wake detector also needs the outgoing PCM when
+            # the board returns to watch while the speaker is still draining.
+            ws.state.playback = voice_watch.PlaybackReference(6 if getattr(ws.state, "pcm_window", None) else 4)
             tasks = [
                 asyncio.create_task(_uplink(ws, session, deviceId)),
                 asyncio.create_task(_downlink(ws, session, service, deviceId)),

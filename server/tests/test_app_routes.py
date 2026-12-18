@@ -54,7 +54,9 @@ def test_full_app_controlled_flow(clock):
     assert view["deviceOnline"] is True
     session_id = view["sessionId"]
 
-    assert client.post("/api/sessions/stop").status_code == 202
+    stopped = client.post("/api/sessions/stop")
+    assert stopped.status_code == 202
+    assert stopped.json()["sessionId"] == session_id
     assert client.get("/api/device/command").json()["command"] == "stop"
     client.post(
         "/api/device/event", json={"type": "stopped", "elapsedSec": 120, "reps": 11}

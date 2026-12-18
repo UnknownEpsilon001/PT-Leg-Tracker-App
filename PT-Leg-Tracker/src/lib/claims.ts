@@ -2,7 +2,7 @@
 // Queue of sessions whose claim has not landed yet, retried on the next save or sync.
 // The server only lists claimed sessions for a patient, so a dropped claim would
 // otherwise remove the session from that patient's history for good.
-import { DeviceError, claimSession } from './device'
+import { DeviceError, claimSession, type SessionScores } from './device'
 import { loadJson, saveJson } from './storage'
 
 const KEY = 'pendingClaims'
@@ -15,27 +15,55 @@ const KEY = 'pendingClaims'
 interface PendingClaim {
   sessionId: string
   patientCode: string
+  server?: string
+  scores?: SessionScores
 }
 
-export async function queueClaim(sessionId: string, patientCode: string): Promise<void> {
-  const list = await loadJson<PendingClaim[]>(KEY, [])
-  if (!list.some((c) => c.sessionId === sessionId))
-    await saveJson(KEY, [...list, { sessionId, patientCode }])
+// Foreground sync and the save button can otherwise overwrite each other's queue.
+let tail = Promise.resolve()
+function serial<T>(work: () => Promise<T>) {
+  const next = tail.then(work)
+  tail = next.then(() => {}, () => {})
+  return next
+}
+const endpoint = (url: string) => url.trim().replace(/\/+$/, '')
+
+export function queueClaim(sessionId: string, patientCode: string, server?: string, scores?: SessionScores) {
+  return serial(async () => {
+    if (scores && !server) throw new Error('Missing feedback destination')
+    const list = await loadJson<PendingClaim[]>(KEY, [])
+    const destination = server ? endpoint(server) : undefined
+    if (!list.some((c) => c.sessionId === sessionId && c.server === destination))
+      await saveJson(KEY, [...list, { sessionId, patientCode, server: destination, scores }])
+  })
 }
 
-// [TH] ลองผูกทุกเซสชันในคิว เก็บไว้เฉพาะอันที่ยังไม่สำเร็จ ; 404 = เซิร์ฟเวอร์ไม่รู้จักเซสชันนี้ ลองไปก็ไม่สำเร็จ จึงทิ้ง
-// Retries every queued claim and keeps the ones that still fail. A 404 means
-// the server does not know the session, so retrying can never succeed: drop it.
-export async function flushClaims(serverUrl: string): Promise<void> {
+export function clearPendingScores() {
+  return serial(async () => {
+    const list = await loadJson<PendingClaim[]>(KEY, [])
+    await saveJson(KEY, list.filter((c) => !c.scores))
+  })
+}
+
+export function flushClaims(serverUrl: string) {
+  return serial(() => flush(endpoint(serverUrl)))
+}
+
+async function flush(serverUrl: string) {
   const list = await loadJson<PendingClaim[]>(KEY, [])
-  if (list.length === 0) return
+  if (list.length === 0) return true
   const left: PendingClaim[] = []
   for (const c of list) {
+    if ((c.server && c.server !== serverUrl) || (c.scores && !c.server)) {
+      left.push(c)
+      continue
+    }
     try {
-      await claimSession(serverUrl, c.sessionId, c.patientCode)
+      await claimSession(serverUrl, c.sessionId, c.patientCode, c.scores)
     } catch (e) {
-      if (!(e instanceof DeviceError && e.kind === 'not-found')) left.push(c)
+      if (c.scores || !(e instanceof DeviceError && e.kind === 'not-found')) left.push(c)
     }
   }
   await saveJson(KEY, left)
+  return !left.some((c) => c.scores && c.server === serverUrl)
 }

@@ -43,7 +43,7 @@ $to = Join-Path $root "pt-leg-display"
 #      ตอนนี้มีคอมเมนต์กำกับไว้ทั้งสองไฟล์แล้ว ซึ่งเป็นสิ่งเดียวที่ยึดความสัมพันธ์นี้ไว้
 #      สคริปต์นี้บังคับให้ตรงกันไม่ได้ เพราะไม่ใช่ไฟล์ที่สคริปต์นี้ดูแลหรือแก้ได้
 #      การตรวจแบบไม่บังคับด้านล่างจะอ่านทั้งสองไฟล์แล้วบอกออกมาถ้าคอมเมนต์ใดหายไป แทนการปล่อยผ่านเงียบๆ
-$shared = @("link.h", "link_age.h", "link.cpp", "settings.h", "build_id.h")
+$shared = @("link.h", "link_age.h", "link.cpp", "settings.h", "build_id.h", "server_ca.h", "ota_key.h", "ota_policy.h", "ota_agent.h", "ota_agent.cpp")
 
 # Soft, informational only — never changes the exit code. -Check's exit code is
 # reserved for the byte-identical $shared files above; failing the build over a

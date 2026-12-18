@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 
 from . import db
 from .db import DEFAULT_DEVICE_ID
-from .state import DeviceState
+from .state import COMMAND_TTL_SEC, DeviceState
 
 AUTO_CLOSE_AFTER_SEC = 60
 # An idle heartbeat closes an open session only once the session is this old: a
@@ -35,6 +35,13 @@ RECENT_SESSION_SEC = 15 * 60
 DEVICE_TZ = timezone(timedelta(hours=7))
 
 
+def _start_blocked(block: str | None, command: str | None) -> bool:
+    # The controller supports standalone app starts, but voice needs a display.
+    return block in ("panel_required", "fault", "start_stuck", "updating") or (
+        block == "no_display" and command == "voice_start"
+    )
+
+
 def _locked(method):
     """Run the method under the service lock.
 
@@ -48,6 +55,10 @@ def _locked(method):
     @functools.wraps(method)
     def wrapper(self, *args, **kwargs):
         with self._lock:
+            if not self._restored_stops:
+                for row in db.load_stops(self._now(), COMMAND_TTL_SEC):
+                    self._device(row["device_id"]).restore_stop(row["command_id"], row["queued_at"])
+                self._restored_stops = True
             return method(self, *args, **kwargs)
 
     return wrapper
@@ -60,8 +71,10 @@ class ConflictError(Exception):
 class SessionService:
     def __init__(self, now=time.time):
         self._now = now
+        self._started_at = now()
         self._lock = threading.RLock()
         self._devices: dict[str, DeviceState] = {}
+        self._restored_stops = False
         # Set once a server update is about to restart the process: no new
         # remote start or voice call is admitted after that.
         # [TH] ตั้งเมื่อการอัปเดตกำลังจะรีสตาร์ตโปรเซส หลังจากนั้นไม่รับคำสั่งเริ่มหรือการโทรเสียงใหม่
@@ -111,12 +124,15 @@ class SessionService:
         return self._device(device_id).fetch_desired_target()
 
     @_locked
-    def set_target(self, reps: int, device_id: str = DEFAULT_DEVICE_ID) -> None:
+    def set_target(self, reps: int, device_id: str = DEFAULT_DEVICE_ID, *, voice: bool = False) -> None:
         # Never a ConflictError: the target is editable while a session runs, and
         # the controller applies a lowered one at the end of the current rest.
         # [TH] ไม่เคยชนสถานะ เพราะแก้เป้าหมายได้ระหว่างที่รอบกำลังเดิน
         #      และคอนโทรลเลอร์จะใช้ค่าที่ปรับลดลงเมื่อสิ้นสุดการพักครั้งปัจจุบัน
-        self._device(device_id).set_desired_target(reps)
+        dev = self._device(device_id)
+        if voice and (dev.pending_command() == "stop" or dev.motion_unconfirmed):
+            raise ConflictError("wait for confirmed motion status before changing target")
+        dev.set_desired_target(reps)
 
     @_locked
     def set_timings(self, timings: dict, device_id: str = DEFAULT_DEVICE_ID) -> None:
@@ -191,32 +207,48 @@ class SessionService:
         stale_event = bool(
             uid and open_session is not None and open_session["uid"] and open_session["uid"] != uid
         )
-        if not stale_event:
-            dev.heartbeat("idle", elapsed_sec, reps, target=dev.live_target)
-            dev.stopped_at = self._now()
-            # A stop stays fetchable until this transition confirms that the device
-            # acted. This makes one lost command response harmless.
-            # [TH] คำสั่งหยุดจะยังถูกส่งซ้ำจนกว่าเหตุการณ์นี้ยืนยันว่าเครื่องทำตามแล้ว
-            dev.clear_pending_command("stop")
-            # a start cannot be in flight across a completed session
-            dev.clear_start_in_flight()
-            dev.healed_session_id = None
+        if named is not None and named["ended_at"] is not None:
+            return named["id"]  # A replay cannot acknowledge a later stop.
         # A stopped event that names its session closes that one and nothing else.
         # Closing "the newest open one" let a late stop for an old session end the
         # session that had started after it, with the old one's numbers.
         # [TH] เหตุการณ์ stopped ที่ระบุหมายเลขรอบจะปิดเฉพาะรอบนั้น ไม่ใช่ "รอบล่าสุดที่เปิดอยู่"
         #      ซึ่งเคยทำให้คำสั่งหยุดที่มาช้าของรอบเก่าไปปิดรอบที่เริ่มทีหลังด้วยตัวเลขของรอบเก่า
         if named is not None:
-            if named["ended_at"] is None:
-                db.close_session(named["id"], self._iso_now(), elapsed_sec, reps)
+            db.close_session(named["id"], self._iso_now(), elapsed_sec, reps)
+            if not stale_event:
+                self._mark_stopped(device_id, elapsed_sec, reps)
             return named["id"]
-        if open_session is None or stale_event:
+        if stale_event:
+            return None
+        if open_session is None:
+            # An unknown tagged report cannot identify a command in transit.
+            if uid and (dev.start_in_flight() or dev.pending_command() == "stop"):
+                return None
+            self._mark_stopped(device_id, elapsed_sec, reps)
             return None
         # A stop that names a session the server never saw is not for the open one,
         # unless that one carries no uid (a pre-uid device, or a healed row).
         # [TH] stop ที่ระบุรอบที่เซิร์ฟเวอร์ไม่รู้จัก ไม่ใช่ของรอบที่เปิดอยู่ ยกเว้นรอบนั้นไม่มี uid
-        db.close_session(open_session["id"], self._iso_now(), elapsed_sec, reps)
+        # Persist the first known UID with the close so delayed events and SD
+        # uploads find this same row even when START never arrived.
+        db.close_session(open_session["id"], self._iso_now(), elapsed_sec, reps, uid=uid)
+        self._mark_stopped(device_id, elapsed_sec, reps)
         return open_session["id"]
+
+    def _mark_stopped(self, device_id: str, elapsed_sec: int, reps: int) -> None:
+        dev = self._device(device_id)
+        if dev.pending_command() == "stop":
+            db.forget_stop(device_id, dev.command_id)
+        dev.heartbeat("idle", elapsed_sec, reps, target=dev.live_target)
+        dev.stopped_at = self._now()
+        # A stop stays fetchable until this transition confirms that the device
+        # acted. This makes one lost command response harmless.
+        # [TH] คำสั่งหยุดจะยังถูกส่งซ้ำจนกว่าเหตุการณ์นี้ยืนยันว่าเครื่องทำตามแล้ว
+        dev.clear_pending_command("stop")
+        # a start cannot be in flight across a completed session
+        dev.clear_start_in_flight()
+        dev.healed_session_id = None
 
     @_locked
     def handle_upload(
@@ -274,7 +306,7 @@ class SessionService:
         started = started.astimezone(timezone.utc)
         ended = ended.astimezone(timezone.utc)
         code = patient_code if patient_code and patient_code != "-" else None
-        return db.record_device_session(
+        session_id = db.record_device_session(
             device_id,
             uid,
             started.isoformat(),
@@ -284,6 +316,9 @@ class SessionService:
             fault,
             code,
         )
+        if live is not None and live["ended_at"] is None:
+            self._mark_stopped(device_id, duration_sec, reps)
+        return session_id
 
     @_locked
     def handle_heartbeat(
@@ -297,10 +332,18 @@ class SessionService:
     ) -> None:
         dev = self._device(device_id)
         dev.start_block = start_block
-        if start_block in ("panel_required", "fault"):
-            dev.cancel_start()  # no replay after a local safety stop, preserve pending STOP
+        if _start_blocked(start_block, dev.pending_command()):
+            # Withdraw retries, but a fetched START may already be in transit.
+            # Keep STOP available until acknowledgement or expiry.
+            dev.clear_pending_start()
         prev_elapsed = dev.live_elapsed_sec
         prev_reps = dev.live_reps
+        open_session = db.get_open_session(device_id) if state == "idle" else None
+        if open_session is not None and self._age_sec(open_session) < HEAL_GRACE_SEC:
+            # Accept connectivity and target acknowledgements without letting a
+            # pre-start idle packet reset the running counters.
+            dev.heartbeat("running", prev_elapsed, prev_reps, target=target)
+            return
         dev.heartbeat(state, elapsed_sec, reps, target=target)
         if state == "running":
             # heal: the device is running but its started event never arrived.
@@ -309,17 +352,23 @@ class SessionService:
             # [TH] เยียวยา: เครื่องกำลังทำงานแต่เหตุการณ์ started ไม่มาถึง ถ้าไม่มีแถว เซิร์ฟเวอร์จะบอกว่าว่าง
             #      ปฏิเสธคำสั่งหยุด และยอมให้อัปเดตรีสตาร์ตกลางรอบ เหตุการณ์ started ที่มาช้าจะรับแถวนี้ไปใช้
             settled = dev.stopped_at is None or self._now() - dev.stopped_at > STOP_SETTLE_SEC
-            if settled and db.get_open_session(device_id) is None:
+            if db.get_open_session(device_id) is None:
+                if not settled:
+                    # Could be an old packet or a new run with a lost START.
+                    # Keep STOP available without creating a phantom session.
+                    dev.motion_unconfirmed = True
+                    dev.clear_pending_start()
+                    return
                 started = datetime.fromtimestamp(
                     self._now() - max(elapsed_sec, 0), tz=timezone.utc
                 ).isoformat()
                 origin = "app" if dev.start_in_flight() else "device"
                 dev.healed_session_id = db.create_session(started, origin, device_id)
+                dev.cancel_start()  # Running confirms START even if its event was lost.
         if state == "idle":
             # heal: device idle but a session is still open (lost 'stopped' event)
             # [TH] เยียวยา: อุปกรณ์ว่างแต่ยังมีเซสชันเปิดค้าง (เหตุการณ์ 'stopped' หาย) จึงปิดให้
-            open_session = db.get_open_session(device_id)
-            if open_session is not None and self._age_sec(open_session) >= HEAL_GRACE_SEC:
+            if open_session is not None:
                 db.close_session(
                     open_session["id"], self._iso_now(), prev_elapsed, prev_reps
                 )
@@ -345,22 +394,20 @@ class SessionService:
             raise ConflictError("server is restarting for an update")
         if db.get_open_session(device_id) is not None:
             raise ConflictError("session already running")
-        if dev.start_block in ("panel_required", "fault"):
+        if _start_blocked(dev.start_block, command):
             raise ConflictError("remote start blocked until the machine is checked at the panel")
         # A fetched start can be cancelled before the first session event.
         # Preserve its stop across retries, even when the session still looks idle.
         if dev.pending_command() == "stop":
             raise ConflictError("stop pending")
+        if dev.motion_unconfirmed:
+            raise ConflictError("waiting for motion status after disconnect")
         if dev.start_pending():
             raise ConflictError("start already queued")
         if dev.start_in_flight():
             raise ConflictError("start in progress")
-        # set before queuing the command so a device that fetches on its very
-        # next poll already sees the target in the same response
-        # [TH] ตั้งค่าก่อนคิวคำสั่ง เพื่อให้อุปกรณ์ที่ถามทันทีในรอบถัดไปเห็นเป้าหมายในคำตอบเดียวกัน
-        if target_reps is not None:
-            dev.set_desired_target(target_reps)
-        dev.queue_command(command)
+        # A one-run override must leave with START, never become a settings edit.
+        dev.queue_command(command, start_target=target_reps)
 
     @_locked
     def start_block(self, device_id: str = DEFAULT_DEVICE_ID) -> str | None:
@@ -373,26 +420,31 @@ class SessionService:
         return dev.start_block if dev.device_online() else None
 
     @_locked
-    def queue_stop(self, device_id: str = DEFAULT_DEVICE_ID) -> None:
+    def queue_stop(self, device_id: str = DEFAULT_DEVICE_ID) -> str | None:
         self._auto_close_if_silent(device_id)
         dev = self._device(device_id)
-        if db.get_open_session(device_id) is None:
+        active = db.get_open_session(device_id)
+        if active is None and not dev.motion_unconfirmed and dev.pending_command() != "stop":
             # A stop before the start became a session cancels the start. Without
             # this the start kept repeating to the device for up to 30 s after the
             # user pressed stop, and the leg could still lift.
             # [TH] stop ก่อนที่ start จะกลายเป็นรอบ คือการยกเลิก start ไม่อย่างนั้น start ยังถูกส่งซ้ำอีกถึง 30 วินาที
             if dev.start_pending() or dev.start_in_flight():
-                if dev.cancel_start():
-                    dev.queue_command("stop")  # the device may already be moving
-                return
-            raise ConflictError("no session running")
+                if not dev.cancel_start():
+                    return None
+            else:
+                raise ConflictError("no session running")
+        queued_at = self._now()
         dev.queue_command("stop")
+        db.save_stop(device_id, dev.command_id, queued_at)
+        return active["id"] if active is not None else None
 
     @_locked
     def current(self, device_id: str = DEFAULT_DEVICE_ID) -> dict:
         self._auto_close_if_silent(device_id)
         dev = self._device(device_id)
-        online = dev.device_online()
+        online = dev.status_fresh() and not dev.motion_unconfirmed
+        stop_status = {"stopPending": True} if dev.pending_command() == "stop" else {}
         open_session = db.get_open_session(device_id)
         # An edit the device has not yet echoed back over a heartbeat must
         # still show up here immediately: the app's re-read after setTarget()
@@ -407,6 +459,7 @@ class SessionService:
         target_reps = desired_target if desired_target is not None else dev.live_target
         if open_session is not None:
             return {
+                **stop_status,
                 "sessionId": open_session["id"],
                 "state": "running",
                 "elapsedSec": dev.live_elapsed_now(),
@@ -420,6 +473,7 @@ class SessionService:
             else "idle"
         )
         return {
+            **stop_status,
             "sessionId": None,
             "state": state,
             "elapsedSec": 0,
@@ -430,20 +484,23 @@ class SessionService:
 
     @_locked
     def busy(self) -> bool:
-        """True while a server update would interrupt something: a start on its
-        way to a device, or an open session on a device that is still online.
-        A session left open by a device that went silent does not count, or one
-        unplugged machine would block updates for good.
+        """Keep updates out of command delivery and the session recovery window.
 
-        [TH] จริงเมื่อการอัปเดตเซิร์ฟเวอร์จะขัดงานที่ทำอยู่: มีคำสั่งเริ่มกำลังไปที่เครื่อง
-             หรือมีเซสชันเปิดอยู่บนเครื่องที่ยังออนไลน์ เซสชันค้างของเครื่องที่เงียบไปไม่นับ
+        [TH] รอคำสั่งที่ยังค้างและให้เวลาบอร์ดเชื่อมกลับก่อนอัปเดต
         """
         for dev in self._devices.values():
-            if dev.start_pending() or dev.start_in_flight():
+            if dev.pending_command() is not None or dev.start_in_flight():
                 return True
-        return any(
-            self._device(device_id).device_online() for device_id in db.open_session_devices()
-        )
+            if dev.motion_unconfirmed and dev.status_fresh():
+                return True
+        for device_id in db.open_session_devices():
+            silent = self._device(device_id).seconds_since_heartbeat()
+            if silent is None:
+                # A persisted session may predate this server process.
+                silent = self._now() - self._started_at
+            if silent <= AUTO_CLOSE_AFTER_SEC:
+                return True
+        return False
 
     @_locked
     def report_pain(
@@ -531,6 +588,24 @@ class SessionService:
             "painReports": pain,
         }
 
+    def progress(self, device_id: str, days: int) -> dict:
+        now = datetime.fromtimestamp(self._now(), tz=DEVICE_TZ)
+        today = now.replace(hour=0, minute=0, second=0, microsecond=0)
+        first = today - timedelta(days=days-1)
+        previous = first - timedelta(days=days)
+        current, prior = db.progress(device_id, *[
+            dt.astimezone(timezone.utc).isoformat()
+            for dt in (previous, first, now + timedelta(microseconds=1))
+        ])
+        return {
+            "scope": "this device, all users, finished sessions by start date",
+            "asOfBangkok": now.isoformat(timespec="seconds"),
+            "days": days,
+            "current": {"from": first.date().isoformat(), "through": now.date().isoformat(), **current},
+            "previous": {"from": previous.date().isoformat(),
+                         "through": (first - timedelta(days=1)).date().isoformat(), **prior},
+        }
+
     @_locked
     def claim(self, session_id: str, patient_code: str) -> bool:
         return db.claim_session(session_id, patient_code)
@@ -560,11 +635,15 @@ class SessionService:
         # [TH] ปิดเซสชันอัตโนมัติถ้าอุปกรณ์เงียบนานเกินกำหนด (ป้องกันเซสชันค้างค้าง)
         dev = self._device(device_id)
         silent_for = dev.seconds_since_heartbeat()
-        if silent_for is None or silent_for <= AUTO_CLOSE_AFTER_SEC:
+        if silent_for is None:
+            # Allow persisted sessions the same recovery window as busy().
+            silent_for = self._now() - self._started_at
+        if silent_for <= AUTO_CLOSE_AFTER_SEC:
             return
         open_session = db.get_open_session(device_id)
         if open_session is not None:
             db.close_session(
                 open_session["id"], self._iso_now(), dev.live_elapsed_sec, dev.live_reps
             )
+            dev.motion_unconfirmed = True
             dev.live_state = "idle"

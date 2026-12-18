@@ -1,6 +1,7 @@
 // Host test: compile alongside pt-leg-controller/session.cpp.
 #include "../pt-leg-controller/motion_guard.h"
 #include <cassert>
+#include <initializer_list>
 #include <cstdio>
 
 int main() {
@@ -53,5 +54,26 @@ int main() {
   completed.setSessionTarget(1);
   for (uint32_t t = 100; t <= 41000; t += 100) completed.tick(t);
   assert(completed.finalReachedTarget() && completed.finalReps() == 1 && !completed.finalFaulted());
-  puts("motion guard passed");
+  MotionGuard::stopCycle(completed, 41001);
+  assert(completed.reps() == 1);
+  MotionGuard::stopCycle(s, 30001);
+  assert(s.faulted());
+  // Sweep every millisecond of the first cycle, including millis() rollover.
+  for (uint32_t base : {0u, 0xffffc000u}) {
+    for (uint32_t t = 0; t <= 41000; ++t) {
+      SessionSM cycle;
+      cycle.start(base);
+      for (uint32_t edge : {7000u, 14000u, 24000u, 31000u}) {
+        if (edge >= t) break;
+        cycle.tick(base + edge);
+      }
+      MotionGuard::stopCycle(cycle, base + t);
+      cycle.tick(base + t);
+      assert(cycle.phase() == Phase::Idle || cycle.phase() == Phase::SafeLower);
+      MotionGuard::stopCycle(cycle, base + t + 1);
+      cycle.tick(base + t + 7000);
+      assert(cycle.phase() == Phase::Idle);
+    }
+  }
+  puts("motion guard passed (82002 stop timings)");
 }

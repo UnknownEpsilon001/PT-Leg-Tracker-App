@@ -43,6 +43,7 @@ export interface PainLog {
 }
 
 export interface CurrentSession {
+  stopPending?: boolean
   sessionId: string | null
   state: 'idle' | 'starting' | 'running'
   elapsedSec: number

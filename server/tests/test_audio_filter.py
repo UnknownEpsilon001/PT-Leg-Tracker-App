@@ -181,6 +181,58 @@ def test_voice_resampling_preserves_onsets_and_bandwidth():
         assert 0.9 < gain < 1.02
 
 
+def test_phrase_end_needs_sustained_speech_then_a_pause():
+    detector = audio_filter.PhraseEnd()
+    speech, room = tone(500, 800, 6000), tone(100, 800, 700)
+    for _ in range(40):
+        assert not detector.feed(room, [0.1] * 5)
+    for _ in range(12):
+        assert not detector.feed(speech, [0.9] * 5)
+    for _ in range(10):
+        assert not detector.feed(room, [0.2] * 5)
+    for _ in range(6):
+        assert not detector.feed(speech, [0.9] * 5)
+    assert sum(detector.feed(room, [0.2] * 5) for _ in range(50)) == 1
+    detector.reset()
+    for _ in range(30):
+        assert not detector.feed(speech, [0.9] * 5)
+
+
+def test_pause_flushes_once_per_wake_and_keeps_later_audio(clock, monkeypatch):
+    class Filter:
+        def process(self, data):
+            self.speech_probabilities = [0.95 if peak(data) > 2000 else 0.1] * 5
+            return data
+
+    class Session(FakeSession):
+        def __init__(self):
+            super().__init__([])
+            self.ends = []
+
+        async def send_realtime_input(self, audio=None, text=None, audio_stream_end=False):
+            if audio_stream_end:
+                self.ends.append(len(self.audio))
+            await super().send_realtime_input(audio, text)
+
+    monkeypatch.setattr(audio_filter, "make_noise_filter", lambda rate: Filter())
+    session = Session()
+    client = make_client(clock, session)
+    speech, room = tone(400, 800, 5000), tone(80, 800, 800)
+    with client.websocket_connect("/api/voice?deviceId=noisy&standby=1") as ws:
+        ws.send_json({"type": "begin", "light": True})
+        assert ws.receive_json()["light"]
+        for _ in range(2):
+            ws.send_bytes(speech * 8 + room * 30 + speech)
+            ws.send_json({"type": "watch"})
+            assert ws.receive_json()["type"] == "watch_ready"
+            ws.send_json({"type": "resume"})
+        ws.send_json({"type": "end"})
+        assert ws.receive_json()["type"] == "light_closed"
+    # 16 quiet frames in an 18-frame window, repeated after resume.
+    assert session.ends == [24, 63]
+    assert session.audio == ([speech] * 8 + [room] * 30 + [speech]) * 2
+
+
 def test_room_noise_recedes_without_muting_the_wet_speech(monkeypatch):
     import numpy as np
     monkeypatch.setenv("NOISE_FILTER", "rnnoise")

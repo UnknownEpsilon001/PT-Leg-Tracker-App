@@ -1,5 +1,7 @@
 node_modules/
 firmware/.build/
+firmware/.signing/
+server/ota-releases/
 PT-Leg-Tracker/.app-build/
 PT-Leg-Tracker/output/
 /release/

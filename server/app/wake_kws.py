@@ -17,7 +17,7 @@ def weights():
         return tuple(data[name] for name in ("w1", "b1", "w2", "b2", "output", "outputBias"))
 
 
-def score(pcm):
+def score(pcm, *, suppress_room=False):
     x = np.frombuffer(pcm, dtype="<i2")
     n = x.size // 320 * 320
     if n < 20 * 960:
@@ -26,7 +26,13 @@ def score(pcm):
     power = abs(np.fft.rfft(frames, 512)) ** 2
     bands = np.add.reduceat(power, _EDGES, axis=1)[:, :-1] / np.diff(_EDGES)
     # Evaluate all three possible pooling offsets, 20 ms apart.
-    pooled = np.log1p(sliding_window_view(bands, 3, axis=0).mean(-1))
+    energy = sliding_window_view(bands, 3, axis=0).mean(-1)
+    if suppress_room:
+        # Estimate steady energy separately in each frequency band. Retain
+        # part of every band so a soft syllable is never fully subtracted.
+        floor = np.percentile(energy, 25, axis=0)
+        energy = np.maximum(energy - 1.6 * floor, energy * 0.12)
+    pooled = np.log1p(energy)
     windows = sliding_window_view(pooled, 52, axis=0)[:, :, ::3].transpose(0, 2, 1)
     peak = windows.max((1, 2), keepdims=True)
     features = np.maximum(windows, peak - 13)
@@ -45,4 +51,14 @@ def score(pcm):
 
 
 def recognize(pcm):
-    return "wake" if score(pcm) >= 7.0 else None
+    if score(pcm) >= 7.0:
+        return "wake"
+    if len(pcm) >= 64000 and score(pcm, suppress_room=True) >= 8.0:
+        return "wake"
+    if len(pcm) < 44800:
+        return None
+    # A second pass fits slower pronunciations into the same 1.08 s window.
+    import soxr
+    recent = np.frombuffer(pcm[-51200:], dtype="<i2")
+    shorter = soxr.resample(recent, 16000, 14400, quality="LQ")
+    return "wake" if score(shorter.tobytes()) >= 7.0 else None

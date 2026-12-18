@@ -36,6 +36,7 @@ bool netPostSession(const String& uid, const String& whenLocal, const String& pa
 struct NetTimings {
   uint16_t liftSec, lowerSec, holdSec, restSec, maxTravelSec;
 };
+bool netStopPending();  // observe before motor tick, consume via netPollCommand
 bool netPollReady();  // worker has a new result, no HTTP in loop()
 String netPollCommand(int16_t* targetOut = nullptr, NetTimings* timingsOut = nullptr);
                                              // "start" | "stop" | "" ; call at 1 s cadence

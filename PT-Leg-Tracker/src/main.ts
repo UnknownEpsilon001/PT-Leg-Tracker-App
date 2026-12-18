@@ -17,6 +17,7 @@ import { useQuizStore } from './stores/quiz'
 import { usePainLogStore } from './stores/painlog'
 import { useSettingsStore } from './stores/settings'
 import { syncNow } from './lib/api'
+import { flushClaims } from './lib/claims'
 import { syncAlarmFromSettings } from './lib/alarm'
 
 console.info(
@@ -50,4 +51,8 @@ void CapacitorApp.addListener('backButton', () => {
 })
 
 void syncNow() // background; silent on failure — ซิงก์เบื้องหลัง ล้มเหลวก็เงียบ
+window.addEventListener('online', () => {
+  const url = settingsStore.settings.serverUrl.trim()
+  if (url && profileStore.profile?.patientCode) void flushClaims(url).catch(() => {})
+})
 void syncAlarmFromSettings(settingsStore.settings)  // ตั้งการเตือนใหม่จากค่าที่บันทึกไว้

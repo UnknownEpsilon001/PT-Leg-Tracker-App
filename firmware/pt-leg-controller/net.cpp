@@ -12,6 +12,7 @@
 // [TH] เหตุผล: เดิมลูปหลักเรียก HTTP เอง เมื่อต่อผ่านอินเทอร์เน็ต (https) คำขอหนึ่งใช้เวลานานเกิน
 //      คำขอจึงล้มเหลว และระหว่างรอ ลูปหยุดส่งข้อมูลให้จอ จอจึงกะพริบว่าไม่พบตัวควบคุม และรอบการทำงานหยุดเอง
 #include "net.h"
+#include "control_poll.h"
 #include "config.h"
 #include <WiFi.h>
 #include <HTTPClient.h>
@@ -73,6 +74,8 @@ static String upUid, upBody;
 // [TH] ผลการดึงคำสั่ง คำสั่งจะค้างไว้จนกว่าลูปจะหยิบไป "start" จึงไม่ถูกคำตอบว่างของรอบถัดไปทับ
 static String cmdPending;
 static std::atomic<bool> pollReady{false};
+static std::atomic<bool> stopPending{false};
+bool netStopPending() { return stopPending.load(); }
 bool netPollReady() { return pollReady.load(); }
 static uint32_t pollConnection = 0;  // Wi-Fi connection that supplied this poll result
 // The server repeats a command until the device's event acknowledges it. The id
@@ -80,6 +83,8 @@ static uint32_t pollConnection = 0;  // Wi-Fi connection that supplied this poll
 // session the operator has just stopped on the panel.
 // [TH] เซิร์ฟเวอร์ส่งคำสั่งซ้ำจนกว่าอุปกรณ์จะยืนยัน รหัสคำสั่งใช้แยกคำสั่งซ้ำออกจากคำสั่งใหม่
 //      start ที่ส่งซ้ำจึงไม่เริ่มรอบที่ผู้ใช้เพิ่งกดหยุดที่หน้าปัดใหม่
+static String lastStopId;
+static uint32_t resultRequestedAt = 0;
 static String lastCmdId;  // net task only — ใช้ในงานเครือข่ายเท่านั้น
 static int16_t cmdTarget = -1;
 static NetTimings cmdTimings{0, 0, 0, 0, 0};
@@ -106,7 +111,7 @@ bool netServerUp() {
 static std::atomic<uint32_t> controlConnection{0}, controlAt{0};
 bool netControlUp() {
   if (!netServerUp() || controlConnection.load() != netWifiConnection()) return false;
-  return millis() - controlAt.load() <= 5000;
+  return ControlPoll::fresh(millis(), controlAt.load());
 }
 
 bool netHasServer() {
@@ -189,6 +194,7 @@ static int httpPost(const String& url, const String& body) {
 }
 
 static int httpPollCommand(const String& url, uint32_t connection) {
+  const uint32_t requested = millis();
   beginRequest(url);
   int code = http.GET();
   bool keep = false;
@@ -208,12 +214,17 @@ static int httpPollCommand(const String& url, uint32_t connection) {
       JsonDocument doc;
       if (deserializeJson(doc, http.getStream(), DeserializationOption::Filter(filter)) ==
           DeserializationError::Ok) {
-        keep = len >= 0;  // a known length was read to its end — อ่านครบตามความยาวที่บอกไว้
-        String cmd = doc["command"].isNull() ? "" : doc["command"].as<String>();
-        if (cmd.length() > 32) cmd = "";  // no command is that long — คำสั่งไม่ยาวขนาดนั้น
-        // No id (an older server) keeps the old behaviour: every answer counts.
-        // [TH] ถ้าไม่มีรหัส (เซิร์ฟเวอร์รุ่นเก่า) ทำแบบเดิม ทุกคำตอบนับเป็นคำสั่ง
+        JsonVariantConst action = doc["command"];
+        String cmd = action | "";
+        bool start = cmd == "start" || cmd == "voice_start";
+        if (action.isUnbound() || (!action.isNull() && !start && cmd != "stop")) {
+          endRequest(false);
+          return -1;
+        }
+        keep = len >= 0;
         String id = doc["commandId"] | "";
+        JsonVariantConst target = doc["targetReps"];
+        bool validTarget = target.isNull() || (target.is<uint16_t>() && target.as<uint16_t>() <= 99);
         JsonVariantConst t = doc["timings"];
         NetTimings timings{t["liftSec"] | (uint16_t)0, t["lowerSec"] | (uint16_t)0,
                            t["holdSec"] | (uint16_t)0, t["restSec"] | (uint16_t)0,
@@ -224,29 +235,37 @@ static int httpPollCommand(const String& url, uint32_t connection) {
           endRequest(false);
           return code;
         }
-        if (pollConnection != connection && cmdPending != "stop") cmdPending = "";
-        controlAt.store(millis());
-        controlConnection.store(connection);
-        pollConnection = connection;
-        if (cmd.length() && id.length()) {
-          if (id == lastCmdId) cmd = "";
-          else lastCmdId = id;
+        if (pollConnection != connection && cmdPending != "stop") {
+          cmdPending = "";
+          cmdTarget = -1;
         }
-        // The first answer after boot may carry a start this board took before a
-        // reset (the id is only in RAM). Starting from it would move the leg on its
-        // own after a power glitch, so that one start is skipped; a stop still runs.
-        // [TH] คำตอบแรกหลังเปิดเครื่องอาจเป็น start ที่รับไปก่อนรีเซ็ต ถ้าทำตามขาจะขยับเองหลังไฟกระพริบ
-        //      จึงข้าม start นั้นครั้งเดียว ส่วน stop ยังทำตาม
+        bool timely = ControlPoll::fresh(millis(), requested);
+        bool duplicate = id.length() && id == (start ? lastCmdId : lastStopId);
+        if (start && id.length()) lastCmdId = id;
+        if (cmd == "stop" && id.length()) lastStopId = id;
         static bool firstAnswer = true;
-        bool skippedStart = firstAnswer && cmd == "start";
-        if (skippedStart) cmd = "";
-        firstAnswer = false;
-        if (cmd.length() && cmdPending != "stop") cmdPending = cmd;
-        cmdTarget = doc["targetReps"].isNull() ? -1 : (int16_t)doc["targetReps"];
-        cmdTimings = timings;
+        bool skippedStart = start && !ControlPoll::allowStart(
+            firstAnswer, duplicate, id.length() != 0, cmdPending == "stop", timely, validTarget);
+        // Consume a delayed START id, but never renew the connection watchdog with it.
+        if (timely) {
+          controlAt.store(requested);
+          controlConnection.store(connection);
+          pollConnection = connection;
+          firstAnswer = false;
+        }
+        if (cmd == "stop") {
+          if (!duplicate || cmdPending.length()) cmdPending = "stop";
+          cmdTarget = -1;
+        } else if (timely && cmdPending != "stop" && !skippedStart) {
+          resultRequestedAt = requested;
+          cmdPending = cmd;
+          cmdTarget = validTarget && !target.isNull() ? target.as<int16_t>() : -1;
+        }
+        if (timely && !skippedStart) cmdTimings = timings;
+        stopPending.store(cmdPending == "stop");
         pollReady.store(true);
         give();
-        if (skippedStart) Serial.println("net: start pending at boot, skipped - send it again");
+        if (skippedStart && !duplicate) Serial.println("net: skipped stale or invalid start");
       }
     }
   }
@@ -520,8 +539,10 @@ String netPollCommand(int16_t* targetOut, NetTimings* timingsOut) {
   // Each poll result is handed over once, like the command: a cached target
   // returned on every call would undo an edit made on the CYD each second.
   // [TH] ผลการดึงแต่ละครั้งส่งให้ลูปครั้งเดียวเหมือนคำสั่ง ถ้าคืนค่าเก่าซ้ำทุกครั้ง จะทับค่าที่แก้บนจอทุกวินาที
+  stopPending.store(false);
   pollReady.store(false);
-  bool current = pollConnection != 0 && pollConnection == netWifiConnection();
+  bool current = pollConnection != 0 && pollConnection == netWifiConnection() &&
+                 ControlPoll::fresh(millis(), resultRequestedAt);
   String cmd = current || cmdPending == "stop" ? cmdPending : String();
   cmdPending = "";
   if (current && targetOut) *targetOut = cmdTarget;

@@ -27,10 +27,12 @@ import logging
 import os
 import secrets
 import subprocess
+import tempfile
 import threading
 from datetime import datetime, timezone
 from pathlib import Path
 
+import anyio
 from fastapi import APIRouter, HTTPException, Request, WebSocket, WebSocketDisconnect
 from pydantic import BaseModel
 
@@ -116,11 +118,16 @@ def close_and_request(service, ref: str, by: str) -> dict | None:
          ถ้ามีอะไรเริ่มระหว่างค้นหารุ่น จะคืน None และกลับมารับคำสั่งตามเดิม
     """
     with service._lock:
-        service.closing = True
-        if busy(service):
-            service.closing = False
+        if service.closing or pending_request() or busy(service):
             return None
-        return request_update(ref, by)
+        service.closing = True
+        try:
+            if by == "admin":
+                FAILED_FILE.unlink(missing_ok=True)
+            return request_update(ref, by)
+        except Exception:
+            service.closing = False
+            raise
 
 
 def pending_request() -> dict | None:
@@ -137,7 +144,17 @@ def request_update(ref: str, by: str) -> dict:
         "by": by,
         "requestedAt": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
-    REQUEST_FILE.write_text(json.dumps(body), encoding="utf-8")
+    # Publish only complete JSON to the polling supervisor.
+    tmp = tempfile.NamedTemporaryFile(
+        mode="w", encoding="utf-8", dir=REQUEST_FILE.parent, prefix=".update-", delete=False
+    )
+    try:
+        with tmp:
+            json.dump(body, tmp)
+        Path(tmp.name).replace(REQUEST_FILE)
+    except Exception:
+        Path(tmp.name).unlink(missing_ok=True)
+        raise
     log.info("[UPDATE] requested ref=%s by=%s", ref, by)
     return body
 
@@ -184,41 +201,46 @@ async def listen(ws: WebSocket, deviceId: str = "default", stream: str = "in"):
         if stream != "text":
             fmt["rate"] = livetap.RATES[stream]
         await ws.send_json(fmt)
-        while True:
-            get = asyncio.create_task(q.get())
-            gone = asyncio.create_task(ws.receive())
+
+        # Keep one reader alive for the socket lifetime. Cancelling a receive
+        # per frame could lose a disconnect or discard a simultaneous frame.
+        async with anyio.create_task_group() as group:
+            async def watch_disconnect():
+                try:
+                    while (await ws.receive())["type"] != "websocket.disconnect":
+                        pass
+                except WebSocketDisconnect:
+                    pass
+                finally:
+                    group.cancel_scope.cancel()
+
+            group.start_soon(watch_disconnect)
             try:
-                done, _ = await asyncio.wait({get, gone}, return_when=asyncio.FIRST_COMPLETED)
-            finally:
-                get.cancel()
-                gone.cancel()
-                await asyncio.gather(get, gone, return_exceptions=True)
-            if gone in done:
-                if gone.result()["type"] == "websocket.disconnect":
-                    return
-                continue
-            frame = get.result()
-            if stream == "text":
-                await ws.send_json(frame)
-                continue
-            is_watch = isinstance(frame, tuple)
-            if report_mode and is_watch != previous_mode:
-                await ws.send_json({"type": "mode", "watch": is_watch})
-                previous_mode = is_watch
-            if is_watch:
-                frame = frame[0]
-                if stream == "sent":
-                    if not initialized:
-                        highpass = audio_filter.HighPass(16000) if audio_filter.enabled() else None
-                        denoise = await asyncio.to_thread(audio_filter.make_noise_filter, 16000)
-                        initialized = True
-                    if highpass:
-                        frame = highpass.process(frame)
-                    if denoise:
-                        frame = await asyncio.to_thread(denoise.process, frame)
-                    if not frame:
+                while True:
+                    frame = await q.get()
+                    if stream == "text":
+                        await ws.send_json(frame)
                         continue
-            await ws.send_bytes(frame)
+                    is_watch = isinstance(frame, tuple)
+                    if report_mode and is_watch != previous_mode:
+                        await ws.send_json({"type": "mode", "watch": is_watch})
+                        previous_mode = is_watch
+                    if is_watch:
+                        frame = frame[0]
+                        if stream == "sent":
+                            if not initialized:
+                                highpass = audio_filter.HighPass(16000) if audio_filter.enabled() else None
+                                denoise = await asyncio.to_thread(audio_filter.make_noise_filter, 16000)
+                                initialized = True
+                            if highpass:
+                                frame = highpass.process(frame)
+                            if denoise:
+                                frame = await asyncio.to_thread(denoise.process, frame)
+                            if not frame:
+                                continue
+                    await ws.send_bytes(frame)
+            except WebSocketDisconnect:
+                group.cancel_scope.cancel()
     except WebSocketDisconnect:
         pass
     finally:
@@ -333,12 +355,13 @@ def update(request: Request, body: UpdateBody | None = None):
             raise HTTPException(409, f"{ref} is not on main yet")
     else:
         ref = "origin/main"
-    # A person asked, so a release that failed before may be tried again.
-    FAILED_FILE.unlink(missing_ok=True)
     # The release lookup above can take seconds; a session that started during
     # it is caught here, after new starts are already refused.
     # [TH] การค้นหารุ่นด้านบนอาจใช้เวลาหลายวินาที รอบที่เริ่มระหว่างนั้นจะถูกจับได้ตรงนี้ หลังปิดรับคำสั่งเริ่มใหม่แล้ว
-    req = close_and_request(request.app.state.service, ref, "admin")
+    try:
+        req = close_and_request(request.app.state.service, ref, "admin")
+    except OSError as exc:
+        raise HTTPException(503, "could not schedule the update") from exc
     if req is None:
         raise HTTPException(409, "a session or voice conversation is running; update after it ends")
     return req

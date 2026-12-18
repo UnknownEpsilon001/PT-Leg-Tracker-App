@@ -189,6 +189,89 @@ def test_reference_bounded_per_socket_and_rejects_unrelated_sound():
     assert voice_watch.residual(mic, a.data) is None
 
 
+def test_isolated_stop_transcription_only():
+    assert voice_watch.classify(" ยุ ด! ") == "stop_motion"
+    assert voice_watch.classify("ยุด") == "stop_motion"
+    assert voice_watch.classify("ประยุด") is None
+
+
+def test_reflected_speaker_alone_does_not_trigger_stop(monkeypatch):
+    import numpy as np
+
+    # One direct path and a quieter copy reflected 37.5 ms later.
+    rng = np.random.default_rng(894)
+    source = rng.integers(-4500, 4500, size=24000, dtype="<i2")
+    source[:12000] = 0
+    groups = source.astype("f").reshape(-1, 3)
+    voice_pcm = np.column_stack((groups[:, 0], groups[:, 1:].mean(1))).ravel()
+    mic = np.zeros(32000, dtype="f")
+    mic[2400:18400] += voice_pcm
+    mic[3000:19000] += .23 * voice_pcm
+    calls = []
+
+    def decode(samples):
+        calls.append(samples)
+        return "stop_motion"
+
+    monkeypatch.setattr(voice_watch, "_decode", decode)
+    from app import wake_kws
+    captured = []
+    monkeypatch.setattr(wake_kws, "recognize", lambda data: captured.append(np.frombuffer(data, "<i2")))
+    voice_watch.recognize_wake(mic.astype("<i2").tobytes(), source.tobytes())
+    assert np.linalg.norm(captured[0]) < .05 * np.linalg.norm(mic)
+    assert voice_watch.recognize(mic.astype("<i2").tobytes(), source.tobytes()) is None
+    assert not calls
+    mic[4500:9000] += rng.normal(0, 600, 4500)
+    assert voice_watch.recognize(mic.astype("<i2").tobytes(), source.tobytes()) == "stop_motion"
+
+
+def test_wake_uses_only_recent_playback(monkeypatch):
+    from app import wake_kws
+    from types import SimpleNamespace
+
+    monkeypatch.delenv("VOICE_WATCH_MODEL", raising=False)
+    monkeypatch.setattr(wake_kws, "weights", lambda: None)
+    reference = voice_watch.PlaybackReference()
+    reference.add(bytes(12000))
+    seen = asyncio.Queue()
+    monkeypatch.setattr(voice_watch, "recognize_wake",
+                        lambda pcm, ref=None: "wake" if ref else "missing_reference")
+
+    async def run():
+        watch = voice_watch.Watch(SimpleNamespace(send_json=seen.put), reference=reference)
+        await watch.start(wake_kws=True)
+        try:
+            watch.feed(bytes(64000))
+            assert (await asyncio.wait_for(seen.get(), 2))["type"] == "watch_ready"
+            assert (await asyncio.wait_for(seen.get(), 2))["type"] == "wake"
+        finally:
+            await watch.reset()
+        reference.last_audio -= 7
+        assert not reference.recent()
+
+    asyncio.run(run())
+
+
+def test_guard_wake_on_raw_audio_does_not_hide_clean_stop(monkeypatch):
+    import numpy as np
+
+    speech = np.zeros(16000, dtype="f")
+    speech[4000:8000] = .08
+    monkeypatch.setattr(voice_watch, "residual", lambda x, ref: speech if x is not speech else None)
+    calls = []
+
+    def decode(x):
+        calls.append(x)
+        return "stop_motion" if x is speech else "wake"
+
+    monkeypatch.setattr(voice_watch, "_decode", decode)
+    assert voice_watch.recognize(bytes([0, 20]) * 16000, bytes(24000)) == "stop_motion"
+    assert len(calls) == 1
+    monkeypatch.setattr(voice_watch, "residual", lambda x, ref: None)
+    assert voice_watch.recognize(bytes([0, 20]) * 16000, bytes(24000)) == "wake"
+    assert len(calls) == 2
+
+
 def test_detector_signal_survives_socket_write_failure(monkeypatch):
     monkeypatch.setenv("VOICE_WATCH_MODEL", "fixture")
     monkeypatch.setattr(voice_watch, "load_detector", lambda: None)
@@ -206,5 +289,30 @@ def test_detector_signal_survives_socket_write_failure(monkeypatch):
         watch.feed(bytes(16000))
         await asyncio.wait_for(fallback.wait(), 2)
         await watch.reset()
+
+    asyncio.run(run())
+
+
+def test_reconnecting_board_releases_old_monitor_even_when_close_stalls(clock):
+    app = make_client(clock, FakeSession([])).app
+
+    async def run():
+        old, new = Wire(app), Wire(app)
+        await old.begin("monitor")
+
+        async def stalled_close():
+            await asyncio.Event().wait()
+
+        old.ws.close = stalled_close
+        try:
+            await new.begin("begin")
+            assert old.task.done()
+            assert voice._holder["switch"] is new.ws
+        finally:
+            for wire in (old, new):
+                wire.tx.put_nowait({"type": "websocket.disconnect", "code": 1006})
+                if not wire.task.done():
+                    wire.task.cancel()
+                await asyncio.gather(wire.task, return_exceptions=True)
 
     asyncio.run(run())
